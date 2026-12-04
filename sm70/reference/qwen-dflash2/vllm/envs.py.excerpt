@@ -1,11 +1,11 @@
-# EXCERPT, verbatim, from charlie-horse/vLLM commit cf9492a01, file vllm/envs.py
+# EXCERPT, verbatim, from 1CatAI/1Cat-vLLM commit 4d57473db67e, file vllm/envs.py
 # (SPDX-License-Identifier: Apache-2.0; Copyright contributors to the vLLM project).
 # Only the env-knob definitions for the Qwen DFlash2 verifier bundle (parity rows
 # Q9/Q10) and the Flash-V100 XQA variants (Q13). Each block is preceded by its
 # original line range. Reference only: not importable, built, tested or linted.
 # See ../README.md.
 
-# ---- vllm/envs.py lines 5907-5942 (VLLM_SM70_DFLASH2_VERIFY_FASTPATH) ----
+# ---- vllm/envs.py lines 5836-5871 (VLLM_SM70_DFLASH2_VERIFY_FASTPATH) ----
     # Candidate-order tie handling is a benchmark-only experiment. Requiring
     # a second opt-in prevents stale deployment scripts from silently trading
     # scored quality for a small selector win.
@@ -43,7 +43,7 @@
         replacement="speculative_config.sm70_dflash2.verify_fastpath",
     ),
 
-# ---- vllm/envs.py lines 5943-5981 (VLLM_SM70_DFLASH2_FUSED_GDN_METADATA) ----
+# ---- vllm/envs.py lines 5872-5910 (VLLM_SM70_DFLASH2_FUSED_GDN_METADATA) ----
     # Build all selector-based DFlash target GDN state-index metadata with one
     # pointer-table Triton launch. Keep separate from the shared-classification
     # gate until the fixed-trajectory and mixed-batch Graph checks pass.
@@ -84,7 +84,7 @@
         replacement="speculative_config.sm70_dflash2.fused_gdn_metadata",
     ),
 
-# ---- vllm/envs.py lines 6054-6092 (VLLM_SM70_DFLASH2_FUSED_GDN_VERIFY) ----
+# ---- vllm/envs.py lines 5983-6021 (VLLM_SM70_DFLASH2_FUSED_GDN_VERIFY) ----
     # Selector-based DFlash packed GDN verification kernel. This is deliberately
     # independent from the shared-metadata umbrella gate so each optimization
     # can be paired against the unchanged verifier in isolation.
@@ -125,7 +125,7 @@
         replacement="speculative_config.sm70_dflash2.fused_gdn_verify",
     ),
 
-# ---- vllm/envs.py lines 6108-6144 (VLLM_SM70_DFLASH2_FUSED_GDN_NORM) ----
+# ---- vllm/envs.py lines 6037-6073 (VLLM_SM70_DFLASH2_FUSED_GDN_NORM) ----
     # Route compatible target GDN output gates through the existing one-pass
     # CUDA RMSNormGated implementation. This remains an explicit opt-in.
     "VLLM_SM70_DFLASH2_FUSED_GDN_NORM": env_var(
@@ -164,7 +164,7 @@
         replacement="speculative_config.sm70_dflash2.fused_gdn_norm",
     ),
 
-# ---- vllm/envs.py lines 6145-6182 (VLLM_SM70_DFLASH2_FUSED_GDN_SPLIT) ----
+# ---- vllm/envs.py lines 6074-6111 (VLLM_SM70_DFLASH2_FUSED_GDN_SPLIT) ----
     # Fuse compatible nonzero-offset GDN z/b/a materialization into one
     # copy kernel. This must stay separate from the plain-view path because
     # nonzero-offset views are unsafe under the SM70 compile/full-graph route.
@@ -204,7 +204,7 @@
         replacement="speculative_config.sm70_dflash2.fused_gdn_split",
     ),
 
-# ---- vllm/envs.py lines 6183-6219 (VLLM_SM70_DFLASH2_FUSED_GDN_COMBINED_SPLIT) ----
+# ---- vllm/envs.py lines 6112-6148 (VLLM_SM70_DFLASH2_FUSED_GDN_COMBINED_SPLIT) ----
     # Independently gate the TP4 q8 all-NVFP4 QKVZBA projection layout.
     "VLLM_SM70_DFLASH2_FUSED_GDN_COMBINED_SPLIT": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_DFLASH2_FUSED_GDN_COMBINED_SPLIT", "0"))),
@@ -243,7 +243,7 @@
         replacement="speculative_config.sm70_dflash2.fused_gdn_combined_split",
     ),
 
-# ---- vllm/envs.py lines 6334-6370 (VLLM_SM70_DFLASH2_FUSED_GEMMA_RMS) ----
+# ---- vllm/envs.py lines 6263-6299 (VLLM_SM70_DFLASH2_FUSED_GEMMA_RMS) ----
     # Fuse the FP16 projection + FP32 residual + Gemma RMSNorm suffix used by
     # small DFlash2 verifier graphs. Default-off pending numeric/quality gates.
     "VLLM_SM70_DFLASH2_FUSED_GEMMA_RMS": env_var(
@@ -282,7 +282,7 @@
         replacement="speculative_config.sm70_dflash2.fused_gemma_rms",
     ),
 
-# ---- vllm/envs.py lines 6371-6409 (VLLM_SM70_DFLASH2_FIXED_GEMMA_RMS) ----
+# ---- vllm/envs.py lines 6300-6338 (VLLM_SM70_DFLASH2_FIXED_GEMMA_RMS) ----
     # Fixed 8192/16-warp reduction for the FP16 no-residual and
     # FP16-residual Gemma norms not covered by the existing FP32-residual path.
     # Prevents per-rank/startup autotune from changing reduction order. Enabled
@@ -323,7 +323,7 @@
         replacement="speculative_config.sm70_dflash2.fixed_gemma_rms",
     ),
 
-# ---- vllm/envs.py lines 6410-6450 (VLLM_SM70_DFLASH2_SPARSE_TARGET_REJECTION) ----
+# ---- vllm/envs.py lines 6339-6379 (VLLM_SM70_DFLASH2_SPARSE_TARGET_REJECTION) ----
     # Avoid materializing/gathering full-vocabulary target logits when the
     # DFlash2 proposal and target sampling distributions both have compact
     # top-k support. Default-off until paired output/acceptance and end-to-end
@@ -366,7 +366,7 @@
         replacement="speculative_config.sm70_dflash2.sparse_target_rejection",
     ),
 
-# ---- vllm/envs.py lines 6451-6489 (VLLM_SM70_DFLASH2_SHARDED_CONTEXT_FC) ----
+# ---- vllm/envs.py lines 6380-6418 (VLLM_SM70_DFLASH2_SHARDED_CONTEXT_FC) ----
     # Compute the compatible 25600->5120 target-hidden projection as four output
     # shards, then all-gather only the 80-KiB block-eight result. The global
     # default remains off; audited DFlash2 contracts enable it explicitly.
@@ -407,7 +407,7 @@
         replacement="speculative_config.sm70_dflash2.sharded_context_fc",
     ),
 
-# ---- vllm/envs.py lines 6490-6525 (VLLM_SM70_DFLASH2_CONTEXT_KV_GRAPH) ----
+# ---- vllm/envs.py lines 6419-6454 (VLLM_SM70_DFLASH2_CONTEXT_KV_GRAPH) ----
     "VLLM_SM70_DFLASH2_CONTEXT_KV_GRAPH": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_DFLASH2_CONTEXT_KV_GRAPH", "0"))),
         description=(
@@ -445,7 +445,7 @@
         replacement="speculative_config.sm70_dflash2.context_kv_graph",
     ),
 
-# ---- vllm/envs.py lines 6526-6561 (VLLM_SM70_DFLASH2_CONTEXT_PIPELINE) ----
+# ---- vllm/envs.py lines 6455-6490 (VLLM_SM70_DFLASH2_CONTEXT_PIPELINE) ----
     "VLLM_SM70_DFLASH2_CONTEXT_PIPELINE": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_DFLASH2_CONTEXT_PIPELINE", "0"))),
         description=(
@@ -483,7 +483,7 @@
         replacement="speculative_config.sm70_dflash2.context_pipeline",
     ),
 
-# ---- vllm/envs.py lines 6831-6872 (VLLM_SM70_DFLASH2_QUANT_LM_HEAD) ----
+# ---- vllm/envs.py lines 6760-6801 (VLLM_SM70_DFLASH2_QUANT_LM_HEAD) ----
     # Allow DFlash2 candidate TopK when the shared target LM head is
     # quantized (e.g. compressed-tensors NVFP4 checkpoints, whose
     # unquantized-head guard predates this deployment). The dense-logit
@@ -527,7 +527,7 @@
         replacement="speculative_config.sm70_dflash2.quant_lm_head",
     ),
 
-# ---- vllm/envs.py lines 10152-10164 (VLLM_FLASH_V100_DECODE_FP8_XQA_MIN_SEQ_LEN) ----
+# ---- vllm/envs.py lines 10009-10021 (VLLM_FLASH_V100_DECODE_FP8_XQA_MIN_SEQ_LEN) ----
     "VLLM_FLASH_V100_DECODE_FP8_XQA_MIN_SEQ_LEN": env_var(
         lambda: int(os.getenv("VLLM_FLASH_V100_DECODE_FP8_XQA_MIN_SEQ_LEN", "16384")),
         description=(
@@ -542,7 +542,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11114-11126 (VLLM_FLASH_V100_DECODE_USE_XQA) ----
+# ---- vllm/envs.py lines 10936-10948 (VLLM_FLASH_V100_DECODE_USE_XQA) ----
     "VLLM_FLASH_V100_DECODE_USE_XQA": env_var(
         lambda: bool(int(os.getenv("VLLM_FLASH_V100_DECODE_USE_XQA", "1"))),
         description=(
@@ -557,7 +557,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11233-11245 (VLLM_FLASH_V100_DECODE_XQA_Q4_MIN_SEQ_LEN) ----
+# ---- vllm/envs.py lines 11055-11067 (VLLM_FLASH_V100_DECODE_XQA_Q4_MIN_SEQ_LEN) ----
     "VLLM_FLASH_V100_DECODE_XQA_Q4_MIN_SEQ_LEN": env_var(
         lambda: int(os.getenv("VLLM_FLASH_V100_DECODE_XQA_Q4_MIN_SEQ_LEN", "32768")),
         description=(
@@ -572,7 +572,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11246-11258 (VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH) ----
+# ---- vllm/envs.py lines 11068-11080 (VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH) ----
     "VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH": env_var(
         lambda: bool(int(os.getenv("VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH", "1"))),
         description=(
@@ -587,7 +587,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11259-11273 (VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_TRACE) ----
+# ---- vllm/envs.py lines 11081-11095 (VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_TRACE) ----
     "VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_TRACE": env_var(
         lambda: bool(
             int(os.getenv("VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_TRACE", "0"))
@@ -604,7 +604,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11274-11291 (VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_P1024_MID_SEQ_LEN) ----
+# ---- vllm/envs.py lines 11096-11113 (VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_P1024_MID_SEQ_LEN) ----
     "VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_P1024_MID_SEQ_LEN": env_var(
         lambda: int(
             os.getenv(
@@ -624,7 +624,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11292-11309 (VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_P256_LONG_SEQ_LEN) ----
+# ---- vllm/envs.py lines 11114-11131 (VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_P256_LONG_SEQ_LEN) ----
     "VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_P256_LONG_SEQ_LEN": env_var(
         lambda: int(
             os.getenv(
@@ -644,7 +644,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11310-11327 (VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_P1024_FINAL_SEQ_LEN) ----
+# ---- vllm/envs.py lines 11132-11149 (VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_P1024_FINAL_SEQ_LEN) ----
     "VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_P1024_FINAL_SEQ_LEN": env_var(
         lambda: int(
             os.getenv(
@@ -664,7 +664,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11328-11340 (VLLM_FLASH_V100_XQA_G6_QK_PIPELINE) ----
+# ---- vllm/envs.py lines 11150-11162 (VLLM_FLASH_V100_XQA_G6_QK_PIPELINE) ----
     "VLLM_FLASH_V100_XQA_G6_QK_PIPELINE": env_var(
         lambda: bool(int(os.getenv("VLLM_FLASH_V100_XQA_G6_QK_PIPELINE", "1"))),
         description=(
@@ -679,7 +679,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11341-11353 (VLLM_FLASH_V100_XQA_G6_QK_PIPELINE_WARPS) ----
+# ---- vllm/envs.py lines 11163-11175 (VLLM_FLASH_V100_XQA_G6_QK_PIPELINE_WARPS) ----
     "VLLM_FLASH_V100_XQA_G6_QK_PIPELINE_WARPS": env_var(
         lambda: int(os.getenv("VLLM_FLASH_V100_XQA_G6_QK_PIPELINE_WARPS", "8")),
         description=(
@@ -694,7 +694,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11354-11366 (VLLM_FLASH_V100_XQA_G6_QK_PIPELINE_TRACE) ----
+# ---- vllm/envs.py lines 11176-11188 (VLLM_FLASH_V100_XQA_G6_QK_PIPELINE_TRACE) ----
     "VLLM_FLASH_V100_XQA_G6_QK_PIPELINE_TRACE": env_var(
         lambda: bool(int(os.getenv("VLLM_FLASH_V100_XQA_G6_QK_PIPELINE_TRACE", "0"))),
         description=(
@@ -709,7 +709,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11367-11379 (VLLM_FLASH_V100_XQA_G6_DUAL_CTA) ----
+# ---- vllm/envs.py lines 11189-11201 (VLLM_FLASH_V100_XQA_G6_DUAL_CTA) ----
     "VLLM_FLASH_V100_XQA_G6_DUAL_CTA": env_var(
         lambda: bool(int(os.getenv("VLLM_FLASH_V100_XQA_G6_DUAL_CTA", "0"))),
         description=(
@@ -724,7 +724,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11380-11392 (VLLM_FLASH_V100_XQA_SPLIT_REDUCE) ----
+# ---- vllm/envs.py lines 11202-11214 (VLLM_FLASH_V100_XQA_SPLIT_REDUCE) ----
     "VLLM_FLASH_V100_XQA_SPLIT_REDUCE": env_var(
         lambda: bool(int(os.getenv("VLLM_FLASH_V100_XQA_SPLIT_REDUCE", "0"))),
         description=(
@@ -739,7 +739,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11393-11408 (VLLM_FLASH_V100_E4M3_BATCH_XQA) ----
+# ---- vllm/envs.py lines 11215-11230 (VLLM_FLASH_V100_E4M3_BATCH_XQA) ----
     # Exact SM70 G6/D256 E4M3 XQA for B2-B16. Set to 0 to restore the scalar
     # paged decoder for matched control runs or emergency rollback.
     "VLLM_FLASH_V100_E4M3_BATCH_XQA": env_var(
@@ -757,7 +757,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11409-11421 (VLLM_FLASH_V100_E4M3_BATCH_XQA_OPTIMIZED) ----
+# ---- vllm/envs.py lines 11231-11243 (VLLM_FLASH_V100_E4M3_BATCH_XQA_OPTIMIZED) ----
     "VLLM_FLASH_V100_E4M3_BATCH_XQA_OPTIMIZED": env_var(
         lambda: bool(int(os.getenv("VLLM_FLASH_V100_E4M3_BATCH_XQA_OPTIMIZED", "1"))),
         description=(
@@ -772,7 +772,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11450-11462 (VLLM_FLASH_V100_XQA_BATCH_CONTEXT_ROUTING) ----
+# ---- vllm/envs.py lines 11272-11284 (VLLM_FLASH_V100_XQA_BATCH_CONTEXT_ROUTING) ----
     "VLLM_FLASH_V100_XQA_BATCH_CONTEXT_ROUTING": env_var(
         lambda: bool(int(os.getenv("VLLM_FLASH_V100_XQA_BATCH_CONTEXT_ROUTING", "1"))),
         description=(
@@ -787,7 +787,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11463-11477 (VLLM_FLASH_V100_XQA_BATCH_CONTEXT_ROUTING_TRACE) ----
+# ---- vllm/envs.py lines 11285-11299 (VLLM_FLASH_V100_XQA_BATCH_CONTEXT_ROUTING_TRACE) ----
     "VLLM_FLASH_V100_XQA_BATCH_CONTEXT_ROUTING_TRACE": env_var(
         lambda: bool(
             int(os.getenv("VLLM_FLASH_V100_XQA_BATCH_CONTEXT_ROUTING_TRACE", "0"))
@@ -804,7 +804,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11478-11490 (VLLM_FLASH_V100_XQA_E5M2_G6_DUAL_CTA) ----
+# ---- vllm/envs.py lines 11300-11312 (VLLM_FLASH_V100_XQA_E5M2_G6_DUAL_CTA) ----
     "VLLM_FLASH_V100_XQA_E5M2_G6_DUAL_CTA": env_var(
         lambda: bool(int(os.getenv("VLLM_FLASH_V100_XQA_E5M2_G6_DUAL_CTA", "1"))),
         description=(
@@ -819,7 +819,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11491-11503 (VLLM_FLASH_V100_XQA_E5M2_G6_SPLIT_REDUCE) ----
+# ---- vllm/envs.py lines 11313-11325 (VLLM_FLASH_V100_XQA_E5M2_G6_SPLIT_REDUCE) ----
     "VLLM_FLASH_V100_XQA_E5M2_G6_SPLIT_REDUCE": env_var(
         lambda: bool(int(os.getenv("VLLM_FLASH_V100_XQA_E5M2_G6_SPLIT_REDUCE", "1"))),
         description=(
@@ -834,7 +834,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11504-11516 (VLLM_FLASH_V100_XQA_E5M2_P1024_BEGIN) ----
+# ---- vllm/envs.py lines 11326-11338 (VLLM_FLASH_V100_XQA_E5M2_P1024_BEGIN) ----
     "VLLM_FLASH_V100_XQA_E5M2_P1024_BEGIN": env_var(
         lambda: int(os.getenv("VLLM_FLASH_V100_XQA_E5M2_P1024_BEGIN", "61633")),
         description=(
@@ -849,7 +849,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11517-11531 (VLLM_FLASH_V100_XQA_E5M2_PARTITION_PAGE_IDS) ----
+# ---- vllm/envs.py lines 11339-11353 (VLLM_FLASH_V100_XQA_E5M2_PARTITION_PAGE_IDS) ----
     "VLLM_FLASH_V100_XQA_E5M2_PARTITION_PAGE_IDS": env_var(
         lambda: bool(
             int(os.getenv("VLLM_FLASH_V100_XQA_E5M2_PARTITION_PAGE_IDS", "1"))
@@ -866,7 +866,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11532-11544 (VLLM_FLASH_V100_XQA_E5M2_PAIR_LOAD) ----
+# ---- vllm/envs.py lines 11354-11366 (VLLM_FLASH_V100_XQA_E5M2_PAIR_LOAD) ----
     "VLLM_FLASH_V100_XQA_E5M2_PAIR_LOAD": env_var(
         lambda: bool(int(os.getenv("VLLM_FLASH_V100_XQA_E5M2_PAIR_LOAD", "1"))),
         description=(
@@ -881,7 +881,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11545-11557 (VLLM_FLASH_V100_XQA_E5M2_BATCH_WIDE_LOAD) ----
+# ---- vllm/envs.py lines 11367-11379 (VLLM_FLASH_V100_XQA_E5M2_BATCH_WIDE_LOAD) ----
     "VLLM_FLASH_V100_XQA_E5M2_BATCH_WIDE_LOAD": env_var(
         lambda: bool(int(os.getenv("VLLM_FLASH_V100_XQA_E5M2_BATCH_WIDE_LOAD", "1"))),
         description=(
@@ -896,7 +896,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 11558-11570 (VLLM_FLASH_V100_XQA_E5M2_G6_DUAL_CTA_TRACE) ----
+# ---- vllm/envs.py lines 11380-11392 (VLLM_FLASH_V100_XQA_E5M2_G6_DUAL_CTA_TRACE) ----
     "VLLM_FLASH_V100_XQA_E5M2_G6_DUAL_CTA_TRACE": env_var(
         lambda: bool(int(os.getenv("VLLM_FLASH_V100_XQA_E5M2_G6_DUAL_CTA_TRACE", "0"))),
         description=(
@@ -911,7 +911,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 17791-17805 (VLLM_FLASH_V100_SMALLQ_DECODE_USE_XQA) ----
+# ---- vllm/envs.py lines 17613-17627 (VLLM_FLASH_V100_SMALLQ_DECODE_USE_XQA) ----
     "VLLM_FLASH_V100_SMALLQ_DECODE_USE_XQA": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_SMALLQ_DECODE_USE_XQA"),
         description=(
@@ -928,7 +928,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 17806-17823 (VLLM_FLASH_V100_SMALLQ_DECODE_XQA_MIN_SEQ_LEN) ----
+# ---- vllm/envs.py lines 17628-17645 (VLLM_FLASH_V100_SMALLQ_DECODE_XQA_MIN_SEQ_LEN) ----
     "VLLM_FLASH_V100_SMALLQ_DECODE_XQA_MIN_SEQ_LEN": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_SMALLQ_DECODE_XQA_MIN_SEQ_LEN"),
         description=(
@@ -948,7 +948,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 17824-17841 (VLLM_FLASH_V100_XQA_E4M3_G6_P512_BEGIN) ----
+# ---- vllm/envs.py lines 17646-17663 (VLLM_FLASH_V100_XQA_E4M3_G6_P512_BEGIN) ----
     "VLLM_FLASH_V100_XQA_E4M3_G6_P512_BEGIN": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_E4M3_G6_P512_BEGIN"),
         description=(
@@ -968,7 +968,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 17842-17857 (VLLM_FLASH_V100_XQA_E4M3_G6_P64_P256_AUTO) ----
+# ---- vllm/envs.py lines 17664-17679 (VLLM_FLASH_V100_XQA_E4M3_G6_P64_P256_AUTO) ----
     "VLLM_FLASH_V100_XQA_E4M3_G6_P64_P256_AUTO": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_E4M3_G6_P64_P256_AUTO"),
         description=(
@@ -986,7 +986,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 17858-17870 (VLLM_FLASH_V100_XQA_E4M3_G6_WAVE_PARTITIONS) ----
+# ---- vllm/envs.py lines 17680-17692 (VLLM_FLASH_V100_XQA_E4M3_G6_WAVE_PARTITIONS) ----
     "VLLM_FLASH_V100_XQA_E4M3_G6_WAVE_PARTITIONS": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_E4M3_G6_WAVE_PARTITIONS"),
         description=(
@@ -1001,7 +1001,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 17871-17888 (VLLM_FLASH_V100_XQA_MTP5_DUAL_CTA) ----
+# ---- vllm/envs.py lines 17693-17710 (VLLM_FLASH_V100_XQA_MTP5_DUAL_CTA) ----
     "VLLM_FLASH_V100_XQA_MTP5_DUAL_CTA": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_MTP5_DUAL_CTA"),
         description=(
@@ -1021,7 +1021,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 17889-17906 (VLLM_FLASH_V100_XQA_MTP5_PARTITION_SIZE) ----
+# ---- vllm/envs.py lines 17711-17728 (VLLM_FLASH_V100_XQA_MTP5_PARTITION_SIZE) ----
     "VLLM_FLASH_V100_XQA_MTP5_PARTITION_SIZE": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_MTP5_PARTITION_SIZE"),
         description=(
@@ -1041,7 +1041,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 19632-19660 (VLLM_FLASH_V100_XQA_ALIGNED_PADDED_SMEM) ----
+# ---- vllm/envs.py lines 19454-19482 (VLLM_FLASH_V100_XQA_ALIGNED_PADDED_SMEM) ----
     "VLLM_FLASH_V100_XQA_ALIGNED_PADDED_SMEM": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_ALIGNED_PADDED_SMEM"),
         description=(
@@ -1072,7 +1072,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 19661-19689 (VLLM_FLASH_V100_XQA_ALIGNED_PADDED_SMEM_TRACE) ----
+# ---- vllm/envs.py lines 19483-19511 (VLLM_FLASH_V100_XQA_ALIGNED_PADDED_SMEM_TRACE) ----
     "VLLM_FLASH_V100_XQA_ALIGNED_PADDED_SMEM_TRACE": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_ALIGNED_PADDED_SMEM_TRACE"),
         description=(
@@ -1103,7 +1103,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 19690-19718 (VLLM_FLASH_V100_XQA_BLOCK16_LAYOUT) ----
+# ---- vllm/envs.py lines 19512-19540 (VLLM_FLASH_V100_XQA_BLOCK16_LAYOUT) ----
     "VLLM_FLASH_V100_XQA_BLOCK16_LAYOUT": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_BLOCK16_LAYOUT"),
         description=(
@@ -1134,7 +1134,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 19719-19747 (VLLM_FLASH_V100_XQA_BLOCK16_LAYOUT_REQUIRE) ----
+# ---- vllm/envs.py lines 19541-19569 (VLLM_FLASH_V100_XQA_BLOCK16_LAYOUT_REQUIRE) ----
     "VLLM_FLASH_V100_XQA_BLOCK16_LAYOUT_REQUIRE": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_BLOCK16_LAYOUT_REQUIRE"),
         description=(
@@ -1165,7 +1165,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 19748-19776 (VLLM_FLASH_V100_XQA_BLOCK16_LAYOUT_TRACE) ----
+# ---- vllm/envs.py lines 19570-19598 (VLLM_FLASH_V100_XQA_BLOCK16_LAYOUT_TRACE) ----
     "VLLM_FLASH_V100_XQA_BLOCK16_LAYOUT_TRACE": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_BLOCK16_LAYOUT_TRACE"),
         description=(
@@ -1196,7 +1196,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 19777-19805 (VLLM_FLASH_V100_XQA_BLOCK784_INDEX) ----
+# ---- vllm/envs.py lines 19599-19627 (VLLM_FLASH_V100_XQA_BLOCK784_INDEX) ----
     "VLLM_FLASH_V100_XQA_BLOCK784_INDEX": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_BLOCK784_INDEX"),
         description=(
@@ -1227,7 +1227,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 19806-19834 (VLLM_FLASH_V100_XQA_BLOCK784_INDEX_TRACE) ----
+# ---- vllm/envs.py lines 19628-19656 (VLLM_FLASH_V100_XQA_BLOCK784_INDEX_TRACE) ----
     "VLLM_FLASH_V100_XQA_BLOCK784_INDEX_TRACE": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_BLOCK784_INDEX_TRACE"),
         description=(
@@ -1258,7 +1258,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 19835-19863 (VLLM_FLASH_V100_XQA_E4M3_G6_DUAL_CTA_BEGIN) ----
+# ---- vllm/envs.py lines 19657-19685 (VLLM_FLASH_V100_XQA_E4M3_G6_DUAL_CTA_BEGIN) ----
     "VLLM_FLASH_V100_XQA_E4M3_G6_DUAL_CTA_BEGIN": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_E4M3_G6_DUAL_CTA_BEGIN"),
         description=(
@@ -1289,7 +1289,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 19864-19896 (VLLM_FLASH_V100_XQA_E4M3_G6_MERGED_WAVE_LAUNCH) ----
+# ---- vllm/envs.py lines 19686-19718 (VLLM_FLASH_V100_XQA_E4M3_G6_MERGED_WAVE_LAUNCH) ----
     "VLLM_FLASH_V100_XQA_E4M3_G6_MERGED_WAVE_LAUNCH": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_E4M3_G6_MERGED_WAVE_LAUNCH"),
         description=(
@@ -1324,7 +1324,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 19897-19925 (VLLM_FLASH_V100_XQA_E4M3_G6_P1664_BEGIN) ----
+# ---- vllm/envs.py lines 19719-19747 (VLLM_FLASH_V100_XQA_E4M3_G6_P1664_BEGIN) ----
     "VLLM_FLASH_V100_XQA_E4M3_G6_P1664_BEGIN": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_E4M3_G6_P1664_BEGIN"),
         description=(
@@ -1355,7 +1355,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 19926-19954 (VLLM_FLASH_V100_XQA_E4M3_G6_P256_BEGIN) ----
+# ---- vllm/envs.py lines 19748-19776 (VLLM_FLASH_V100_XQA_E4M3_G6_P256_BEGIN) ----
     "VLLM_FLASH_V100_XQA_E4M3_G6_P256_BEGIN": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_E4M3_G6_P256_BEGIN"),
         description=(
@@ -1386,7 +1386,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 19955-19983 (VLLM_FLASH_V100_XQA_E4M3_G6_P64_P256_AUTO_TRACE) ----
+# ---- vllm/envs.py lines 19777-19805 (VLLM_FLASH_V100_XQA_E4M3_G6_P64_P256_AUTO_TRACE) ----
     "VLLM_FLASH_V100_XQA_E4M3_G6_P64_P256_AUTO_TRACE": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_E4M3_G6_P64_P256_AUTO_TRACE"),
         description=(
@@ -1417,7 +1417,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 19984-20012 (VLLM_FLASH_V100_XQA_E4M3_G6_P896_BEGIN) ----
+# ---- vllm/envs.py lines 19806-19834 (VLLM_FLASH_V100_XQA_E4M3_G6_P896_BEGIN) ----
     "VLLM_FLASH_V100_XQA_E4M3_G6_P896_BEGIN": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_E4M3_G6_P896_BEGIN"),
         description=(
@@ -1448,7 +1448,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 20013-20041 (VLLM_FLASH_V100_XQA_G6_DUAL_CTA_DENSE) ----
+# ---- vllm/envs.py lines 19835-19863 (VLLM_FLASH_V100_XQA_G6_DUAL_CTA_DENSE) ----
     "VLLM_FLASH_V100_XQA_G6_DUAL_CTA_DENSE": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_G6_DUAL_CTA_DENSE"),
         description=(
@@ -1479,7 +1479,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 20042-20070 (VLLM_FLASH_V100_XQA_G6_P1024_AUTO) ----
+# ---- vllm/envs.py lines 19864-19892 (VLLM_FLASH_V100_XQA_G6_P1024_AUTO) ----
     "VLLM_FLASH_V100_XQA_G6_P1024_AUTO": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_G6_P1024_AUTO"),
         description=(
@@ -1510,7 +1510,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 20071-20099 (VLLM_FLASH_V100_XQA_G6_P1024_AUTO_TRACE) ----
+# ---- vllm/envs.py lines 19893-19921 (VLLM_FLASH_V100_XQA_G6_P1024_AUTO_TRACE) ----
     "VLLM_FLASH_V100_XQA_G6_P1024_AUTO_TRACE": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_G6_P1024_AUTO_TRACE"),
         description=(
@@ -1541,7 +1541,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 20100-20128 (VLLM_FLASH_V100_XQA_PADDED_SMEM) ----
+# ---- vllm/envs.py lines 19922-19950 (VLLM_FLASH_V100_XQA_PADDED_SMEM) ----
     "VLLM_FLASH_V100_XQA_PADDED_SMEM": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_PADDED_SMEM"),
         description=(
@@ -1572,7 +1572,7 @@
         user_visible=False,
     ),
 
-# ---- vllm/envs.py lines 20129-20157 (VLLM_FLASH_V100_XQA_SPLIT_REDUCE_D_TILE) ----
+# ---- vllm/envs.py lines 19951-19979 (VLLM_FLASH_V100_XQA_SPLIT_REDUCE_D_TILE) ----
     "VLLM_FLASH_V100_XQA_SPLIT_REDUCE_D_TILE": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_XQA_SPLIT_REDUCE_D_TILE"),
         description=(

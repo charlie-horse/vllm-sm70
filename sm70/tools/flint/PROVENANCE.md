@@ -1,19 +1,10 @@
 # Provenance: sm70/tools/flint/
 
-Source: charlie-horse/vLLM, commit cf9492a01eeca0cac731c0fa62015e2c85aaf272.
-License: Apache-2.0 (SPDX headers in the files). Text unchanged.
+The files here are original to vllm-sm70. License: Apache-2.0 (SPDX headers
+in the files).
 
-| file here | source path | source last touch |
-|---|---|---|
-| `convert_gguf.py` | `vllm/models/flint/convert_gguf.py` | 90c783594 |
-| `gguf_nvfp4.py` | `vllm/models/flint/gguf_nvfp4.py` (imported by the converter) | 90c783594 |
-| `agent_e2e.py` | `tools/flint/agent_e2e.py` | 55aa87e21 |
-| `needle.py` | `tools/flint/needle.py` | 55aa87e21 |
-| `fp16_range_audit.py` | `tools/flint/fp16_range_audit.py` | 0f6264c6c |
-| `sm70_validate.sh` | `tools/flint/sm70_validate.sh` | 8a7706357 |
-
-`fp16_range_audit.py` and `sm70_validate.sh` use source-tree paths and do
-not run from here unedited.
+`fp16_range_audit.py` and `sm70_validate.sh` use the paths of a full vLLM
+source tree and do not run from here unedited.
 
 ## Converter inputs
 
