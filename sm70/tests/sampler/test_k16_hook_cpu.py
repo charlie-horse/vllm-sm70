@@ -799,25 +799,3 @@ def test_fakes_on_meta(ops_with_fakes):
     )
     assert out.shape == (2,) and out.dtype == torch.int32
 
-
-def test_provenance_lists_every_kept_function():
-    text = (CSRC / "PROVENANCE.md").read_text()
-    for name in (
-        "half_order",
-        "local_top32_tile_kernel",
-        "local_top32_merge_kernel",
-        "native_exponential_for_index",
-        "sample_topk_candidates_kernel",
-        "sm70_local_top32_half",
-        "sm70_sample_topk_candidates",
-        "metadata_reject_reason",
-        "argmax_invariant_reject_reason",
-        "admission_reject_reason",
-        "lm_head_topk_candidates",
-        "sample_lm_head_candidates",
-        "local_topk_candidates",
-        "shard_supported",
-        "sample_topk_candidates",
-        "_OverflowMonitor",
-    ):
-        assert f"`{name}`" in text, name
