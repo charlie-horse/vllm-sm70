@@ -1,8 +1,7 @@
 # Provenance: qwen
 
-`dflash_sm70.py` is ported from charlie-horse/vLLM (a vLLM fork) at commit
-`cf9492a`, under `vllm/model_executor/models/`; it is not a byte-identical
-copy. License: Apache-2.0, as vLLM (SPDX header kept).
+`dflash_sm70.py` is ported from 1CatAI/1Cat-vLLM at commit `4d57473db67e`,
+under `vllm/model_executor/models/`; it is not a byte-identical copy. License: Apache-2.0, as vLLM (SPDX header kept).
 
 | Source | Here |
 |---|---|

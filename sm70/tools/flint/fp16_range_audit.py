@@ -65,7 +65,7 @@ How it works: the hooks live in the worker processes. The tool passes
 drives it with named ``LLM.collective_rpc`` calls whose arguments and results
 are plain JSON-like data, so no ``VLLM_ALLOW_INSECURE_SERIALIZATION`` is
 needed (``LLM.apply_model`` would ship a pickled callable). It forces
-``enforce_eager=True`` and torch.compile mode NONE: in this fork
+``enforce_eager=True`` and torch.compile mode NONE: in this vLLM tree
 ``enforce_eager`` alone only disables CUDA graphs, and a compiled forward
 would bypass Python hooks. Prefix caching defaults to off so every prompt
 token is prefilled and measured. Prompts run one at a time.
