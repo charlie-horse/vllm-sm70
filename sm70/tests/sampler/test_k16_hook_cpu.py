@@ -681,7 +681,7 @@ def test_exactly_the_two_ops_are_defined():
     assert set(sm70_schemas(area="sampler")) == EXPECTED_OPS
 
 
-def test_schemas_are_the_fork_schemas():
+def test_sampler_op_schemas():
     schemas = sm70_schemas(area="sampler")
     assert schemas["sm70_local_top32_half"] == (
         "sm70_local_top32_half(Tensor logits, int vocab_start, int num_valid) -> Tensor"
@@ -735,7 +735,7 @@ def test_kernel_constants_match_python():
     assert const("kMaxRows") == ops.MAX_KERNEL_ROWS
 
 
-def test_no_fork_namespace_or_sidecar_left():
+def test_no_legacy_namespace_or_sidecar_left():
     bad = []
     for path in sorted(CSRC.iterdir()):
         if path.suffix not in (".cu", ".cpp", ".cmake"):

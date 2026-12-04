@@ -32,7 +32,7 @@ echo "tuning: $(env | grep -E '^VLLM_SM70_[A-Z0-9]+_TUNE_SMALL_SHAPES=' | sort |
 : "${FLINT_SM70_CHECKPOINT:?set FLINT_SM70_CHECKPOINT}"
 : "${FLINT_SM70_T4_SEQS_DIR:?set FLINT_SM70_T4_SEQS_DIR}"
 : "${FLINT_SM70_T4_ENVELOPE:?set FLINT_SM70_T4_ENVELOPE}"
-: "${FLINT_SM70_FORK_SCORES_DIR:?set FLINT_SM70_FORK_SCORES_DIR}"
+: "${FLINT_SM70_REF_SCORES_DIR:?set FLINT_SM70_REF_SCORES_DIR}"
 F=sm70/tests/models/test_m5_flint_sm70.py
 MUT_DIR=sm70/tests/models/m5_mutations
 [[ -f "$F" && -f "$MUT_DIR/sitecustomize.py" ]] || { echo "run from the repo root"; exit 2; }
@@ -41,7 +41,7 @@ OUT="${OUT:-./out/m5-mutation/$(date +%Y%m%dT%H%M)}"
 mkdir -p "$OUT" || { echo "cannot create $OUT"; exit 2; }
 
 declare -A NODE=(
-  [t4d]="$F::test_t4d_graphs_vs_fork_graphs"
+  [t4d]="$F::test_t4d_graphs_vs_ref_graphs"
   [t7]="$F::test_t7_unfused_path_matches"
 )
 declare -A MUST=(
@@ -142,7 +142,7 @@ for mut in "${MUTS[@]}"; do
         && extra=" (no 'K12 M<=2 decode admitted' line: decode not admitted in this build/config)"
       VERDICT[$name.$mut]="${tag}NOT FIRED (installed but never changed a call)$extra"
     elif [[ $RUN_RC -ne 0 && $n -gt 0 && $f -gt 0 && $e -eq 0 && $k -eq 0 \
-            && $msg == *outside*fork* ]]; then
+            && $msg == *outside*reference* ]]; then
       VERDICT[$name.$mut]="${tag}CAUGHT: $msg"; continue
     else
       VERDICT[$name.$mut]="${tag}NOT CAUGHT (rc $RUN_RC, tests=$n failures=$f errors=$e skipped=$k): $msg"

@@ -6,9 +6,9 @@
 # with "covered by T4e" (exact T4b needs VLLM_SM70_FLASH_V100=0); that skip is
 # accepted only if t4e passes in the same run.
 # Required env: VLLM_PY, FLINT_SM70_CHECKPOINT, FLINT_SM70_GOLDEN,
-# FLINT_SM70_T4_SEQS_DIR, FLINT_SM70_T4_ENVELOPE, FLINT_SM70_FORK_SCORES_DIR
+# FLINT_SM70_T4_SEQS_DIR, FLINT_SM70_T4_ENVELOPE, FLINT_SM70_REF_SCORES_DIR
 # (inputs from m5_teacher_forced.py, see docs/checks.md#gpu-gate). Optional:
-# FLINT_SM70_T5_FORK_GOLDEN_SCORES (T5 near-tie scoring), OUT (log dir),
+# FLINT_SM70_T5_REF_GOLDEN_SCORES (T5 near-tie scoring), OUT (log dir),
 # M5_NODES (subset of the node names below), M5_MUTATION (m5_mutation_check.sh).
 # FLINT_SM70_OURS_NOISE defaults to $OUT/ours_eager_vs_eager.json, which t4c
 # writes, so t4c runs first; if t4c fails, t4a/t4d/t4e/t7 are NOT COUNTED.
@@ -32,9 +32,9 @@ echo "tuning: $(env | grep -E '^VLLM_SM70_[A-Z0-9]+_TUNE_SMALL_SHAPES=' | sort |
 : "${FLINT_SM70_CHECKPOINT:?set FLINT_SM70_CHECKPOINT}"
 : "${FLINT_SM70_GOLDEN:?set FLINT_SM70_GOLDEN}"
 : "${FLINT_SM70_T4_SEQS_DIR:?set FLINT_SM70_T4_SEQS_DIR (dir of setK.json)}"
-: "${FLINT_SM70_T4_ENVELOPE:?set FLINT_SM70_T4_ENVELOPE (fork envelope JSON)}"
-: "${FLINT_SM70_FORK_SCORES_DIR:?set FLINT_SM70_FORK_SCORES_DIR (fork scores)}"
-for d in "$FLINT_SM70_T4_SEQS_DIR" "$FLINT_SM70_FORK_SCORES_DIR"; do
+: "${FLINT_SM70_T4_ENVELOPE:?set FLINT_SM70_T4_ENVELOPE (reference envelope JSON)}"
+: "${FLINT_SM70_REF_SCORES_DIR:?set FLINT_SM70_REF_SCORES_DIR (reference scores)}"
+for d in "$FLINT_SM70_T4_SEQS_DIR" "$FLINT_SM70_REF_SCORES_DIR"; do
   [[ -d "$d" ]] || { echo "not a directory: $d"; exit 2; }
 done
 [[ -f "$FLINT_SM70_T4_ENVELOPE" ]] || { echo "missing $FLINT_SM70_T4_ENVELOPE"; exit 2; }
@@ -51,8 +51,8 @@ declare -A NODE=(
   [t4b]="$F::test_t4b_graph_replay_exact"
   [t4e]="$F::test_t4e_forced_decode_eager_vs_graphs_only"
   [t4c]="$F::test_t4c_eager_repeatable_across_engine_instances"
-  [t4d]="$F::test_t4d_graphs_vs_fork_graphs"
-  [t5]="$F::test_t5_golden_tokens_vs_fork"
+  [t4d]="$F::test_t4d_graphs_vs_ref_graphs"
+  [t5]="$F::test_t5_golden_tokens_vs_ref"
   [t7]="$F::test_t7_unfused_path_matches"
   [t2]="$F::test_t2_triton_kernel_bitwise_vs_reference"
   [t3]="$F::test_t3_checkpoint_loads"

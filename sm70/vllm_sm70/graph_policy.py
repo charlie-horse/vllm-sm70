@@ -199,7 +199,7 @@ def apply(vllm_config: Any) -> None:
         _memory_env_written = True
         _info_once(
             "vllm_sm70: %s=0 (V1 runner: CUDA graph memory is not taken from "
-            "the KV budget, as on the fork); %s=0 restores upstream's estimate",
+            "the KV budget); %s=0 restores upstream's estimate",
             UPSTREAM_MEMORY_ENV,
             MEMORY_SWITCH,
         )
