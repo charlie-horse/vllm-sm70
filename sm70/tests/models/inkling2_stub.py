@@ -520,15 +520,14 @@ class _Probe:
         self.num_blocks = self.pool.num_gpu_blocks
         self.groups = []
         for group in scheduler.kv_cache_config.kv_cache_groups:
-            spec = group.kv_cache_spec
-            spec = next(iter(getattr(spec, "kv_cache_specs", {None: spec}).values()))
+            spec = next(iter(group.kv_cache_specs.values()))
             self.groups.append(
                 {
                     "spec": type(spec).__name__,
                     "layers": len(group.layer_names),
-                    "block_size": int(group.kv_cache_spec.block_size),
-                    "page_bytes": int(group.kv_cache_spec.page_size_bytes),
-                    "window": getattr(spec, "sliding_window", None),
+                    "block_size": int(group.block_size),
+                    "page_bytes": int(group.page_size_bytes),
+                    "window": getattr(group.manager_config.params, "sliding_window", None),
                     "peak": 0,
                 }
             )
@@ -688,14 +687,13 @@ def run_scenarios(options: dict[str, Any]) -> dict[str, Any]:
     (model_dir / "config.json").write_text(json.dumps(config))
     _add_import_path(str(pathlib.Path(__file__).resolve().parent))
     if options.get("cpu"):
-        os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
         _use_cpu_platform()
         register(config_hook=False)
     else:
         _install_plugin(str(work_dir))
         register()
 
-    from vllm_sm70.models.inkling2_sm70.configs import Inkling2ModelConfig
+    from vllm.models.inkling2.configs import Inkling2ModelConfig
 
     text_config = Inkling2ModelConfig(**config["text_config"])
     reference = Reference(text_config)

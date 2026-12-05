@@ -54,7 +54,7 @@ TOLS = {torch.float32: 1e-4, torch.float16: 1e-2}
 
 
 def _config():
-    from vllm_sm70.models.inkling2_sm70.configs import Inkling2DSparkConfig
+    from vllm.models.inkling2.configs import Inkling2DSparkConfig
 
     return Inkling2DSparkConfig(
         block_size=BLOCK,

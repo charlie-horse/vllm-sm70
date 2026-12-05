@@ -167,12 +167,8 @@ def test_hook_takes_a_staged_dspark_draft_only(device, route_log, monkeypatch, s
         draft_model_config=SimpleNamespace(hf_config=draft.draft_config(DATA)),
     )
     cfg = _vllm_config(spec=spec)
-    cfg.use_v2_model_runner = True
     if switch is None:
         icfg.Inkling2Sm70ModelConfig.verify_and_update_config(cfg)
-        v1 = _vllm_config(spec=spec)
-        with pytest.raises(ValueError, match="VLLM_USE_V2_MODEL_RUNNER=1"):
-            icfg.Inkling2Sm70ModelConfig.verify_and_update_config(v1)
         return
     with pytest.raises(ValueError, match="VLLM_SM70_INKLING_DSPARK=0"):
         icfg.Inkling2Sm70ModelConfig.verify_and_update_config(cfg)
@@ -236,7 +232,6 @@ def test_hook_sets_the_speculation_schedule(
         draft_model_config=SimpleNamespace(hf_config=draft.draft_config(DATA)),
     )
     cfg = _vllm_config(spec=spec, sm70=None if sm70 is None else {"inkling2": sm70})
-    cfg.use_v2_model_runner = True
     cfg.scheduler_config.max_num_seqs = 4
     icfg.Inkling2Sm70ModelConfig.verify_and_update_config(cfg)
     assert spec.num_speculative_tokens_per_batch_size == want_schedule
@@ -261,7 +256,6 @@ def test_hook_refuses_more_verified_tokens_than_drafts(device, route_log):
         draft_model_config=SimpleNamespace(hf_config=draft.draft_config(DATA)),
     )
     cfg = _vllm_config(spec=spec, sm70={"inkling2": {"dspark_spec_tokens": 8}})
-    cfg.use_v2_model_runner = True
     with pytest.raises(ValueError, match="dspark_spec_tokens must be 1 to"):
         icfg.Inkling2Sm70ModelConfig.verify_and_update_config(cfg)
 
@@ -491,7 +485,6 @@ def test_hook_adds_mixed_graph_sizes(
             draft_model_config=SimpleNamespace(hf_config=draft.draft_config(DATA)),
         )
     cfg = _vllm_config(spec=spec)
-    cfg.use_v2_model_runner = True
     cfg.scheduler_config.max_num_seqs = max_num_seqs
     cfg.scheduler_config.max_num_batched_tokens = 512
     cfg.compilation_config.cudagraph_capture_sizes = None

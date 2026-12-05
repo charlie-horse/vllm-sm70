@@ -22,17 +22,16 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import nn
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheSpec,
-    SlidingWindowSpec,
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.models.inkling2.configs import Inkling2ModelConfig
     from vllm.v1.attention.backend import AttentionBackend
-
-    from .configs import Inkling2ModelConfig
 
 __all__ = [
     "ATTN",
@@ -174,16 +173,18 @@ class Inkling2AttentionCache(_CacheOwner):
 
         return Inkling2AttentionBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        common = {
-            "block_size": vllm_config.cache_config.block_size,
-            "num_kv_heads": self.num_kv_heads,
-            "head_size": self.head_dim,
-            "dtype": self.dtype,
-        }
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        spec = AttentionSpec(
+            block_size=vllm_config.cache_config.block_size,
+            num_kv_heads=self.num_kv_heads,
+            head_size=self.head_dim,
+            dtype=self.dtype,
+        )
         if self.sliding_window is None:
-            return FullAttentionSpec(**common)
-        return SlidingWindowSpec(**common, sliding_window=self.sliding_window)
+            return FullAttentionManager.layer_config(spec)
+        return SlidingWindowManager.layer_config(
+            spec, sliding_window=self.sliding_window
+        )
 
 
 class Inkling2ConvState(_CacheOwner):
@@ -254,14 +255,16 @@ class Inkling2ConvState(_CacheOwner):
 
         return Inkling2SconvBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        return SlidingWindowSpec(
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        spec = AttentionSpec(
             block_size=self.block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_size,
             head_size_v=0,  # the four streams fill head_size
             dtype=self.dtype,
-            sliding_window=self.sliding_window,
+        )
+        return SlidingWindowManager.layer_config(
+            spec, sliding_window=self.sliding_window
         )
 
 
@@ -285,9 +288,11 @@ class Inkling2CacheOwners:
         owners: list[_CacheOwner] = [*self.attn.values(), *self.conv.values()]
         return {owner.prefix: owner for owner in owners}
 
-    def kv_cache_specs(self, vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
+    def kv_cache_configs(
+        self, vllm_config: VllmConfig
+    ) -> dict[str, KVCacheLayerConfig]:
         return {
-            name: owner.get_kv_cache_spec(vllm_config)
+            name: owner.get_kv_cache_config(vllm_config)
             for name, owner in self.named_owners().items()
         }
 

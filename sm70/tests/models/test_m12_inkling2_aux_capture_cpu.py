@@ -54,7 +54,7 @@ def _target_config():
 
 @pytest.fixture(scope="module")
 def draft_hf_config():
-    from vllm_sm70.models.inkling2_sm70.configs import Inkling2DSparkConfig
+    from vllm.models.inkling2.configs import Inkling2DSparkConfig
 
     return Inkling2DSparkConfig.from_target(_target_config())
 

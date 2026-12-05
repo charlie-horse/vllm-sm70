@@ -84,7 +84,6 @@ def _engine(schedule=None, max_num_seqs=4):
     return SimpleNamespace(
         speculative_config=spec,
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
-        use_v2_model_runner=True,
     )
 
 

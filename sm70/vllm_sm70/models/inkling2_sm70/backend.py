@@ -11,8 +11,8 @@ A step is decode-only (``decode_only``) when it runs as a FULL decode graph:
 q tokens per request (q in ``decode_query_lens``), zero-token requests last.
 Its ops read no host data and their shapes depend on the token tensors and
 block-table width alone. VLLM_SM70_INKLING_DECODE_GRAPH=0, or a per-visit
-dump, marks no step decode-only. On the V2 runner a step builds once per
-(builder class, spec). The backends declare the LBNHC layout.
+dump, marks no step decode-only. A step builds once per (builder class,
+spec). The backends declare the LBNHC layout.
 """
 
 from __future__ import annotations
@@ -79,12 +79,7 @@ def decode_query_len(vllm_config: Any) -> int:
     with a speculative config (UP v1/attention/backend.py
     ``max_decode_query_len``), else 1."""
     spec = getattr(vllm_config, "speculative_config", None)
-    k = int(getattr(spec, "num_speculative_tokens", None) or 0)
-    # The V1 runner's parallel drafter appends k mask slots per request.
-    v1_parallel = getattr(spec, "parallel_drafting", False) and not getattr(
-        vllm_config, "use_v2_model_runner", False
-    )
-    return 1 + (2 * k if v1_parallel else k)
+    return 1 + int(getattr(spec, "num_speculative_tokens", None) or 0)
 
 
 def decode_query_lens(vllm_config: Any) -> tuple[int, ...]:
@@ -294,10 +289,6 @@ class _StepBuilds:
 _step_builds = _StepBuilds()
 
 
-def _uses_v2_runner(vllm_config: Any) -> bool:
-    return bool(getattr(vllm_config, "use_v2_model_runner", False))
-
-
 class _Builder(AttentionMetadataBuilder):
     """Common part of both builders. The metadata of two groups with equal
     specs differs in the block table and slot mapping only."""
@@ -332,7 +323,6 @@ class _Builder(AttentionMetadataBuilder):
         )
         # Verify requests (q tokens) are ordered as decodes.
         self._init_reorder_batch_threshold(decode_query_len(vllm_config))
-        self._reuse_step_builds = _uses_v2_runner(vllm_config)
 
     def build(
         self,
@@ -341,8 +331,6 @@ class _Builder(AttentionMetadataBuilder):
         fast_build: bool = False,
     ) -> Any:
         cm = common_attn_metadata
-        if not self._reuse_step_builds:
-            return self._build(cm)
         key = (type(self), self.kv_cache_spec)
         hit = _step_builds.get(cm, key)
         if hit is not None:
@@ -355,9 +343,7 @@ class _Builder(AttentionMetadataBuilder):
         raise NotImplementedError
 
     def _token_fields(self, cm: CommonAttentionMetadata) -> dict[str, Any]:
-        """``_TokenIndex.fill`` of `cm`; on V2 once per step for all builders."""
-        if not self._reuse_step_builds:
-            return self.token_index.fill(cm, replays_decode_graph(self.vllm_config, cm))
+        """``_TokenIndex.fill`` of `cm`, once per step for all builders."""
         fields = _step_builds.get(cm, _TokenIndex)
         if fields is None:
             fields = self.token_index.fill(

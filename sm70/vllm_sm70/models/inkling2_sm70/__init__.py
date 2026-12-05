@@ -2,10 +2,9 @@
 """Inkling 2 (looped, e.g. Inkling 2 Mini) on SM70.
 
 The model ``Inkling2LoopSm70ForConditionalGeneration`` (model.py, loop.py,
-layers.py: the text stack on one TP rank), upstream's Inkling 2 config
-classes vendored unchanged (configs.py, see PROVENANCE.md) and their SM70
-subclasses (sm70_configs.py), the renderer mode and the reasoning and tool
-parsers ``inkling2_sm70`` (renderer.py, inkling2_encoding.py, parsers.py).
+layers.py: the text stack on one TP rank), SM70 subclasses of upstream's
+Inkling 2 config classes (sm70_configs.py), the renderer mode and the
+reasoning and tool parsers ``inkling2_sm70`` (renderer.py, parsers.py).
 Serve args select the model with ``--hf-overrides '{"architectures":
 ["Inkling2LoopSm70ForConditionalGeneration"]}'``.
 The config classes (``inkling2_dspark`` included), the renderer mode and the
@@ -52,19 +51,25 @@ _registered = False
 def register_configs() -> None:
     """Add the Inkling 2 config classes to vLLM's ``_CONFIG_REGISTRY``.
 
-    Idempotent. A model type that already has another class keeps it (a vLLM
-    that ships its own Inkling 2 configs wins) and is logged once per call.
-    Imports transformers' config base only: no model, Triton or CUDA module.
+    Idempotent. Replaces vLLM's own entries (a class name, or a class of
+    ``vllm.models.inkling2.configs``). A model type that has a class from
+    elsewhere keeps it and is logged once per call. Imports transformers'
+    config base and upstream's config module only: no model, Triton or CUDA
+    module.
     """
     from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
-    from .sm70_configs import CONFIG_CLASSES
+    from .sm70_configs import CONFIG_CLASSES, UPSTREAM_CONFIG_MODULE
 
     for model_type, config_class in CONFIG_CLASSES.items():
         # dict.get, not []: LazyConfigDict.__getitem__ imports the class a
         # string entry names (UP transformers_utils/config.py:113-119).
         current = dict.get(_CONFIG_REGISTRY, model_type)
-        if current is None:
+        if (
+            current is None
+            or isinstance(current, str)
+            or getattr(current, "__module__", None) == UPSTREAM_CONFIG_MODULE
+        ):
             _CONFIG_REGISTRY[model_type] = config_class
         elif current is not config_class:
             logger.warning(
