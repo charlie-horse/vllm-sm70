@@ -23,6 +23,7 @@ logger = logging.getLogger("vllm.sm70")
 
 __all__ = [
     "OP_NAMES",
+    "ngram_q51_gather",
     "ple_gate",
     "ple_gate_ref",
     "ple_short_conv",
@@ -43,6 +44,7 @@ OP_NAMES = (
     "qsa_sparse_attention",
     "ple_gate",
     "ple_short_conv",
+    "ngram_q51_gather",
 )
 _KERNELS: dict[str, Callable[..., Any]] = {}
 _kernels_loaded = False
@@ -346,3 +348,10 @@ def ple_gate(*args: Any) -> tuple[torch.Tensor, torch.Tensor]:
 
 def ple_short_conv(*args: Any) -> torch.Tensor:
     return _pick("ple_short_conv", ple_short_conv_ref, args)(*args)
+
+
+def ngram_q51_gather(*args: Any) -> torch.Tensor:
+    """(table, row_ids): n-gram table rows as fp16 (qwen4_gguf/ngram_q51.py)."""
+    from vllm_sm70.models.qwen4_gguf.ngram_q51 import ngram_q51_gather_ref
+
+    return _pick("ngram_q51_gather", ngram_q51_gather_ref, args)(*args)
