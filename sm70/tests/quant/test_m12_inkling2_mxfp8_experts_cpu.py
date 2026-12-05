@@ -299,6 +299,7 @@ def test_no_host_sync_on_the_held_route():
 # --- interpreted kernels ----------------------------------------------------------------
 
 
+@pytest.mark.integration
 def test_interpreted_suite():
     """Run this module again with TRITON_INTERPRET=1 and require the
     interpreted cases to pass, none skipped."""

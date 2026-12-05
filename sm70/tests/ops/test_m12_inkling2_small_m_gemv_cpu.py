@@ -278,6 +278,7 @@ def test_interpreted_lm_head_up_to_four_rows(rows, monkeypatch):
 # --- interpreted child run ------------------------------------------------------------
 
 
+@pytest.mark.integration
 def test_interpreted_suite():
     """Run this module again with TRITON_INTERPRET=1 (Triton reads it at
     import) and require the interpreted cases to pass, none skipped."""
