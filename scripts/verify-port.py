@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Compare ported code against its source tree (--fork), entity by entity.
+"""Compare ported code against its source tree (--source), entity by entity.
 
-    scripts/verify-port.py --port sm70/csrc/foo.cu --fork ../src/csrc/foo.cu
-    scripts/verify-port.py --diff pr.diff --port-root . --fork ../src
+    scripts/verify-port.py --port sm70/csrc/foo.cu --source ../src/csrc/foo.cu
+    scripts/verify-port.py --diff pr.diff --port-root . --source ../src
 
 Python is split with `ast`; C++/CUDA with a comment-aware brace matcher.
 The source side is first rewritten with the rules in scripts/verify-port.toml,
@@ -69,7 +69,7 @@ class Config:
         rules = []
         for r in data.get("rule", []):
             flags = re.MULTILINE | (re.DOTALL if r.get("dotall") else 0)
-            rules.append(Rule(r["name"], r.get("lang", "all"), r.get("side", "fork"),
+            rules.append(Rule(r["name"], r.get("lang", "all"), r.get("side", "source"),
                               re.compile(r["pattern"], flags), r.get("repl", ""),
                               tuple(r.get("exclude_paths", []))))
         pats = lambda k: [re.compile(p) for p in data.get(k, {}).get("patterns", [])]
@@ -539,11 +539,11 @@ def body_diff(fe: Entity, pe: Entity, ctx: int) -> list[str]:
         if e.file.endswith(tuple(PY_EXT)):
             return e.body.splitlines()
         return [s.strip() for s in re.split(r"(?<=[;{}])\s", e.body) if s.strip()]
-    return list(difflib.unified_diff(lines(fe), lines(pe), f"fork/{fe.file}:{fe.line}",
+    return list(difflib.unified_diff(lines(fe), lines(pe), f"source/{fe.file}:{fe.line}",
                                      f"port/{pe.file}:{pe.line}", n=ctx, lineterm=""))
 
 
-def compare(fork: Tree, port: Tree, cfg: Config, ctx: int) -> list[dict]:
+def compare(source: Tree, port: Tree, cfg: Config, ctx: int) -> list[dict]:
     res = []
     matched_f, matched_p = set(), set()
 
@@ -551,7 +551,7 @@ def compare(fork: Tree, port: Tree, cfg: Config, ctx: int) -> list[dict]:
     # group, pair identical bodies first, then the most similar bodies, so
     # overloads and same-named helpers in different files pair correctly.
     groups: dict[tuple[str, str], tuple[list[str], list[str]]] = {}
-    for k, e in fork.entities.items():
+    for k, e in source.entities.items():
         groups.setdefault((_name(k), e.kind), ([], []))[0].append(k)
     for k, e in port.entities.items():
         groups.setdefault((_name(k), e.kind), ([], []))[1].append(k)
@@ -566,7 +566,7 @@ def compare(fork: Tree, port: Tree, cfg: Config, ctx: int) -> list[dict]:
         fl, pl = list(fks), list(pks)
         for fk in list(fl):
             for pk in pl:
-                if fork.entities[fk].body == port.entities[pk].body:
+                if source.entities[fk].body == port.entities[pk].body:
                     pairs.append((fk, pk))
                     fl.remove(fk)
                     pl.remove(pk)
@@ -574,8 +574,8 @@ def compare(fork: Tree, port: Tree, cfg: Config, ctx: int) -> list[dict]:
         scored = []
         for fk in fl:
             for pk in pl:
-                sm = difflib.SequenceMatcher(None, fork.entities[fk].body, port.entities[pk].body, autojunk=False)
-                same_file = Path(fork.entities[fk].file).name == Path(port.entities[pk].file).name
+                sm = difflib.SequenceMatcher(None, source.entities[fk].body, port.entities[pk].body, autojunk=False)
+                same_file = Path(source.entities[fk].file).name == Path(port.entities[pk].file).name
                 scored.append((sm.quick_ratio() if len(fl) * len(pl) > 400 else sm.ratio(), same_file, fk, pk))
         scored.sort(reverse=True)
         used_f, used_p = set(), set()
@@ -586,10 +586,10 @@ def compare(fork: Tree, port: Tree, cfg: Config, ctx: int) -> list[dict]:
                 pairs.append((fk, pk))
 
     for fk, pk in pairs:
-        fe, pe = fork.entities[fk], port.entities[pk]
+        fe, pe = source.entities[fk], port.entities[pk]
         matched_f.add(fk)
         matched_p.add(pk)
-        r = dict(name=_bare(pk), kind=pe.kind, fork=f"{fe.file}:{fe.line}", port=f"{pe.file}:{pe.line}")
+        r = dict(name=_bare(pk), kind=pe.kind, source=f"{fe.file}:{fe.line}", port=f"{pe.file}:{pe.line}")
         if fe.body == pe.body:
             r["status"] = "IDENTICAL"
         else:
@@ -600,7 +600,7 @@ def compare(fork: Tree, port: Tree, cfg: Config, ctx: int) -> list[dict]:
         res.append(r)
 
     # Body-identical but renamed/moved.
-    drop = {k: e for k, e in fork.entities.items() if k not in matched_f}
+    drop = {k: e for k, e in source.entities.items() if k not in matched_f}
     new = {k: e for k, e in port.entities.items() if k not in matched_p}
     def anon(e: Entity) -> str:
         last = re.split(r"::|\.", _bare(e.key).split("#")[0])[-1]
@@ -617,19 +617,19 @@ def compare(fork: Tree, port: Tree, cfg: Config, ctx: int) -> list[dict]:
             fe = drop.pop(fk)
             new.pop(pk)
             res.append(dict(name=_bare(pk), kind=pe.kind, status="MOVED", was=_bare(fk),
-                            fork=f"{fe.file}:{fe.line}", port=f"{pe.file}:{pe.line}"))
+                            source=f"{fe.file}:{fe.line}", port=f"{pe.file}:{pe.line}"))
 
     for k, e in drop.items():
         exp = any(p.search(_bare(k)) for p in cfg.expected_dropped)
         res.append(dict(name=_bare(k), kind=e.kind, status="DROPPED(expected)" if exp else "DROPPED",
-                        fork=f"{e.file}:{e.line}"))
+                        source=f"{e.file}:{e.line}"))
     for k, e in new.items():
         exp = any(p.search(_bare(k)) for p in cfg.expected_new)
         res.append(dict(name=_bare(k), kind=e.kind, status="NEW(expected)" if exp else "NEW",
                         port=f"{e.file}:{e.line}"))
     order = {"CHANGED": 0, "DROPPED": 1, "NEW": 2, "MOVED": 3, "DROPPED(expected)": 4,
              "NEW(expected)": 5, "IDENTICAL": 6}
-    res.sort(key=lambda r: (order[r["status"]], r.get("port") or r.get("fork") or "", r["name"]))
+    res.sort(key=lambda r: (order[r["status"]], r.get("port") or r.get("source") or "", r["name"]))
     return res
 
 
@@ -671,22 +671,22 @@ def files_from_diff(diff: str, root: Path) -> list[Path]:
 
 # ---------------------------------------------------------------- report
 
-def report(res: list[dict], fork: Tree, port: Tree, show_identical: bool, out) -> None:
+def report(res: list[dict], source: Tree, port: Tree, show_identical: bool, out) -> None:
     from collections import Counter
     c = Counter(r["status"] for r in res)
     w = out.write
     w("# verify-port report\n\n")
-    w(f"fork: {len(fork.files)} files under {fork.base}\nport: {len(port.files)} files under {port.base}\n")
+    w(f"source: {len(source.files)} files under {source.base}\nport: {len(port.files)} files under {port.base}\n")
     w("summary: " + "  ".join(f"{k}={c[k]}" for k in
       ["IDENTICAL", "CHANGED", "MOVED", "NEW", "NEW(expected)", "DROPPED", "DROPPED(expected)"] if c[k]) + "\n")
-    for t in (fork, port):
+    for t in (source, port):
         for e in t.errors:
             w(f"ERROR ({t.side}): {e}\n")
-    if fork.rule_hits:
-        w("\nnormalization rules applied to fork:\n")
-        for f, hits in fork.rule_hits.items():
+    if source.rule_hits:
+        w("\nnormalization rules applied to source:\n")
+        for f, hits in source.rule_hits.items():
             w(f"  {Path(f).name}: {'; '.join(hits)}\n")
-    w("\n| status | kind | name | fork | port | flags |\n|---|---|---|---|---|---|\n")
+    w("\n| status | kind | name | source | port | flags |\n|---|---|---|---|---|---|\n")
     for r in res:
         if r["status"] == "IDENTICAL" and not show_identical:
             continue
@@ -694,7 +694,7 @@ def report(res: list[dict], fork: Tree, port: Tree, show_identical: bool, out) -
         fl = ",".join(r.get("flags", []))
         if "similarity" in r:
             fl = (fl + " " if fl else "") + f"sim={r['similarity']}"
-        w(f"| {r['status']} | {r['kind']} | `{name}` | {r.get('fork', '')} | {r.get('port', '')} | {fl} |\n")
+        w(f"| {r['status']} | {r['kind']} | `{name}` | {r.get('source', '')} | {r.get('port', '')} | {fl} |\n")
     if not show_identical and c["IDENTICAL"]:
         w(f"\n({c['IDENTICAL']} IDENTICAL rows hidden; pass --show-identical)\n")
     for r in res:
@@ -705,7 +705,7 @@ def report(res: list[dict], fork: Tree, port: Tree, show_identical: bool, out) -
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--fork", nargs="+", type=Path, required=True, help="fork file(s) or dir(s)")
+    ap.add_argument("--source", nargs="+", type=Path, required=True, help="source file(s) or dir(s)")
     ap.add_argument("--port", nargs="*", type=Path, default=[], help="ported file(s) or dir(s)")
     ap.add_argument("--diff", type=Path, help="PR diff; ported files = files it adds/changes under --port-root")
     ap.add_argument("--port-root", type=Path, default=Path("."))
@@ -715,7 +715,7 @@ def main(argv=None) -> int:
     ap.add_argument("--context", type=int, default=3)
     ap.add_argument("--json", type=Path, help="also write machine-readable results here")
     ap.add_argument("--strict", action="store_true")
-    ap.add_argument("--list", action="store_true", help="just list the entities found in --fork and --port")
+    ap.add_argument("--list", action="store_true", help="just list the entities found in --source and --port")
     a = ap.parse_args(argv)
 
     cfg = Config.load(a.config)
@@ -724,17 +724,17 @@ def main(argv=None) -> int:
         port_paths += files_from_diff(a.diff.read_text(errors="replace"), a.port_root)
     if not port_paths:
         ap.error("give --port and/or --diff")
-    fork = collect(a.fork, "fork", cfg, a.by_file)
+    source = collect(a.source, "source", cfg, a.by_file)
     port = collect(port_paths, "port", cfg, a.by_file)
     if a.list:
-        for t in (fork, port):
+        for t in (source, port):
             for e in t.entities.values():
                 print(f"{t.side}\t{e.kind}\t{e.key}\t{e.file}:{e.line}\t{e.sig}")
             for err in t.errors:
                 print(f"{t.side}\tERROR\t{err}")
         return 0
-    res = compare(fork, port, cfg, a.context)
-    report(res, fork, port, a.show_identical, sys.stdout)
+    res = compare(source, port, cfg, a.context)
+    report(res, source, port, a.show_identical, sys.stdout)
     if a.json:
         a.json.write_text(json.dumps(res, indent=1))
     if a.strict and any(r["status"] in ("CHANGED", "NEW", "DROPPED") for r in res):

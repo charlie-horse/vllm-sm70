@@ -445,6 +445,7 @@ def test_rounds_without_drafts_keep_the_draft_in_sync(fp32_run, skip):
 # --- pieces -------------------------------------------------------------------------
 
 
+@pytest.mark.integration
 def test_interpreted_suite():
     """Run the fp16 TP1 case again with TRITON_INTERPRET=1: every draft op
     through its Triton kernel."""

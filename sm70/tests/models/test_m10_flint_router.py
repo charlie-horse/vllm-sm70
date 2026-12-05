@@ -10,7 +10,7 @@ CPU: the Flint MoE block's gate and router, and the real MoERunner built
 GPU (``-m gpu``), VLLM_SM70_FLINT_FUSED_ROUTER on vs off: G1 tiny random
   Flint (TP1, E256/K6): admitted on its one MoE layer, greedy tokens reported
   only. G2 checkpoint at TP2: admitted on all 47 MoE layers per rank, and
-  teacher-forced decode logprobs within 1.5x the fork's eager_vs_graphs
+  teacher-forced decode logprobs within 1.5x the reference eager_vs_graphs
   anchor. Greedy tokens are not gated: the router changes the FP32 summation
   order, which flips MoE top-6 near-ties. Skipped without SM70 GPUs.
 """
@@ -502,7 +502,7 @@ def _router_on_off(make_llm, prompts, n, monkeypatch, capfd, *, moe_layers, tp):
 
 @functools.cache
 def _m5_tests():
-    """test_m5_flint_sm70.py (T4 harness helpers: sequence sets, fork envelope,
+    """test_m5_flint_sm70.py (T4 harness helpers: sequence sets, reference envelope,
     scoring LLM, per-set gate), loaded by path under a private name."""
     path = pathlib.Path(__file__).with_name("test_m5_flint_sm70.py")
     spec = importlib.util.spec_from_file_location("_m5_t4_harness", path)
@@ -516,7 +516,7 @@ def _m5_tests():
 def test_g1_tiny_router_admitted(tmp_path, monkeypatch, capfd):
     """G1 (1 GPU): tiny Flint TP1, CUDA graphs: the router admitted with
     the switch on, absent with VLLM_SM70_FLINT_FUSED_ROUTER=0; greedy tokens
-    reported only (no fork envelope for random weights)."""
+    reported only (no reference envelope for random weights)."""
     path = _tiny_flint_dir(tmp_path)
     # 2 layers, mlp_only_layers=[0]: one MoE layer.
     _router_on_off(
@@ -541,7 +541,7 @@ T4_READY = bool(
 @needs_ckpt
 @pytest.mark.skipif(
     not T4_READY,
-    reason="set FLINT_SM70_T4_SEQS_DIR and FLINT_SM70_T4_ENVELOPE (fork calibration)",
+    reason="set FLINT_SM70_T4_SEQS_DIR and FLINT_SM70_T4_ENVELOPE (reference calibration)",
 )
 def test_g2_ckpt_tp2_router_on_off_within_envelope(monkeypatch, capfd):
     """G2 (2 GPUs): checkpoint TP2, CUDA graphs, router on vs off.
@@ -549,7 +549,7 @@ def test_g2_ckpt_tp2_router_on_off_within_envelope(monkeypatch, capfd):
     Gate 1: admitted on all 47 MoE layers on each rank, and absent off.
     Gate 2: teacher-forced decode (forced sequences, real decode
     steps under graph replay, max_num_seqs 1) of "on" vs "off" within 1.5x
-    the fork's eager_vs_graphs anchor per set (mean and max), the same gate
+    the reference eager_vs_graphs anchor per set (mean and max), the same gate
     as T4a in test_m5_flint_sm70.py. Both arms run graphs mode with tuning off (the harness
     default)."""
     m5 = _m5_tests()
@@ -580,4 +580,4 @@ def test_g2_ckpt_tp2_router_on_off_within_envelope(monkeypatch, capfd):
         None,
         env,
     )
-    assert not failures, f"G2 outside 1.5x the fork {pair} anchor: {failures}"
+    assert not failures, f"G2 outside 1.5x the reference {pair} anchor: {failures}"

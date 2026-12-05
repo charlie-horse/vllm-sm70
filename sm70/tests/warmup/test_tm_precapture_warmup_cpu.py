@@ -197,7 +197,7 @@ FLINT_CAPTURE = [1, 2, 4, 8, 16, 24, 32, 40]
 FLINT_CALLS = 6 * 8 + 19
 
 
-def test_flint_tp2_m_values_cover_capture_verify_and_fork_set():
+def test_flint_tp2_m_values_cover_capture_verify_and_pow2_set():
     mv = P.decode_m_values(vcfg(FLINT_CAPTURE, max_seqs=8, spec=4))
     assert mv.verify_m == 5
     assert mv.max_decode_m == 40

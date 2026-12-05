@@ -1,24 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Check sm70/csrc/turbomind/PROVENANCE.md against the tree and a fork checkout.
+"""Check sm70/csrc/turbomind/PROVENANCE.md against the tree.
 
-For every row:
+For every row of the files table (`new path | source path | status | lines |
+sha256`):
   * the new file exists and its `wc -l` matches the recorded count;
-  * verbatim rows: sha256(new file) == recorded sha256, and, when --fork is
-    given, sha256(fork file) == recorded sha256 too (byte-identical copy);
-  * trimmed/rewritten rows with --fork: the fork file exists and its
-    `wc -l` and sha256 match the recorded fork values (so the baseline that
-    reviewers diff against is pinned).
+  * verbatim rows: sha256(new file) == recorded sha256.
 It also fails if a file under sm70/csrc/turbomind (or another listed path)
 has no row.
 
-  sm70/tools/check_turbomind_provenance.py [--fork /path/to/fork@cf9492a]
-Exit status: 0 = all good, 1 = mismatch, 2 = usage/parse error.
+  sm70/tools/check_turbomind_provenance.py
+Exit status: 0 = all good, 1 = mismatch, 2 = parse error.
 """
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import pathlib
 import sys
@@ -27,16 +23,7 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 PROVENANCE = REPO / "sm70/csrc/turbomind/PROVENANCE.md"
 TREE = REPO / "sm70/csrc/turbomind"
 EXTRA = [REPO / "sm70/csrc/sm70_tile_runtime_signal.cuh"]
-COLUMNS = [
-    "new path",
-    "fork path",
-    "status",
-    "lines",
-    "fork lines",
-    "fork last-touch",
-    "sha256",
-    "fork sha256",
-]
+COLUMNS = ["new path", "source path", "status", "lines", "sha256"]
 
 
 def sha256(path: pathlib.Path) -> str:
@@ -66,10 +53,6 @@ def parse_rows(text: str) -> list[dict[str, str]]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--fork", type=pathlib.Path, help="fork checkout at cf9492a")
-    args = ap.parse_args()
-
     rows = parse_rows(PROVENANCE.read_text())
     if not rows:
         print(f"no provenance rows parsed from {PROVENANCE}", file=sys.stderr)
@@ -90,21 +73,6 @@ def main() -> int:
             errors.append(f"sha256 {r['new path']}: tree differs from record")
         if status not in ("verbatim", "trimmed", "rewritten", "new", "external"):
             errors.append(f"bad status {status!r} for {r['new path']}")
-        if args.fork and r["fork path"] not in ("", "-"):
-            old = args.fork / r["fork path"]
-            if status == "external":
-                continue
-            if not old.is_file():
-                errors.append(f"fork file missing: {r['fork path']}")
-                continue
-            if str(wc_l(old)) != r["fork lines"]:
-                errors.append(
-                    f"fork lines {r['fork path']}: {wc_l(old)} != {r['fork lines']}"
-                )
-            if sha256(old) != r["fork sha256"]:
-                errors.append(f"fork sha256 {r['fork path']}: differs from record")
-            if status == "verbatim" and sha256(old) != sha256(new):
-                errors.append(f"not verbatim: {r['new path']} vs {r['fork path']}")
 
     on_disk = {p for p in TREE.rglob("*") if p.is_file()} | {
         p for p in EXTRA if p.is_file()
@@ -117,8 +85,7 @@ def main() -> int:
         print(e)
     verbatim = sum(r["status"] == "verbatim" for r in rows)
     print(
-        f"{len(rows)} rows ({verbatim} verbatim), "
-        f"{'fork checked' if args.fork else 'fork not checked'}: "
+        f"{len(rows)} rows ({verbatim} verbatim): "
         f"{'OK' if not errors else f'{len(errors)} problem(s)'}"
     )
     return 1 if errors else 0

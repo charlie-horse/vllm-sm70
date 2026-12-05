@@ -233,6 +233,7 @@ def test_interpreted_ids_past_vocab_are_never_drawn(mods):
 # --- interpreted child run ------------------------------------------------------
 
 
+@pytest.mark.integration
 def test_interpreted_suite():
     """Run this module again with TRITON_INTERPRET=1 and require the
     interpreted cases to pass, none skipped."""

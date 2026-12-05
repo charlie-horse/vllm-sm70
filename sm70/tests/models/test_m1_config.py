@@ -1168,16 +1168,16 @@ def test_auto_resolution_rules():
     )
 
 
-def test_fp8_moe_stage_constants_match_fork_resolution():
-    """Fork cf9492a Sm70MoEFormatConfig.resolve (vllm/config/sm70_moe.py
-    :319-452) with the unit's env (nothing set)."""
+def test_fp8_moe_stage_constants_default_resolution():
+    """The FP8 MoE stage constants as the MoE format resolves them with no
+    environment overrides set."""
     from vllm_sm70.config import CONSTANTS
 
-    assert CONSTANTS["MOE_SINGLE_TOKEN_REDUCE"] == "weighted"  # :393-397
-    assert CONSTANTS["MOE_SINGLE_TOKEN_W2"] == "indexed"  # :381-391
-    assert CONSTANTS["MOE_SINGLE_TOKEN_W13"] == ("dense",)  # :371-379
+    assert CONSTANTS["MOE_SINGLE_TOKEN_REDUCE"] == "weighted"
+    assert CONSTANTS["MOE_SINGLE_TOKEN_W2"] == "indexed"
+    assert CONSTANTS["MOE_SINGLE_TOKEN_W13"] == ("dense",)
     assert CONSTANTS["FP8_MOE_LEGACY_COMPACT"] is True
-    assert CONSTANTS["FP8_MOE_COMPACT_EXACT_LAYOUT"] is True  # :344-349
+    assert CONSTANTS["FP8_MOE_COMPACT_EXACT_LAYOUT"] is True
     assert CONSTANTS["FP8_MOE_COMPACT_NATIVE_UNPERMUTE"] is False
     assert CONSTANTS["FP8_MOE_COMPACT_DECOMPOSED"] is False
     assert CONSTANTS["FP8_MOE_BATCHED_GEMM"] is True

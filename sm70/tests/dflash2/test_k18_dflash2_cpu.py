@@ -231,7 +231,7 @@ def test_admitted_set_is_exactly_the_tp2_drafts():
     assert set(dflash2.GEOMETRY) == wanted
 
 
-def test_fork_tp4_only_shapes_dropped():
+def test_tp4_only_shapes_dropped():
     # TP4-only shapes are not admitted; only the replicated (1280, 5120) is.
     for shape in [(1536, 5120), (5120, 1024), (8704, 5120), (5120, 4352)]:
         assert shape not in dflash2.GEOMETRY

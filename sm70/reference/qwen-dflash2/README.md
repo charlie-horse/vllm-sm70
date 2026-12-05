@@ -1,6 +1,6 @@
 # Reference: Qwen DFlash2 verifier bundle and Flash-V100 Qwen XQA variants
 
-Source: charlie-horse/vLLM, commit `cf9492a01`, at the source's relative
+Source: 1CatAI/1Cat-vLLM at commit `4d57473db67e`, at the source's relative
 paths. Files are byte-identical copies, except the two `*.excerpt` files:
 verbatim line ranges, each block headed by its source path and line numbers.
 Nothing here is built, imported, tested or linted (`nix/sm70-ext.nix` and
@@ -15,7 +15,7 @@ Nothing here is built, imported, tested or linted (`nix/sm70-ext.nix` and
   sampler, GDN linear attention, Gemma RMSNorm, and their Python wrappers;
   switch definitions in `vllm/envs.py.excerpt`.
 - `flash-attention-v100/kernel/flash_decode_paged.cu`: split-reduce XQA
-  kernels at lines 2893-3361, GQA-group-6 XQA routing at lines 6619-7148.
+  kernels at lines 2883-3351, GQA-group-6 XQA routing at lines 5595-6124.
 
 ## License
 

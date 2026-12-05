@@ -4,7 +4,7 @@ teacher-forced, at TP2: the correctness gate for that route.
 
 Same harness and limits as test_m10_flint_router.py and T4a in
 test_m5_flint_sm70.py: teacher-forced decode logprobs
-(sm70/scripts/m5_teacher_forced.py) of "on" vs "off" within 1.5x the fork's
+(sm70/scripts/m5_teacher_forced.py) of "on" vs "off" within 1.5x the reference
 eager_vs_graphs anchor per set (mean and max). max_num_seqs 4 makes decode
 steps at M = 3..4 (M*top_k = 18..24 slots) take the compact route; M <= 2
 stays on the MoE decode kernel. Free-running greedy equality is not gated:
@@ -54,7 +54,7 @@ T4_READY = bool(
 
 @functools.cache
 def _m5_tests():
-    """test_m5_flint_sm70.py (T4 harness helpers: sequence sets, fork envelope,
+    """test_m5_flint_sm70.py (T4 harness helpers: sequence sets, reference envelope,
     scoring LLM, per-set gate), loaded by path under a private name."""
     path = pathlib.Path(__file__).with_name("test_m5_flint_sm70.py")
     spec = importlib.util.spec_from_file_location("_m5_t4_harness", path)
@@ -68,11 +68,11 @@ def _m5_tests():
 @needs_ckpt
 @pytest.mark.skipif(
     not T4_READY,
-    reason="set FLINT_SM70_T4_SEQS_DIR and FLINT_SM70_T4_ENVELOPE (fork calibration)",
+    reason="set FLINT_SM70_T4_SEQS_DIR and FLINT_SM70_T4_ENVELOPE (reference calibration)",
 )
 def test_g2c_ckpt_tp2_compact_on_off_within_envelope(monkeypatch, capfd):
     """Teacher-forced decode, compact route on vs off, batched (max_num_seqs 4),
-    within 1.5x the fork's eager_vs_graphs anchor per set. Each arm's worker
+    within 1.5x the reference eager_vs_graphs anchor per set. Each arm's worker
     log must show its route decision (enabled / DISABLED)."""
     m5 = _m5_tests()
     tf = m5._tf_module()
@@ -111,4 +111,4 @@ def test_g2c_ckpt_tp2_compact_on_off_within_envelope(monkeypatch, capfd):
         None,
         env,
     )
-    assert not failures, f"G2c outside 1.5x the fork {pair} anchor: {failures}"
+    assert not failures, f"G2c outside 1.5x the reference {pair} anchor: {failures}"

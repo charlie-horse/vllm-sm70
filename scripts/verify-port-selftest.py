@@ -37,9 +37,9 @@ def run(args, cwd=None):
     return r.stdout
 
 
-def results(work: Path, fork, port, config=None):
+def results(work: Path, source, port, config=None):
     j = work / "out.json"
-    args = ["--fork", *map(str, fork), "--port", *map(str, port), "--json", str(j)]
+    args = ["--source", *map(str, source), "--port", *map(str, port), "--json", str(j)]
     if config:
         args += ["--config", str(config)]
     report = run(args)
@@ -93,7 +93,7 @@ def cut_function(src: str, header_re: str) -> str:
 
 
 def main():
-    fork_root = Path(sys.argv[1]).resolve()
+    source_root = Path(sys.argv[1]).resolve()
     work = Path(sys.argv[2] if len(sys.argv) > 2 else tempfile.mkdtemp(prefix="vp-selftest-"))
     work.mkdir(parents=True, exist_ok=True)
     empty = work / "empty.toml"
@@ -102,18 +102,18 @@ def main():
 
     print("== identity (no rules)")
     for rel in IDENTITY:
-        f = fork_root / rel
+        f = source_root / rel
         _, res = results(work, [f], [f], empty)
         bad = [r for r in res if r["status"] != "IDENTICAL"]
         print(f"  {'ok  ' if not bad else 'FAIL'} {rel}: {len(res)} entities, {len(bad)} not IDENTICAL")
         ok &= not bad
 
     print("== mutation")
-    fd, pd = work / "fork", work / "port"
+    fd, pd = work / "source", work / "port"
     fd.mkdir(exist_ok=True)
     pd.mkdir(exist_ok=True)
-    cu = (fork_root / "csrc/attention/sm70_79t/prefill.cu").read_text()
-    py = (fork_root / "vllm/_sm70/linear.py").read_text()
+    cu = (source_root / "csrc/attention/sm70_79t/prefill.cu").read_text()
+    py = (source_root / "vllm/_sm70/linear.py").read_text()
     (fd / "prefill.cu").write_text(cu)
     (fd / "linear.py").write_text(py)
 
@@ -136,7 +136,7 @@ def main():
 
     # Expected C++ binding adaptations, done with plain string edits, plus one
     # planted schema change.
-    tb = (fork_root / "csrc/torch_bindings.cpp").read_text()
+    tb = (source_root / "csrc/torch_bindings.cpp").read_text()
     (fd / "torch_bindings.cpp").write_text(tb)
     b = re.sub(r'"\s*\n\s*"', "", tb)                      # join wrapped schema strings
     b = b.replace(", str? native_policy=None", "").replace(", str? native_policy", "")

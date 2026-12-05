@@ -7,10 +7,10 @@ CPU: fp16_rescale against frozen reference math; a torch oracle of
   the VLLM_SM70_FLINT_QK_ROPE_KV kill switch.
 GPU (``-m gpu``): tests T1-T8; "2 GPUs" tests run at TP2. Env inputs:
   FLINT_SM70_CHECKPOINT (ModelOpt NVFP4 checkpoint dir), FLINT_SM70_GOLDEN
-  (fork cf9492a greedy records, T5), FLINT_SM70_T4_SEQS_DIR,
-  FLINT_SM70_T4_ENVELOPE, FLINT_SM70_FORK_SCORES_DIR, FLINT_SM70_OURS_NOISE
+  (reference greedy records, T5), FLINT_SM70_T4_SEQS_DIR,
+  FLINT_SM70_T4_ENVELOPE, FLINT_SM70_REF_SCORES_DIR, FLINT_SM70_OURS_NOISE
   (teacher-forced T4a-T4e/T7 inputs, see the T4 section),
-  FLINT_SM70_T5_FORK_GOLDEN_SCORES (the fork's forced-decode scores of the
+  FLINT_SM70_T5_REF_GOLDEN_SCORES (the reference forced-decode scores of the
   golden sequences, T5 near-tie rule), M5_MUTATION (planted bug for
   sm70/scripts/m5_mutation_check.sh). Commands: docs/checks.md#m5-gates.
 """
@@ -56,16 +56,16 @@ from vllm_sm70.flint import QK_ROPE_KV_OP_NAME, QK_ROPE_KV_SPLITTING_OP
 from vllm_sm70.flint import qk_norm_rope_kv as qk
 
 # --------------------------------------------------------------------------
-# Frozen copies of the reference FP16 math (fork cf9492a
-# vllm/models/flint/model.py:95-107 and :696-753): the oracle for
-# fp16_rescale.py.
+# Frozen copies of the reference FP16 math (MoE up/down rebalance, the
+# residual-stream down_proj rescale from the shift layer on, the FP16 range
+# check): the oracle for fp16_rescale.py.
 # --------------------------------------------------------------------------
 _F_MOE_UP = (".mlp.experts.", ".mlp.shared_expert.")
 _F_LAYER_INDEX = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _F_FP16_MAX = torch.finfo(torch.float16).max
 
 
-def _fork_rebalance_moe_intermediate(
+def _ref_rebalance_moe_intermediate(
     weights: Iterable[tuple[str, torch.Tensor]], shift: int
 ) -> Iterator[tuple[str, torch.Tensor]]:
     for name, tensor in weights:
@@ -78,7 +78,7 @@ def _fork_rebalance_moe_intermediate(
         yield name, tensor
 
 
-def _fork_rescale_fp16_stream(
+def _ref_rescale_fp16_stream(
     weights: Iterable[tuple[str, torch.Tensor]], start_layer: int, shift: int
 ) -> Iterator[tuple[str, torch.Tensor]]:
     for name, tensor in weights:
@@ -97,7 +97,7 @@ def _fork_rescale_fp16_stream(
         yield name, tensor
 
 
-def _fork_check_fp16_range(weights):
+def _ref_check_fp16_range(weights):
     for name, tensor in weights:
         if tensor.dtype in (torch.bfloat16, torch.float32) and tensor.numel():
             amax = tensor.detach().abs().amax()
@@ -154,17 +154,17 @@ def _same(a, b):
         ), n
 
 
-def test_fp16_pipeline_equals_fork_math():
+def test_fp16_pipeline_equals_reference_math():
     stream = _checkpoint_stream()
-    fork = list(
-        _fork_check_fp16_range(
-            _fork_rescale_fp16_stream(
-                _fork_rebalance_moe_intermediate(iter(stream), 16), 46, 8
+    ref = list(
+        _ref_check_fp16_range(
+            _ref_rescale_fp16_stream(
+                _ref_rebalance_moe_intermediate(iter(stream), 16), 46, 8
             )
         )
     )
     ours = list(fr.fp16_weight_pipeline(iter(stream)))
-    _same(ours, fork)
+    _same(ours, ref)
     assert (
         fr.MOE_INTERMEDIATE_SHIFT,
         fr.FP16_STREAM_SHIFT_LAYER,
@@ -173,15 +173,15 @@ def test_fp16_pipeline_equals_fork_math():
 
 
 @pytest.mark.parametrize(
-    "fn, fork_fn, args",
+    "fn, ref_fn, args",
     [
-        (fr.rebalance_moe_intermediate, _fork_rebalance_moe_intermediate, (16,)),
-        (fr.rescale_fp16_stream, _fork_rescale_fp16_stream, (46, 8)),
+        (fr.rebalance_moe_intermediate, _ref_rebalance_moe_intermediate, (16,)),
+        (fr.rescale_fp16_stream, _ref_rescale_fp16_stream, (46, 8)),
     ],
 )
-def test_each_fp16_filter_equals_fork(fn, fork_fn, args):
+def test_each_fp16_filter_equals_reference(fn, ref_fn, args):
     stream = _checkpoint_stream(seed=1)
-    _same(list(fn(iter(stream), *args)), list(fork_fn(iter(stream), *args)))
+    _same(list(fn(iter(stream), *args)), list(ref_fn(iter(stream), *args)))
 
 
 def test_check_fp16_range_rejects_overflow():
@@ -202,14 +202,16 @@ def test_check_fp16_range_rejects_overflow():
     ],
 )
 def test_stream_scales(layer, expected):
-    """Residual /8 at layer 46, attention output /8 above it
-    (FORK vllm/models/flint/model.py:402-408)."""
+    """Residual /8 at layer 46, attention output /8 above it, nothing below
+    or without the FP16 stream rescale."""
     assert fr.stream_scales(layer, True) == expected
     assert fr.stream_scales(layer, False) == (None, None)
 
 
 def test_lm_head_scale_folds_in_fp16_and_scales_logits_otherwise():
-    """FORK vllm/models/flint/model.py:647-668."""
+    """The lm_head weight_scale_2 is taken out of the load stream; in FP16 it
+    is folded into the head weight (logit scale stays 1.0), otherwise it
+    scales the logits."""
     sc = fr.LmHeadScale()
     rest = list(
         sc.intercept(
@@ -274,8 +276,7 @@ def _qk_oracle(
     slot_mapping: torch.Tensor | None = None,
 ) -> None:
     """Pure-torch oracle with ``qk.qk_norm_rope_kv``'s signature (CPU and
-    GPU) and the kernel's rounding points (FORK
-    vllm/models/flint/qk_norm_rope_kv.py:65-125): FP32 norm, one FP16
+    GPU) and the kernel's rounding points: FP32 norm, one FP16
     rounding, RoPE in FP32 on the rounded values, one FP16 rounding. The
     unfused route (RMSNorm + NeoX RotaryEmbedding +
     triton_reshape_and_cache_flash) is expected to match it."""
@@ -329,8 +330,7 @@ def _inputs(n=5, seed=0):
 
 @pytest.mark.parametrize("rope", [True, False])
 def test_reference_matches_unfused_route(rope):
-    """The fused route's numerics
-    (FORK vllm/models/flint/qk_norm_rope_kv.py:10-15) equal the unfused route:
+    """The fused route's numerics equal the unfused route:
     per-head RMSNorm rounded to fp16, then NeoX RoPE on the rounded values."""
     qkv, qw, kw, pos = _inputs()
     n = qkv.shape[0]
@@ -631,7 +631,7 @@ def test_config_refuses_non_fp16(device):
 
 
 def test_config_selects_flash_v100_with_sinks(device, fv100_ops):
-    """fork config.py:375-399: Flash-V100 (CUSTOM) when its sink route admits."""
+    """Flash-V100 (CUSTOM) when its sink route admits."""
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     from vllm_sm70.models.flint_sm70.config import FlintSm70ModelConfig
@@ -655,7 +655,7 @@ def test_config_selects_flash_v100_with_sinks(device, fv100_ops):
     ],
 )
 def test_config_falls_back_to_triton(device, fv100_ops, monkeypatch, case, kw, why):
-    """fork config.py:276-305, 400-405: TRITON_ATTN when the sink route rejects."""
+    """TRITON_ATTN when the sink route rejects."""
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     from vllm_sm70.models.flint_sm70 import config as fcfg
@@ -1142,13 +1142,13 @@ def test_t3_checkpoint_loads(capfd, monkeypatch, tmp_path):
     assert all(len(t) == 64 for t in toks)
 
 
-# T4a-T4e/T7: teacher-forced closeness, anchored on the fork's scores, all
+# T4a-T4e/T7: teacher-forced closeness, anchored on the reference scores, all
 # through sm70/scripts/m5_teacher_forced.py, one sequence at a time, one
 # engine instance per score. Metrics per continuation token: "decode" (each
 # token a real decode step) and "prefill" (prompt_logprobs).
 #   FLINT_SM70_T4_SEQS_DIR      setK.json from `m5_teacher_forced.py gen`
-#   FLINT_SM70_T4_ENVELOPE      `envelope` over the fork's scores
-#   FLINT_SM70_FORK_SCORES_DIR  setK/{eager,eager2,graphs,unfused,graphsonly}.json
+#   FLINT_SM70_T4_ENVELOPE      `envelope` over the reference scores
+#   FLINT_SM70_REF_SCORES_DIR   setK/{eager,eager2,graphs,unfused,graphsonly}.json
 #   FLINT_SM70_OURS_NOISE       optional ours_eager_vs_eager envelope (T4c
 #                               writes it; T4a/T4d/T7 print it)
 # Gate per set and metric against tf.effective_anchor() (factors are
@@ -1158,7 +1158,7 @@ def test_t3_checkpoint_loads(capfd, monkeypatch, tmp_path):
 # Commands: docs/checks.md#m5-gates.
 T4_SEQS_DIR = os.environ.get("FLINT_SM70_T4_SEQS_DIR")
 T4_ENVELOPE = os.environ.get("FLINT_SM70_T4_ENVELOPE")
-FORK_SCORES_DIR = os.environ.get("FLINT_SM70_FORK_SCORES_DIR")
+REF_SCORES_DIR = os.environ.get("FLINT_SM70_REF_SCORES_DIR")
 OURS_NOISE = os.environ.get("FLINT_SM70_OURS_NOISE")
 T4_ENVELOPE_FACTOR = 1.5
 # Mutation check (sm70/scripts/m5_mutation_check.sh): which planted bug is on.
@@ -1169,10 +1169,10 @@ needs_seqs = pytest.mark.skipif(
 )
 needs_envelope = pytest.mark.skipif(
     T4_SEQS_DIR is None or T4_ENVELOPE is None,
-    reason="set FLINT_SM70_T4_SEQS_DIR and FLINT_SM70_T4_ENVELOPE (fork calibration)",
+    reason="set FLINT_SM70_T4_SEQS_DIR and FLINT_SM70_T4_ENVELOPE (reference calibration)",
 )
-needs_fork_scores = pytest.mark.skipif(
-    FORK_SCORES_DIR is None, reason="set FLINT_SM70_FORK_SCORES_DIR (fork scores)"
+needs_ref_scores = pytest.mark.skipif(
+    REF_SCORES_DIR is None, reason="set FLINT_SM70_REF_SCORES_DIR (reference scores)"
 )
 
 
@@ -1214,7 +1214,7 @@ def _seq_sets():
 
 
 def _envelope(seq_sets):
-    """The fork envelope, checked to be calibrated on exactly these sequences."""
+    """The reference envelope, checked to be calibrated on exactly these sequences."""
     tf = _tf_module()
     with open(T4_ENVELOPE) as f:
         env = json.load(f)
@@ -1268,44 +1268,44 @@ def _gate_anchors(env, tag, metrics):
     tf = _tf_module()
     pair = tf.GATE_ANCHOR_PAIR[tag]
     try:
-        return {m: tf.effective_anchor(env, pair, m, FORK_SCORES_DIR) for m in metrics}
+        return {m: tf.effective_anchor(env, pair, m, REF_SCORES_DIR) for m in metrics}
     except tf.EnvelopeError as e:
         pytest.fail(f"{tag}: envelope {T4_ENVELOPE}: {e}")
 
 
-def _effective(anchor, fork_env):
+def _effective(anchor, ref_env):
     """An anchor fit for tf.gate_failures. Effective anchors pass through. A
-    raw per-metric anchor taken from fork_env (a caller passing
+    raw per-metric anchor taken from ref_env (a caller passing
     env["pairs"][pair][metric]["anchor"] and env) is resolved, by identity,
-    to tf.effective_anchor(fork_env, pair, metric); an old envelope raises
+    to tf.effective_anchor(ref_env, pair, metric); an old envelope raises
     there. Anything else passes through and tf.gate_failures fails it."""
-    if "max_over" in anchor or fork_env is None:
+    if "max_over" in anchor or ref_env is None:
         return anchor
-    for pair, by_metric in (fork_env.get("pairs") or {}).items():
+    for pair, by_metric in (ref_env.get("pairs") or {}).items():
         for m, e in by_metric.items():
             if e.get("anchor") is anchor:
-                return _tf_module().effective_anchor(fork_env, pair, m)
+                return _tf_module().effective_anchor(ref_env, pair, m)
     return anchor
 
 
 def _gate_sets(tag, label, anchor, metric, a_by_set, b_by_set, ours_noise=None,
-               fork_env=None, pooled=False):
+               ref_env=None, pooled=False):
     """Gate every set's |dlogprob| stats (a vs b) against one effective
     anchor (see _effective); print a verdict line per set (counts > 0.1 and
-    > 1.0, our instance noise, the fork's and the effective limits
+    > 1.0, our instance noise, the reference's and the effective limits
     included); with pooled (T4a/T4d/T7) also the pooled-mean
     gate over all sets (tf.pooled_gate), one more line; return the
     breaches."""
     tf = _tf_module()
     assert tf.FACTOR == T4_ENVELOPE_FACTOR
-    anchor = _effective(anchor, fork_env)
+    anchor = _effective(anchor, ref_env)
     failures, per_set = [], {}
     for k in sorted(a_by_set):
         ours = tf.stats(tf.metric(a_by_set[k], metric), tf.metric(b_by_set[k], metric))
         per_set[k] = ours
         line, bad = tf.gate_line(tag, label, metric, k, ours, anchor,
                                  _noise_stats(ours_noise, metric, k),
-                                 _noise_stats(fork_env, metric))
+                                 _noise_stats(ref_env, metric))
         print(line)
         failures += [f"{label} {metric} set{k}: {b}" for b in bad]
     if pooled:
@@ -1676,7 +1676,7 @@ def tf_main(monkeypatch):
 
 
 def test_envelope_includes_graphsonly_pair_when_scored(tmp_path, capsys, tf_main):
-    """T4e's fork pair: eager_vs_graphsonly = setK/eager.json vs
+    """T4e's reference pair: eager_vs_graphsonly = setK/eager.json vs
     setK/graphsonly.json, built by default iff graphsonly files exist (all
     sets, or a missing-file error); T4e anchors on it."""
     tf = _tf_module()
@@ -1737,7 +1737,7 @@ def _golden(n=3):
             for i in range(n)]
 
 
-def _fork_golden_scores(path, seqs, decode, with_prompt=True, **extra):
+def _ref_golden_scores(path, seqs, decode, with_prompt=True, **extra):
     tf = _tf_module()
     recs = [{"decode": d, **({"prompt": s["prompt"]} if with_prompt else {})}
             for s, d in zip(seqs, decode)]
@@ -1747,7 +1747,7 @@ def _fork_golden_scores(path, seqs, decode, with_prompt=True, **extra):
 
 
 def test_t5_near_tie_inputs(tmp_path):
-    """Rule (b)'s inputs: the T4d effective anchor and the fork's record
+    """Rule (b)'s inputs: the T4d effective anchor and the reference record
     per near-tie prompt, matched by prompt or by seqs_sha256; anything
     missing is a reason (a FAIL), naming what to run."""
     tf = _tf_module()
@@ -1757,34 +1757,34 @@ def test_t5_near_tie_inputs(tmp_path):
     env_path.write_text(json.dumps(_env({"eager_vs_graphs": {
         "decode": _anchor(0.02, 0.5, 1, 1) | {"seq_mean_max": 0.05},
         "prefill": _anchor(0.03, 0.9, 1, 0) | {"seq_mean_max": 0.06}}})))
-    fork = _fork_golden_scores(tmp_path / "f.json", seqs, [[-1.0] * 3] * 3)
-    anchor, ready, why = _t5_near_tie_inputs(golden, ["p1"], str(env_path), fork)
-    # The mean is the fork's largest per-sequence decode mean.
+    ref = _ref_golden_scores(tmp_path / "f.json", seqs, [[-1.0] * 3] * 3)
+    anchor, ready, why = _t5_near_tie_inputs(golden, ["p1"], str(env_path), ref)
+    # The mean is the reference's largest per-sequence decode mean.
     assert anchor["max"] == 0.9 and anchor["mean"] == 0.05 and why == {}
     assert anchor["mean_basis"] == "per-sequence"
     assert ready["p1"][0] == seqs[1] and ready["p1"][1]["decode"] == [-1.0] * 3
     # By seqs_sha256 (records without prompts), e.g. seqs-from-golden --match p2.
-    fork2 = _fork_golden_scores(tmp_path / "f2.json", seqs[2:], [[-2.0] * 3], with_prompt=False)
-    _, ready, why = _t5_near_tie_inputs(golden, ["p1", "p2"], str(env_path), fork2)
+    ref2 = _ref_golden_scores(tmp_path / "f2.json", seqs[2:], [[-2.0] * 3], with_prompt=False)
+    _, ready, why = _t5_near_tie_inputs(golden, ["p1", "p2"], str(env_path), ref2)
     assert list(ready) == ["p2"] and ready["p2"][1]["decode"] == [-2.0] * 3
     assert "prompt not in" in why["p1"] and "seqs-from-golden" in why["p1"]
     # Unset env var / envelope, wrong mode, old envelope: every prompt FAILs.
     _, ready, why = _t5_near_tie_inputs(golden, ["p0"], str(env_path), None)
-    assert not ready and "FLINT_SM70_T5_FORK_GOLDEN_SCORES is not set" in why["p0"]
+    assert not ready and "FLINT_SM70_T5_REF_GOLDEN_SCORES is not set" in why["p0"]
     assert "--mode graphs --decode" in why["p0"]
-    _, _, why = _t5_near_tie_inputs(golden, ["p0"], None, fork)
+    _, _, why = _t5_near_tie_inputs(golden, ["p0"], None, ref)
     assert "FLINT_SM70_T4_ENVELOPE" in why["p0"]
-    eager = _fork_golden_scores(tmp_path / "e.json", seqs, [[-1.0] * 3] * 3, mode="eager")
+    eager = _ref_golden_scores(tmp_path / "e.json", seqs, [[-1.0] * 3] * 3, mode="eager")
     _, _, why = _t5_near_tie_inputs(golden, ["p0"], str(env_path), eager)
     assert "mode=eager" in why["p0"]
     env_path.write_text(json.dumps(_env({"eager_vs_graphs": {
         "decode": {"mean": 0.1, "max": 0.1, "over_0_1": 0}}})))
-    anchor, _, why = _t5_near_tie_inputs(golden, ["p0"], str(env_path), fork)
+    anchor, _, why = _t5_near_tie_inputs(golden, ["p0"], str(env_path), ref)
     assert anchor is None and "rebuild" in why["p0"]
     # An envelope with the >1.0 counts but no per-sequence means also fails closed.
     env_path.write_text(json.dumps(_env({"eager_vs_graphs": {
         "decode": _anchor(0.02, 0.5, 1, 1), "prefill": _anchor(0.03, 0.9, 1, 0)}})))
-    anchor, _, why = _t5_near_tie_inputs(golden, ["p0"], str(env_path), fork)
+    anchor, _, why = _t5_near_tie_inputs(golden, ["p0"], str(env_path), ref)
     assert anchor is None and "per-sequence" in why["p0"] and "rebuild" in why["p0"]
     # A file of other sequences matches nothing.
     other = [dict(seqs[0], ids=seqs[0]["ids"][:-1] + [99])]
@@ -1795,13 +1795,13 @@ def test_t5_near_tie_inputs(tmp_path):
 def test_t5_near_tie_verdict():
     """T5: an early divergence passes only if (a) the golden
     token is our #2 within T4_NEAR_TIE AND (b) forced decode of the golden
-    sequence passes the T4d gate vs the fork."""
+    sequence passes the T4d gate vs the reference."""
     tf = _tf_module()
     anchor = _eff(mean=0.3, mx=0.5, over_1_0=0)
     good = tf.stats([[-1.0, -1.0, -1.0]], [[-1.0, -1.01, -1.6]])
     ok, line = _t5_near_tie_verdict("Why is the sky blue?", 0.03, good, anchor)
     assert ok and line.startswith("T5 near-tie 'Why is the sky blue?': golden #2 gap 0.0300; "
-                                  "forced decode ours vs fork mean=")
+                                  "forced decode ours vs reference mean=")
     assert ">1.0=0" in line and line.endswith("-> PASS")
     ok, line = _t5_near_tie_verdict("p", 0.3, good, anchor)  # (a) fails
     assert not ok and "not within 0.1 nats -> FAIL" in line
@@ -1810,8 +1810,8 @@ def test_t5_near_tie_verdict():
     ok, line = _t5_near_tie_verdict("p", 0.01, spike, anchor)
     assert not ok and "-> FAIL: " in line and ">1.0 count 1" not in line
     assert "max 1.2 > 1.5 x anchor 0.5" in line
-    ok, line = _t5_near_tie_verdict("p", 0.01, None, None, "set FLINT_SM70_T5_FORK_GOLDEN_SCORES")
-    assert not ok and line.endswith("n/a -> FAIL: set FLINT_SM70_T5_FORK_GOLDEN_SCORES")
+    ok, line = _t5_near_tie_verdict("p", 0.01, None, None, "set FLINT_SM70_T5_REF_GOLDEN_SCORES")
+    assert not ok and line.endswith("n/a -> FAIL: set FLINT_SM70_T5_REF_GOLDEN_SCORES")
     assert not _t5_near_tie_verdict("p", 0.01, good, None)[0]
 
 
@@ -1838,13 +1838,13 @@ def test_lut_strict_required_when_tuning_with_a_lut():
 
 
 def test_pooled_mean_gate_nov7_numbers():
-    """T4a/T4d/T7 add a pooled-mean gate at 1.25x the fork's pooled mean,
+    """T4a/T4d/T7 add a pooled-mean gate at 1.25x the reference pooled mean,
     which catches a mutation (moe_decode_scale) that passes every per-set
     gate."""
     tf = _tf_module()
     assert tf.POOLED_FACTOR == 1.25 and tf.POOLED_INVESTIGATE == 1.30
-    fork = _set_stats([0.01557, 0.01996, 0.02421])
-    anchor = tf.anchor_of({str(k): v for k, v in fork.items()})
+    ref = _set_stats([0.01557, 0.01996, 0.02421])
+    anchor = tf.anchor_of({str(k): v for k, v in ref.items()})
     assert anchor["pooled_mean"] == pytest.approx(0.019913, abs=1e-6)
     eff = tf.effective_anchor(_env({"eager_vs_graphs": {
         "decode": anchor, "prefill": anchor}}), "eager_vs_graphs", "decode")
@@ -1898,7 +1898,7 @@ def test_mutation_moe_decode_scale_half_is_the_floor_probe():
 
 def test_t5_sequence_anchor_nov7_sky():
     """Rule (b) gates ONE 64-token sequence, so its mean is anchored on the
-    fork's largest per-sequence eager_vs_graphs decode mean, not the
+    reference's largest per-sequence eager_vs_graphs decode mean, not the
     512-token set mean: a sequence can pass at the sequence anchor and fail
     at the set anchor."""
     tf = _tf_module()
@@ -1911,10 +1911,10 @@ def test_t5_sequence_anchor_nov7_sky():
     sky = {"n": 64, "mean": 0.0381, "max": 0.227, "over_0_1": 9, "over_1_0": 0}
     ok, line = _t5_near_tie_verdict("Explain in two sentences why the sky is blue.",
                                     0.0020, sky, seq_anchor)
-    assert ok and "fork per-sequence max mean" in line and line.endswith("-> PASS")
+    assert ok and "reference per-sequence max mean" in line and line.endswith("-> PASS")
     set_anchor = tf.effective_anchor(env, "eager_vs_graphs", "decode")
     assert tf.gate_failures(sky, set_anchor)  # the set-mean anchor would fail it
-    # A sequence that is off by more than the fork's worst sequence still fails.
+    # A sequence that is off by more than the reference's worst sequence still fails.
     bad = dict(sky, mean=0.08)
     assert not _t5_near_tie_verdict("p", 0.002, bad, seq_anchor)[0]
     # stats() records the per-sequence max mean.
@@ -1934,7 +1934,7 @@ def test_teacher_forced_cli_keeps_handed_out_commands(tmp_path, monkeypatch, cap
              "--max-num-seqs", "2", "--llm-kwargs", json.dumps({"compilation_config": GRAPHS_ONLY}),
              "--out", "x.json"])
     tf_main(["score", "--model", "m", "--seqs", "s.json", "--out-dir", "o", "--name",
-             "fork_graphs", "--mode", "graphs", "--decode", "--llm-kwargs", "{}"])
+             "ref_graphs", "--mode", "graphs", "--decode", "--llm-kwargs", "{}"])
     assert seen["cmd_greedy"].max_num_seqs == 2 and seen["cmd_score"].decode
     golden = tmp_path / "golden.json"
     golden.write_text(json.dumps(_golden()))
@@ -2160,7 +2160,7 @@ def test_rope_theta_override(tmp_path):
 
 
 def test_skipif_markers_are_boolean():
-    for mark in (needs_seqs, needs_envelope, needs_fork_scores, needs_ckpt):
+    for mark in (needs_seqs, needs_envelope, needs_ref_scores, needs_ckpt):
         assert isinstance(mark.args[0], bool)
 
 
@@ -2176,7 +2176,7 @@ def test_t4a_teacher_forced_eager_vs_graphs():
     Inductor codegen and graph replay both change the numerics, so the
     decode metric (real decode steps, replayed graphs) is gated as well as
     prefill. Gate per set and metric: mean <= 1.5x that metric's anchor mean, max <= 1.5x the
-    fork's eager_vs_graphs anchor max over decode and prefill, count > 1.0
+    reference eager_vs_graphs anchor max over decode and prefill, count > 1.0
     nats <= max(1, ceil(1.5x the anchor count))."""
     seq_sets = _seq_sets()
     env = _envelope(seq_sets)
@@ -2191,7 +2191,7 @@ def test_t4a_teacher_forced_eager_vs_graphs():
     for m in tf.METRICS:
         failures += _gate_sets("T4a", "eager_vs_graphs", anchors[m], m, eager, graphs,
                                noise, env, pooled=True)
-    assert not failures, f"T4a outside {T4_ENVELOPE_FACTOR}x the fork anchor: {failures}"
+    assert not failures, f"T4a outside {T4_ENVELOPE_FACTOR}x the reference anchor: {failures}"
 
 
 # Mode NONE + FULL CUDA graphs: no Inductor, only capture and replay (T4b, T4e).
@@ -2208,7 +2208,7 @@ def _t4b_exact_skip_reason():
     return (f"exact T4b needs TRITON attention ({sm70_attention.KILL_SWITCH}=0): under "
             "Flash-V100 the capture path uses envelope decode hints and the K14 "
             "one-launch decode, so eager and replay run different kernels; this is "
-            "covered by T4e (forced decode, eager vs graphs-only, fork envelope)")
+            "covered by T4e (forced decode, eager vs graphs-only, reference envelope)")
 
 
 @pytest.mark.gpu
@@ -2228,7 +2228,7 @@ def test_t4b_graph_replay_exact(max_num_seqs):
     VLLM_SM70_FLASH_V100=0. Under Flash-V100 (the default) the capture path
     uses envelope decode hints and the one-launch decode, which eager
     does not, so the test is skipped there and T4e gates replay against the
-    fork's own eager-vs-graphs-only envelope instead."""
+    reference's own eager-vs-graphs-only envelope instead."""
     reason = _t4b_exact_skip_reason()
     if reason is not None:
         pytest.skip(reason)
@@ -2251,7 +2251,7 @@ def test_t4e_forced_decode_eager_vs_graphs_only():
     Forced decode (decode metric, max_num_seqs 1) of our eager vs our
     graphs-only (mode NONE + FULL CUDA graphs: no Inductor, so the arms differ
     only by capture/replay and the decode kernels it selects), per set, gated
-    like T4a against the fork's eager_vs_graphsonly pair (its
+    like T4a against the reference eager_vs_graphsonly pair (its
     setK/eager.json vs setK/graphsonly.json, scored the same way). With the
     T4 env vars set, an envelope without that pair is a FAIL naming the
     missing graphsonly.json, never a skip."""
@@ -2265,12 +2265,12 @@ def test_t4e_forced_decode_eager_vs_graphs_only():
     failures = _gate_sets("T4e", "eager_vs_graphsonly", anchor, "decode", eager, graphs,
                           _ours_noise(), env)
     assert not failures, (
-        f"T4e outside {T4_ENVELOPE_FACTOR}x the fork's eager_vs_graphsonly anchor: {failures}")
+        f"T4e outside {T4_ENVELOPE_FACTOR}x the reference eager_vs_graphsonly anchor: {failures}")
 
 
-def _t4c_report(s1, s2, g1, g2, fork_env=None):
+def _t4c_report(s1, s2, g1, g2, ref_env=None):
     """T4c verdict lines and failures: forced-decode |dlogprob| stats per set
-    (vs the fork's eager_vs_eager anchor), bitwise check, free-run first
+    (vs the reference eager_vs_eager anchor), bitwise check, free-run first
     divergence per prompt."""
     tf = _tf_module()
     failures = []
@@ -2281,7 +2281,7 @@ def _t4c_report(s1, s2, g1, g2, fork_env=None):
             st = tf.stats(tf.metric(s1[k], m), tf.metric(s2[k], m))
             exact = tf.metric(s1[k], m) == tf.metric(s2[k], m)
             print(f"T4c ours_eager_vs_eager {m} set{k}: {tf._brief('ours', st)} | "
-                  f"{tf._brief('fork_eager_vs_eager', _noise_stats(fork_env, m))} -> "
+                  f"{tf._brief('ref_eager_vs_eager', _noise_stats(ref_env, m))} -> "
                   + ("bitwise equal" if exact else "DIFFERS"))
             if m == "decode" and not exact:
                 failures.append(f"set{k} decode: {st['over_0_1']}/{st['n']} > {tf.OVER}, "
@@ -2331,11 +2331,11 @@ def test_t4c_eager_repeatable_across_engine_instances():
         with open(OURS_NOISE, "w") as f:
             json.dump(noise, f, indent=1)
         print(f"T4c wrote ours_eager_vs_eager -> {OURS_NOISE}")
-    fork_env = None
+    ref_env = None
     if T4_ENVELOPE is not None:
         with open(T4_ENVELOPE) as f:
-            fork_env = json.load(f)
-    failures = _t4c_report(s1, s2, g1, g2, fork_env)
+            ref_env = json.load(f)
+    failures = _t4c_report(s1, s2, g1, g2, ref_env)
     assert not failures, (
         "engine-instance nondeterminism: two separate eager engine instances "
         f"give different forced-decode logprobs: {failures}"
@@ -2346,61 +2346,61 @@ def test_t4c_eager_repeatable_across_engine_instances():
 @two_gpus
 @needs_ckpt
 @needs_envelope
-@needs_fork_scores
-def test_t4d_graphs_vs_fork_graphs():
-    """T4d (2 GPUs): cross-stack anchor. OUR graphs vs the FORK's graphs on
+@needs_ref_scores
+def test_t4d_graphs_vs_ref_graphs():
+    """T4d (2 GPUs): cross-stack anchor. OUR graphs vs the REFERENCE graphs on
     the same sequences, decode metric.
 
     T4a compares our two modes with each other, so a bug present in both
     (e.g. a wrong RoPE position or KV slot in the shared fused op) cancels
-    out there. T4d compares our replayed decode against the fork's (its
-    graphs.json from FLINT_SM70_FORK_SCORES_DIR, the envelope's input). Gate
-    per set against the fork's own eager_vs_graphs effective anchor: mean
+    out there. T4d compares our replayed decode against the reference's (its
+    graphs.json from FLINT_SM70_REF_SCORES_DIR, the envelope's input). Gate
+    per set against the reference's own eager_vs_graphs effective anchor: mean
     <= 1.5x the decode anchor mean, max <= 1.5x the anchor max over decode
     and prefill, count > 1.0 nats <= max(1, ceil(1.5x the anchor count)),
-    i.e. ours may differ from the fork no more than the fork's two modes
+    i.e. ours may differ from the reference no more than the reference's two modes
     differ from each other (plus 50%). Mutated side under
     m5_mutation_check.sh: ours."""
     seq_sets = _seq_sets()
     env = _envelope(seq_sets)
     tf = _tf_module()
     anchor = _gate_anchors(env, "T4d", ["decode"])["decode"]
-    fork = tf.load_scores(FORK_SCORES_DIR, "graphs")
-    assert sorted(fork) == sorted(seq_sets), f"fork sets {sorted(fork)}"
+    ref = tf.load_scores(REF_SCORES_DIR, "graphs")
+    assert sorted(ref) == sorted(seq_sets), f"reference sets {sorted(ref)}"
     for k, seqs in seq_sets.items():
-        assert fork[k]["seqs_sha256"] == tf.seqs_sha256(seqs), f"fork set{k}: other sequences"
-        assert fork[k].get("mode") in (None, "graphs"), f"fork set{k}: {fork[k].get('mode')}"
+        assert ref[k]["seqs_sha256"] == tf.seqs_sha256(seqs), f"reference set{k}: other sequences"
+        assert ref[k].get("mode") in (None, "graphs"), f"reference set{k}: {ref[k].get('mode')}"
     ours, _ = _score_sets(seq_sets, prefill=False, **_mutated())
     _print_top1("T4d", "ours graphs", ours)
-    failures = _gate_sets("T4d", "ours_graphs_vs_fork_graphs", anchor, "decode", ours, fork,
+    failures = _gate_sets("T4d", "ours_graphs_vs_ref_graphs", anchor, "decode", ours, ref,
                           _ours_noise(), env, pooled=True)
     assert not failures, (
-        f"T4d outside {T4_ENVELOPE_FACTOR}x the fork's eager_vs_graphs anchor: {failures}")
+        f"T4d outside {T4_ENVELOPE_FACTOR}x the reference eager_vs_graphs anchor: {failures}")
 
 
-# Earliest fork self-divergence in the golden is token 40 (prefix-cache path).
+# Earliest reference self-divergence in the golden is token 40 (prefix-cache path).
 GOLDEN_EXACT_TOKENS = 32
-# T5 near-tie rule (b): the fork's forced decode of the golden sequences.
-T5_FORK_GOLDEN_SCORES = os.environ.get("FLINT_SM70_T5_FORK_GOLDEN_SCORES")
+# T5 near-tie rule (b): the reference forced decode of the golden sequences.
+T5_REF_GOLDEN_SCORES = os.environ.get("FLINT_SM70_T5_REF_GOLDEN_SCORES")
 T5_SEQS_SET = 9  # seqs-from-golden's default --set
-T5_FORK_HOWTO = (
-    "on the fork, `m5_teacher_forced.py seqs-from-golden --golden $FLINT_SM70_GOLDEN "
+T5_REF_HOWTO = (
+    "on the reference build, `m5_teacher_forced.py seqs-from-golden --golden $FLINT_SM70_GOLDEN "
     "--out G/set9.json`, then `m5_teacher_forced.py score --model $CKPT --seqs "
-    "G/set9.json --out-dir G/fork --name fork_graphs --mode graphs --decode "
-    "--llm-kwargs \"$FORK_KW\"`, and set "
-    "FLINT_SM70_T5_FORK_GOLDEN_SCORES=G/fork/set9/fork_graphs.json "
+    "G/set9.json --out-dir G/ref --name ref_graphs --mode graphs --decode "
+    "--llm-kwargs \"$REF_KW\"`, and set "
+    "FLINT_SM70_T5_REF_GOLDEN_SCORES=G/ref/set9/ref_graphs.json "
     "(docs/checks.md#gpu-gate)"
 )
 
 
-def _t5_near_tie_inputs(golden, prompts, envelope_path, fork_scores_path):
+def _t5_near_tie_inputs(golden, prompts, envelope_path, ref_scores_path):
     """CPU half of T5 rule (b) for the near-tie `prompts`: (anchor, ready,
     why). anchor is the T4d pair's (eager_vs_graphs) decode SEQUENCE anchor
-    (tf.sequence_anchor: the fork's largest per-sequence mean);
-    ready maps prompt -> (our golden seq, the fork's score record); why maps
+    (tf.sequence_anchor: the reference's largest per-sequence mean);
+    ready maps prompt -> (our golden seq, the reference score record); why maps
     every other prompt to what is missing (each is a FAIL)."""
     tf = _tf_module()
-    problem, anchor, fork = None, None, None
+    problem, anchor, ref = None, None, None
     if envelope_path is None:
         problem = ("set FLINT_SM70_T4_ENVELOPE (rule (b) gates at the T4d "
                    "eager_vs_graphs anchor)")
@@ -2411,31 +2411,31 @@ def _t5_near_tie_inputs(golden, prompts, envelope_path, fork_scores_path):
                                             "decode")
         except (OSError, ValueError) as e:
             problem = f"envelope {envelope_path}: {e}"
-    if problem is None and fork_scores_path is None:
-        problem = "FLINT_SM70_T5_FORK_GOLDEN_SCORES is not set: " + T5_FORK_HOWTO
+    if problem is None and ref_scores_path is None:
+        problem = "FLINT_SM70_T5_REF_GOLDEN_SCORES is not set: " + T5_REF_HOWTO
     if problem is None:
         try:
-            with open(fork_scores_path) as f:
-                fork = json.load(f)
+            with open(ref_scores_path) as f:
+                ref = json.load(f)
         except (OSError, ValueError) as e:
-            problem = f"{fork_scores_path}: {e}; " + T5_FORK_HOWTO
-    if problem is None and (fork.get("mode") not in (None, "graphs")
-                            or fork.get("max_num_seqs", 1) != 1):
-        problem = (f"{fork_scores_path} is mode={fork.get('mode')} max_num_seqs="
-                   f"{fork.get('max_num_seqs')}; rule (b) needs --mode graphs at "
-                   "max_num_seqs 1: " + T5_FORK_HOWTO)
+            problem = f"{ref_scores_path}: {e}; " + T5_REF_HOWTO
+    if problem is None and (ref.get("mode") not in (None, "graphs")
+                            or ref.get("max_num_seqs", 1) != 1):
+        problem = (f"{ref_scores_path} is mode={ref.get('mode')} max_num_seqs="
+                   f"{ref.get('max_num_seqs')}; rule (b) needs --mode graphs at "
+                   "max_num_seqs 1: " + T5_REF_HOWTO)
     if problem is not None:
         return None, {}, {p: problem for p in prompts}
     seqs = {s["prompt"]: s for s in tf.golden_seqs(golden)}
-    recs = tf.match_scored_seqs(list(seqs.values()), fork)
+    recs = tf.match_scored_seqs(list(seqs.values()), ref)
     ready, why = {}, {}
     for p in prompts:
         r = recs.get(p)
         if r is None:
-            why[p] = (f"prompt not in {fork_scores_path} (no match by prompt or "
-                      "seqs_sha256): " + T5_FORK_HOWTO)
+            why[p] = (f"prompt not in {ref_scores_path} (no match by prompt or "
+                      "seqs_sha256): " + T5_REF_HOWTO)
         elif "decode" not in r:
-            why[p] = f"{fork_scores_path} has no decode metric (score with --decode)"
+            why[p] = f"{ref_scores_path} has no decode metric (score with --decode)"
         else:
             ready[p] = (seqs[p], r)
     return anchor, ready, why
@@ -2445,9 +2445,9 @@ def _t5_near_tie_verdict(prompt, gap, forced, anchor, missing=None):
     """A golden-stable prompt may diverge before
     GOLDEN_EXACT_TOKENS only if (a) the golden token at the first mismatch
     is our #2 within T4_NEAR_TIE nats (gap; None if it is not our #2) and
-    (b) forced decode of the golden sequence, our graphs vs the fork's
+    (b) forced decode of the golden sequence, our graphs vs the reference's
     (forced: their stats), passes the T4d gate at the per-sequence scale
-    (anchor: tf.sequence_anchor of eager_vs_graphs decode: 1.5x the fork's
+    (anchor: tf.sequence_anchor of eager_vs_graphs decode: 1.5x the reference's
     largest per-sequence mean, 1.5x the union max, the >1.0 count). missing:
     why (b) could not be checked. Returns
     (ok, the verdict line)."""
@@ -2457,29 +2457,29 @@ def _t5_near_tie_verdict(prompt, gap, forced, anchor, missing=None):
     if gap is None or not gap <= T4_NEAR_TIE:
         return False, f"{head}; not within {T4_NEAR_TIE} nats -> FAIL"
     if forced is None or anchor is None:
-        return False, (f"{head}; forced decode ours vs fork n/a -> FAIL: "
+        return False, (f"{head}; forced decode ours vs reference n/a -> FAIL: "
                        f"{missing or 'no forced-decode result'}")
     bad = tf.gate_failures(forced, anchor)
     return not bad, (
-        f"{head}; forced decode ours vs fork mean={forced['mean']:.4g} "
+        f"{head}; forced decode ours vs reference mean={forced['mean']:.4g} "
         f"max={forced['max']:.4g} >{tf.OVER_1_0}={forced['over_1_0']} "
         f"({tf.limits_text(anchor)}) -> " + ("PASS" if not bad else "FAIL: " + "; ".join(bad)))
 
 
 def _t5_near_tie_gate(golden, near):
     """Rule (b) for near: {prompt: gap}. Scores only the near-tie golden
-    sequences that have a fork record, with our graphs (decode, max_num_seqs
+    sequences that have a reference record, with our graphs (decode, max_num_seqs
     1, one extra load only if any); prints one verdict line per prompt;
     returns the failures."""
     tf = _tf_module()
     anchor, ready, why = _t5_near_tie_inputs(golden, list(near), T4_ENVELOPE,
-                                             T5_FORK_GOLDEN_SCORES)
+                                             T5_REF_GOLDEN_SCORES)
     forced = {}
     if ready:
         ours, _ = _score_sets({T5_SEQS_SET: [s for s, _ in ready.values()]}, prefill=False)
         _print_top1("T5", "ours graphs (golden)", ours)
-        for (p, (_, fork_rec)), rec in zip(ready.items(), ours[T5_SEQS_SET]["seqs"]):
-            forced[p] = tf.stats([rec["decode"]], [fork_rec["decode"]])
+        for (p, (_, ref_rec)), rec in zip(ready.items(), ours[T5_SEQS_SET]["seqs"]):
+            forced[p] = tf.stats([rec["decode"]], [ref_rec["decode"]])
     failures = []
     for p, gap in near.items():
         ok, line = _t5_near_tie_verdict(p, gap, forced.get(p), anchor, why.get(p))
@@ -2495,17 +2495,17 @@ def _t5_near_tie_gate(golden, near):
 @pytest.mark.skipif(
     os.environ.get("FLINT_SM70_GOLDEN") is None, reason="set FLINT_SM70_GOLDEN"
 )
-def test_t5_golden_tokens_vs_fork():
-    """T5 (2 GPUs): greedy tokens match the fork cf9492a golden.
+def test_t5_golden_tokens_vs_ref():
+    """T5 (2 GPUs): greedy tokens match the reference golden.
 
     Golden file: a JSON list of {"prompt", "prompt_token_ids", "token_ids",
     "stable_across_2_runs", ...} (greedy, max_tokens 64). Each prompt is
     generated alone. Stable prompts must match the first GOLDEN_EXACT_TOKENS
     tokens, unless (a) the golden token at the first mismatch is our #2
     within T4_NEAR_TIE nats and (b) forced decode of the golden sequence
-    passes the T4d gate against the fork's
-    (FLINT_SM70_T5_FORK_GOLDEN_SCORES; see _t5_near_tie_verdict). (a)
-    without the fork file is a FAIL. Unstable prompts are INFO only (common
+    passes the T4d gate against the reference's
+    (FLINT_SM70_T5_REF_GOLDEN_SCORES; see _t5_near_tie_verdict). (a)
+    without the reference scores file is a FAIL. Unstable prompts are INFO only (common
     prefix, our #2 and top-2 gap). At least one prompt must be stable."""
     from vllm import SamplingParams
 
@@ -2547,7 +2547,7 @@ def test_t5_golden_tokens_vs_fork():
                 note = f"; at {common}: golden {gold} not in our top-2 {top2}"
         print(
             f"T5 {'GATE' if stable else 'INFO'} prompt {g['prompt'][:40]!r}: "
-            f"common prefix {common}/64 (fork stable={stable}){note}"
+            f"common prefix {common}/64 (reference stable={stable}){note}"
         )
         if stable and common < GOLDEN_EXACT_TOKENS:
             if gap is not None and gap <= T4_NEAR_TIE:
@@ -2583,7 +2583,7 @@ def test_t6_fp16_headroom_8k():
 def test_t7_unfused_path_matches(monkeypatch):
     """T7 (2 GPUs): VLLM_SM70_FLINT_QK_ROPE_KV=0 (unfused + upstream
     Attention) vs the fused route, both eager, teacher-forced on every set,
-    decode and prefill. Gate per set and metric against the fork's own
+    decode and prefill. Gate per set and metric against the reference's own
     fused_vs_unfused effective anchor (mean per metric, max over both
     metrics, count > 1.0 nats), as T4a. Mutated side under
     m5_mutation_check.sh: fused (hook mutations patch the fused op only)."""
@@ -2606,4 +2606,4 @@ def test_t7_unfused_path_matches(monkeypatch):
     for m in tf.METRICS:
         failures += _gate_sets("T7", "fused_vs_unfused", anchors[m], m, fused, unfused,
                                noise, env, pooled=True)
-    assert not failures, f"T7 outside {T4_ENVELOPE_FACTOR}x the fork anchor: {failures}"
+    assert not failures, f"T7 outside {T4_ENVELOPE_FACTOR}x the reference anchor: {failures}"
