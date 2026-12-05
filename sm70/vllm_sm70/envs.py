@@ -510,6 +510,12 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
     },
     # Qwen4 (qwen4_moe) on SM70: models/qwen4_sm70/.
     "qwen4": {
+        # "0": qsa_index_scores and qsa_select run their torch references
+        # instead of the Triton score kernel and the batched torch top-k.
+        "VLLM_SM70_QWEN4_QSA_INDEXER": kill_switch("VLLM_SM70_QWEN4_QSA_INDEXER"),
+        # "0": qsa_sparse_attention runs its torch reference instead of the
+        # Triton split-KV kernel.
+        "VLLM_SM70_QWEN4_QSA_ATTN": kill_switch("VLLM_SM70_QWEN4_QSA_ATTN"),
         # "0": the qwen4_moe config classes and the architecture
         # Qwen4MoeForConditionalGeneration are not registered
         # (models/qwen4_sm70/__init__.py). Read once at plugin load.
