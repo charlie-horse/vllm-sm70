@@ -10,7 +10,7 @@ What: Adds Platform.get_unquantized_gemm(linear_backend) (default None)
 Why: Out-of-tree platforms (the vllm-sm70 plugin) need to route fp16
   linear/lm_head/router-gate GEMMs to Volta kernels and pre-tune them
   before CUDA graph capture; no existing hook reaches
-  vllm/model_executor/layers/utils.py:682 or kernel_warmup.py.
+  vllm/model_executor/layers/utils.py:932 or kernel_warmup.py.
 Upstream-files: vllm/platforms/interface.py, vllm/model_executor/layers/utils.py, vllm/model_executor/warmup/kernel_warmup.py
 Kill-switch: none (hooks default to upstream behaviour)
 Tests: sm70/tests/plugin/test_u1_hooks.py
@@ -20,10 +20,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_011nZrmTunjuSkk6L8stBVhg
 
 diff --git a/vllm/model_executor/layers/utils.py b/vllm/model_executor/layers/utils.py
-index 2ecff71efc95..0c420c889eb0 100644
+index 2056c90a3c7b..97a673a10c74 100644
 --- a/vllm/model_executor/layers/utils.py
 +++ b/vllm/model_executor/layers/utils.py
-@@ -682,6 +682,9 @@ def cpu_unquantized_gemm(
+@@ -932,6 +932,9 @@ def cpu_unquantized_gemm(
  def dispatch_unquantized_gemm(
      linear_backend: str = "auto",
  ) -> Callable[..., torch.Tensor]:
@@ -34,11 +34,11 @@ index 2ecff71efc95..0c420c889eb0 100644
          return rocm_unquantized_gemm
      elif current_platform.is_cpu():
 diff --git a/vllm/model_executor/warmup/kernel_warmup.py b/vllm/model_executor/warmup/kernel_warmup.py
-index 0f1058a98661..cb68a1cd8f3b 100644
+index 40deefe71400..01d71c4081b0 100644
 --- a/vllm/model_executor/warmup/kernel_warmup.py
 +++ b/vllm/model_executor/warmup/kernel_warmup.py
-@@ -224,6 +224,8 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
-         # https://github.com/vllm-project/vllm/pull/47451
+@@ -345,6 +345,8 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
+         _warmup_skinny_gemm(worker.get_model())
          cutedsl_warmup()
  
 +    current_platform.kernel_warmup(worker)
@@ -47,12 +47,12 @@ index 0f1058a98661..cb68a1cd8f3b 100644
          return
  
 diff --git a/vllm/platforms/interface.py b/vllm/platforms/interface.py
-index de899f7a1bf2..765a64441505 100644
+index 09a3a47dff5a..bc7b0b345c9f 100644
 --- a/vllm/platforms/interface.py
 +++ b/vllm/platforms/interface.py
-@@ -1203,6 +1203,15 @@ class Platform:
-         """Return the memory usage in bytes."""
-         raise NotImplementedError
+@@ -1308,6 +1308,15 @@ class Platform:
+ 
+         return device_memory_info(device)[0]
  
 +    @classmethod
 +    def get_unquantized_gemm(cls, linear_backend: str = "auto") -> Any:

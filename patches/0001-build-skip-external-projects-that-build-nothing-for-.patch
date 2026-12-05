@@ -6,41 +6,51 @@ MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-What: with VLLM_SM70_TRIM_EXTERNALS=1, CMake skips DeepGEMM, DeepSelect,
-  MSA (fmha_sm100), FlashMLA, FlashKDA, qutlass and tml-fa4, and setup.py
-  drops their extensions plus vllm-flash-attn's FA3 target, so none of
-  them is built. FA2 is still built. Unset or any other value, the build
-  is unchanged.
+What: with VLLM_SM70_TRIM_EXTERNALS=1, CMake skips DeepGEMM (fetched in
+  the _C block), DeepSelect, MSA (fmha_sm100), FlashMLA, FlashKDA and
+  tml-fa4, and setup.py drops their extensions plus vllm-flash-attn's FA3
+  target, so none of them is built. FA2 is still built. Unset or any
+  other value, the build is unchanged.
 Why: on sm_70 none of these produce usable kernels, and FA3 alone
   compiles ~250 Hopper .cu files at nvcc's default arch (FA3_ARCHS is
-  empty, yet vllm-flash-attn defines the target). FA2 stays because vllm/vllm_flash_attn/
-  __init__.py raises ImportError unless _vllm_fa2_C or _vllm_fa3_C exists,
-  and vision encoders (qwen2_vl, qwen2_5_vl, glm4_1v, ...) reach
-  vllm_flash_attn.layers.rotary through ApplyRotaryEmb.forward_cuda
-  (rotary_embedding/common.py:223).
+  empty, yet vllm-flash-attn defines the target). DeepGEMM's headers are
+  only used by the SM100 fused MQA top-k kernel (CMakeLists.txt:1305).
+  FA2 stays because vllm/vllm_flash_attn/__init__.py raises ImportError
+  unless _vllm_fa2_C or _vllm_fa3_C exists, and vision encoders (qwen2_vl,
+  qwen2_5_vl, glm4_1v, ...) reach vllm_flash_attn.layers.rotary through
+  ApplyRotaryEmb.forward_cuda (rotary_embedding/common.py:223).
 Upstream-files: CMakeLists.txt, setup.py
 Kill-switch: unset or ≠1 (build-time) → upstream; nix/package.nix sets VLLM_SM70_TRIM_EXTERNALS=1
-  (turning it off in the Nix build also needs the 7 skipped sources back in
+  (turning it off in the Nix build also needs the 6 skipped sources back in
   nix/deps.nix, or CMake tries FetchContent inside the offline sandbox)
 Tests: nix build .#vllm (cuobjdump: sm_70 in _C_stable/_moe_C, no _vllm_fa3_C .so); import vllm.vllm_flash_attn.layers.rotary on a Volta GPU
 Upstream-status: not-upstreamable
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 7694e6f8bc46..2dde98fc1d5d 100644
+index fd8a3ae35df7..c7be6487c761 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1701,6 +1701,8 @@ endif()
+@@ -1304,7 +1304,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
+ 
+   # Fused MQA logits + top-k prefill kernel (SM100 family). It compiles against
+   # DeepGEMM's headers, so DeepGEMM is fetched here.
++  # VLLM_SM70_TRIM_EXTERNALS=1: skip DeepGEMM, which builds nothing for sm_70.
++  if (NOT "$ENV{VLLM_SM70_TRIM_EXTERNALS}" STREQUAL "1")
+   include(cmake/external_projects/deepgemm.cmake)
++  endif()
+   if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
+     cuda_archs_loose_intersection(FUSED_MQA_TOPK_ARCHS "10.0f" "${CUDA_ARCHS}")
+   endif()
+@@ -1964,11 +1967,16 @@ endif()
  
  # For CUDA we also build and ship some external projects.
  if (VLLM_GPU_LANG STREQUAL "CUDA")
 +  # VLLM_SM70_TRIM_EXTERNALS=1: skip the projects that build nothing for sm_70.
 +  if (NOT "$ENV{VLLM_SM70_TRIM_EXTERNALS}" STREQUAL "1")
-     include(cmake/external_projects/deepgemm.cmake)
      include(cmake/external_projects/deepselect.cmake)
      include(cmake/external_projects/fmha_sm100.cmake)
-@@ -1708,6 +1710,9 @@ if (VLLM_GPU_LANG STREQUAL "CUDA")
+     include(cmake/external_projects/flashmla.cmake)
      include(cmake/external_projects/flashkda.cmake)
-     include(cmake/external_projects/qutlass.cmake)
      include(cmake/external_projects/tml_fa4.cmake)
 +  else()
 +    message(STATUS "vllm-sm70: VLLM_SM70_TRIM_EXTERNALS=1, skipping external projects that build nothing for sm_70")
@@ -49,10 +59,10 @@ index 7694e6f8bc46..2dde98fc1d5d 100644
      # vllm-flash-attn should be last as it overwrites some CMake functions
      include(cmake/external_projects/vllm_flash_attn.cmake)
 diff --git a/setup.py b/setup.py
-index cf99ec3aaaf4..4cff6cf5afda 100644
+index 264b944e9854..ed3ad3a96462 100644
 --- a/setup.py
 +++ b/setup.py
-@@ -1619,6 +1619,23 @@ if _build_custom_ops():
+@@ -1627,6 +1627,22 @@ if _build_custom_ops():
          ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
          ext_modules.append(CMakeExtension(name="vllm._moe_C_stable_libtorch"))
  
@@ -67,7 +77,6 @@ index cf99ec3aaaf4..4cff6cf5afda 100644
 +        "vllm._deepselect_C",
 +        "vllm._flashkda_C",
 +        "vllm._deep_gemm_C",
-+        "vllm._qutlass_C",
 +        "vllm.fmha_sm100",
 +        "vllm.tml_fa4",
 +    }
