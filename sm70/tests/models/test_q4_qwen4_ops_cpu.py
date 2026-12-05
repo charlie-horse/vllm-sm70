@@ -274,6 +274,7 @@ def test_dispatch_uses_kernel_only_on_cuda_and_switch(monkeypatch):
 
     with pytest.raises(ValueError):
         ops.register_kernel("nope", kernel)
+    monkeypatch.setattr(ops, "_kernels_loaded", True)  # no qsa_triton here
     ops.register_kernel("qsa_select", kernel)
     try:
         args = (torch.zeros(1, 1), torch.zeros(1, dtype=torch.int32),
@@ -286,3 +287,27 @@ def test_dispatch_uses_kernel_only_on_cuda_and_switch(monkeypatch):
     finally:
         ops.register_kernel("qsa_select", None)
     assert len(calls) == 1
+
+
+def test_first_cuda_call_loads_qsa_triton_without_overriding(monkeypatch):
+    import sys
+    import types
+
+    fake = types.ModuleType("vllm_sm70.models.qwen4_sm70.qsa_triton")
+
+    def register(add):
+        add("qsa_select", lambda *a: "triton")
+        add("qsa_index_scores", lambda *a: "triton")
+        return ["qsa_select", "qsa_index_scores"]
+
+    fake.register = register
+    monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    import vllm_sm70.models.qwen4_sm70 as pkg
+
+    monkeypatch.setattr(pkg, "qsa_triton", fake, raising=False)
+    monkeypatch.setattr(ops, "_kernels_loaded", False)
+    monkeypatch.setattr(ops, "_KERNELS", {"qsa_select": lambda *a: "mine"})
+    monkeypatch.setattr(ops, "_on_cuda", lambda t: True)
+    x = torch.zeros(1)
+    assert ops.qsa_select(x) == "mine"
+    assert ops.qsa_index_scores(x) == "triton"

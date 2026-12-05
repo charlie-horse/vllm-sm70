@@ -4,19 +4,22 @@
 QSA is Qwen4's sparse attention: an indexer scores blocks of
 ``compress_ratio`` past tokens, and each query attends only to the best
 blocks plus the newest, incomplete block (the "tail"). Each op has a torch
-reference here (``*_ref``). A GPU kernel replaces it through
-``register_kernel(name, fn)`` with the same arguments and result; the entry
-point calls it when every tensor argument is on CUDA and
-VLLM_SM70_QWEN4_KERNELS is not 0. Shapes and semantics of each op are in
+reference here (``*_ref``). A GPU kernel (qsa_triton.py, loaded on the
+first CUDA call, or ``register_kernel(name, fn)``) has the same arguments
+and result; the entry point calls it when every tensor argument is on CUDA
+and VLLM_SM70_QWEN4_KERNELS is not 0. Shapes and semantics of each op are in
 the docstring of its reference.
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
 import torch
+
+logger = logging.getLogger("vllm.sm70")
 
 __all__ = [
     "OP_NAMES",
@@ -42,6 +45,7 @@ OP_NAMES = (
     "ple_short_conv",
 )
 _KERNELS: dict[str, Callable[..., Any]] = {}
+_kernels_loaded = False
 # Query rows per step of the dense references (bounds their fp32 scratch).
 _ROW_CHUNK = 256
 
@@ -57,9 +61,6 @@ def register_kernel(name: str, fn: Callable[..., Any] | None) -> None:
 
 
 def _pick(name: str, ref: Callable[..., Any], args: tuple) -> Callable[..., Any]:
-    kernel = _KERNELS.get(name)
-    if kernel is None:
-        return ref
     from vllm_sm70 import envs
 
     if not envs.VLLM_SM70_QWEN4_KERNELS:
@@ -67,7 +68,31 @@ def _pick(name: str, ref: Callable[..., Any], args: tuple) -> Callable[..., Any]
     tensors = [a for a in args if isinstance(a, torch.Tensor)]
     if not tensors or not all(_on_cuda(t) for t in tensors):
         return ref
-    return kernel
+    _load_kernels()
+    return _KERNELS.get(name, ref)
+
+
+def _load_kernels() -> None:
+    """Once, on the first CUDA call: add qsa_triton's kernels.
+
+    A name that already has a kernel keeps it. Without Triton the ops stay
+    on their references.
+    """
+    global _kernels_loaded
+    if _kernels_loaded:
+        return
+    _kernels_loaded = True
+    try:
+        from . import qsa_triton
+    except ImportError:
+        logger.warning("vllm_sm70: Qwen4 QSA kernels unavailable; torch references run.")
+        return
+
+    def add(name: str, fn: Callable[..., Any]) -> None:
+        _KERNELS.setdefault(name, fn)
+
+    names = qsa_triton.register(add)
+    logger.info("vllm_sm70: Qwen4 kernels registered: %s", ", ".join(names) or "none")
 
 
 def _on_cuda(t: torch.Tensor) -> bool:
