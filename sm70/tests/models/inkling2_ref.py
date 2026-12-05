@@ -17,9 +17,9 @@ import pathlib
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file
+from vllm.models.inkling2.configs import Inkling2ModelConfig
 
 from vllm_sm70.models.inkling2_sm70 import weights as loader
-from vllm_sm70.models.inkling2_sm70.configs import Inkling2ModelConfig
 from vllm_sm70.models.inkling2_sm70.ops import torch_ref as ref
 
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)

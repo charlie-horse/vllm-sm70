@@ -54,7 +54,7 @@ TOLS = {torch.float32: 1e-4, torch.float16: 1e-2}
 
 
 def _config():
-    from vllm_sm70.models.inkling2_sm70.configs import Inkling2DSparkConfig
+    from vllm.models.inkling2.configs import Inkling2DSparkConfig
 
     return Inkling2DSparkConfig(
         block_size=BLOCK,
@@ -563,7 +563,9 @@ def test_registered_names_resolve():
 
     module, name = draft.DRAFT_LAZY_TARGET.split(":")
     assert getattr(importlib.import_module(module), name) is Inkling2DSparkSm70Model
-    spec_cls = resolve_obj_by_qualname(draft.SPECULATOR_TARGET)
+    from vllm_sm70.models.inkling2_sm70.speculator_config import SPECULATOR_TARGET
+
+    spec_cls = resolve_obj_by_qualname(SPECULATOR_TARGET)
     assert spec_cls is Inkling2DSparkSm70Speculator
 
 

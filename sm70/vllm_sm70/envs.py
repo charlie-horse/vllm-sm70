@@ -392,7 +392,6 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
             "VLLM_SM70_INKLING_TM_PREFILL_TILE"
         ),
         # "0": the Inkling 2 config hook refuses every --speculative-config
-        # and Sm70CudaPlatform.get_speculator_cls returns None
         # (inkling2_sm70/draft.py). Env-only, read once per engine config.
         "VLLM_SM70_INKLING_DSPARK": kill_switch("VLLM_SM70_INKLING_DSPARK"),
         # "0": the Inkling 2 config hook sets no speculative-decoding

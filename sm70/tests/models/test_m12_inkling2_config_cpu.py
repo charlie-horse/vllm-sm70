@@ -167,12 +167,8 @@ def test_hook_takes_a_staged_dspark_draft_only(device, route_log, monkeypatch, s
         draft_model_config=SimpleNamespace(hf_config=draft.draft_config(DATA)),
     )
     cfg = _vllm_config(spec=spec)
-    cfg.use_v2_model_runner = True
     if switch is None:
         icfg.Inkling2Sm70ModelConfig.verify_and_update_config(cfg)
-        v1 = _vllm_config(spec=spec)
-        with pytest.raises(ValueError, match="VLLM_USE_V2_MODEL_RUNNER=1"):
-            icfg.Inkling2Sm70ModelConfig.verify_and_update_config(v1)
         return
     with pytest.raises(ValueError, match="VLLM_SM70_INKLING_DSPARK=0"):
         icfg.Inkling2Sm70ModelConfig.verify_and_update_config(cfg)
@@ -236,7 +232,6 @@ def test_hook_sets_the_speculation_schedule(
         draft_model_config=SimpleNamespace(hf_config=draft.draft_config(DATA)),
     )
     cfg = _vllm_config(spec=spec, sm70=None if sm70 is None else {"inkling2": sm70})
-    cfg.use_v2_model_runner = True
     cfg.scheduler_config.max_num_seqs = 4
     icfg.Inkling2Sm70ModelConfig.verify_and_update_config(cfg)
     assert spec.num_speculative_tokens_per_batch_size == want_schedule
@@ -261,7 +256,6 @@ def test_hook_refuses_more_verified_tokens_than_drafts(device, route_log):
         draft_model_config=SimpleNamespace(hf_config=draft.draft_config(DATA)),
     )
     cfg = _vllm_config(spec=spec, sm70={"inkling2": {"dspark_spec_tokens": 8}})
-    cfg.use_v2_model_runner = True
     with pytest.raises(ValueError, match="dspark_spec_tokens must be 1 to"):
         icfg.Inkling2Sm70ModelConfig.verify_and_update_config(cfg)
 
@@ -491,7 +485,6 @@ def test_hook_adds_mixed_graph_sizes(
             draft_model_config=SimpleNamespace(hf_config=draft.draft_config(DATA)),
         )
     cfg = _vllm_config(spec=spec)
-    cfg.use_v2_model_runner = True
     cfg.scheduler_config.max_num_seqs = max_num_seqs
     cfg.scheduler_config.max_num_batched_tokens = 512
     cfg.compilation_config.cudagraph_capture_sizes = None
@@ -705,6 +698,8 @@ def test_released_index_keeps_the_mtp_file_out_of_the_weights(tmp_path):
     names = sorted(set(json.loads((DATA / index).read_text())["weight_map"].values()))
     assert names == ["model-00001-of-00001.safetensors"]
     files = [str(tmp_path / name) for name in [*names, "mtp.safetensors"]]
+    for name in files:
+        pathlib.Path(name).touch()  # the filter checks the indexed files exist
     kept = filter_duplicate_safetensors_files(files, str(tmp_path), index)
     assert kept == files[:1]
 
@@ -937,7 +932,7 @@ class _Runner:  # weak-referenceable, as the sampler keeps a weakref
     device = "cpu"
 
     def __init__(self, hook):
-        self._hidden_state_sampler = hook
+        self.hidden_state_sampler = hook
 
 
 def _worker(model, hook):
@@ -948,18 +943,24 @@ def _worker(model, hook):
 
 
 def test_sampler_prepares_and_rejects_inkling2(model):
-    from vllm_sm70 import sample, sample_v1
+    import numpy as np
 
-    hook = sample_v1.Sm70HiddenStateSampler()
+    from vllm_sm70 import sample, sample_hook
+
+    hook = sample_hook.Sm70HiddenStateSampler()
     worker = _worker(model, hook)
-    sample_v1.prepare_worker(worker)
+    sample_hook.prepare_worker(worker)
     assert hook.prepared
     hidden = torch.zeros(1, HIDDEN, dtype=torch.float16)
-    for all_greedy in (False, True):
-        metadata = SimpleNamespace(all_greedy=all_greedy)
-        reason = hook.reject_reason(model, hidden, metadata, SimpleNamespace(), None)
-        assert reason == "model"
-        assert hook.try_sample(model, hidden, metadata, SimpleNamespace(), None) is None
+    batch = SimpleNamespace(idx_mapping_np=np.array([0]), num_reqs=1)
+    for temperature in (1.0, 0.0):
+        sampler = SimpleNamespace(
+            sampling_states=SimpleNamespace(
+                temperature=SimpleNamespace(np=np.array([temperature]))
+            )
+        )
+        assert hook.reject_reason(model, hidden, batch, sampler) == "model"
+        assert hook.try_sample(model, hidden, batch, sampler) is None
     # Opting in later still leaves the top-k route out: the head is capped.
     assert (
         sample.lm_head_reject_reason(model.logits_processor, model.lm_head, 2)
@@ -970,7 +971,7 @@ def test_sampler_prepares_and_rejects_inkling2(model):
 def test_kernel_warmup_does_not_raise_for_inkling2(model, router_mod, monkeypatch):
     """Every preparation kernel_warmup runs, on the fake tree: none throws
     (a thrown preparation stops startup) and no route is admitted."""
-    from vllm_sm70 import sample_v1
+    from vllm_sm70 import sample_hook
 
     if "vllm._C_stable_libtorch" not in sys.modules:
         try:
@@ -988,7 +989,7 @@ def test_kernel_warmup_does_not_raise_for_inkling2(model, router_mod, monkeypatc
     monkeypatch.setattr(
         router_mod, "_is_moe_runner", lambda mod: isinstance(mod, _FakeMoE)
     )
-    hook = sample_v1.Sm70HiddenStateSampler()
+    hook = sample_hook.Sm70HiddenStateSampler()
     assert Sm70CudaPlatform.kernel_warmup(_worker(model, hook)) is None
     assert hook.prepared
     for layer in model.layers:

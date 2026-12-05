@@ -84,9 +84,8 @@ Serve rules:
 Client rules:
 
 - With `--tokenizer-mode inkling2_sm70`, a client that wants one tool call
-  per response sends `chat_template_kwargs: {"parallel_tool_calls": false}`.
-  The top-level `parallel_tool_calls: false` only trims the response to the
-  first call.
+  per response sends `parallel_tool_calls: false`, at the top level or in
+  `chat_template_kwargs`.
 - Without `--tokenizer-mode inkling2_sm70`, request text must not contain
   `<|unused_200054|>` when the request has images.
 - An image larger than `max_image_encoder_tokens` allows is scaled down,

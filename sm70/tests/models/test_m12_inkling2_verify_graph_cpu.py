@@ -53,7 +53,6 @@ def _spec_config(config) -> None:
     config.speculative_config = SimpleNamespace(
         num_speculative_tokens=K, parallel_drafting=False
     )
-    config.use_v2_model_runner = True
     config.compilation_config.max_cudagraph_capture_size = DECODE_GRAPH_MAX_BATCH * Q
 
 
@@ -357,7 +356,4 @@ def test_decode_query_len():
 
     assert decode_query_len(SimpleNamespace(speculative_config=None)) == 1
     spec = SimpleNamespace(num_speculative_tokens=K, parallel_drafting=True)
-    v2 = SimpleNamespace(speculative_config=spec, use_v2_model_runner=True)
-    assert decode_query_len(v2) == Q
-    v1 = SimpleNamespace(speculative_config=spec, use_v2_model_runner=False)
-    assert decode_query_len(v1) == 1 + 2 * K
+    assert decode_query_len(SimpleNamespace(speculative_config=spec)) == Q

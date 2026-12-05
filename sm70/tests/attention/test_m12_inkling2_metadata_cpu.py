@@ -135,7 +135,7 @@ def _common(table, slots, *, pad_reqs=0, pad_tokens=0, positions=None):
 def _builder(owner, owner_config, vllm_config=None):
     builder_cls = owner.get_attn_backend().get_builder_cls()
     return builder_cls(
-        owner.get_kv_cache_spec(owner_config),
+        owner.get_kv_cache_config(owner_config).spec,
         [owner.prefix],
         vllm_config or _vllm_config(),
         torch.device("cpu"),
@@ -179,7 +179,7 @@ def test_owners_resolve_their_backends(built):
         assert cls.get_builder_cls() is builder_cls
         with pytest.raises(NotImplementedError, match="no attention impl"):
             cls.get_impl_cls()
-        spec = owner.get_kv_cache_spec(owner_config)
+        spec = owner.get_kv_cache_config(owner_config).spec
         assert cls.customize_spec(spec) is spec
         assert cls.get_supported_kernel_block_sizes(spec) == [MultipleOf(1)]
 
@@ -204,7 +204,7 @@ def test_builder_flags(built, monkeypatch, switch):
         builder = _builder(owner, owner_config)
         assert builder.reorder_batch_threshold == 1
         assert builder.supports_update_block_table is True
-        spec = owner.get_kv_cache_spec(owner_config)
+        spec = owner.get_kv_cache_config(owner_config).spec
         assert type(builder).get_cudagraph_support(None, spec) is want
 
 
@@ -437,7 +437,7 @@ def test_per_pass_metadata_keys_resolve_to_distinct_caches(built):
     owners, owner_config = built
     vllm_config = _vllm_config()
     named = owners.named_owners()
-    groups = get_kv_cache_groups(vllm_config, owners.kv_cache_specs(owner_config))
+    groups = get_kv_cache_groups(vllm_config, owners.kv_cache_configs(owner_config))
     assert len(groups) == 12
 
     attn_metadata = {}
@@ -446,7 +446,10 @@ def test_per_pass_metadata_keys_resolve_to_distinct_caches(built):
         first = named[group.layer_names[0]]
         is_conv = ".conv_state" in first.prefix
         builder = first.get_attn_backend().get_builder_cls()(
-            group.kv_cache_spec, group.layer_names, vllm_config, torch.device("cpu")
+            group.kv_cache_specs[first.prefix],
+            group.layer_names,
+            vllm_config,
+            torch.device("cpu"),
         )
         table = torch.tensor(CONV_TABLE if is_conv else ATTN_TABLE) + 1000 * gid
         block = CONV_BLOCK if is_conv else BLOCK

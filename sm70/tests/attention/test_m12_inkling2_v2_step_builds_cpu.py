@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU checks: on the V2 runner the Inkling 2 metadata builders build once
-per (builder class, spec) and fill the token index once per step
-(models/inkling2_sm70/backend.py ``_StepBuilds``); on the V1 runner every
-build is its own.
+"""CPU checks: the Inkling 2 metadata builders build once per (builder
+class, spec) and fill the token index once per step
+(models/inkling2_sm70/backend.py ``_StepBuilds``).
 
 Uses the batch of test_m12_inkling2_metadata_cpu.py. A step is the set of
 builds that share one ``query_start_loc_cpu``, ``seq_lens`` and ``positions``
@@ -39,12 +38,6 @@ from test_m12_inkling2_metadata_cpu import (
 TP = 2
 
 TOKEN_FIELDS = ("seq_idx", "query_start", "positions")
-
-
-def _config(v2: bool):
-    config = _vllm_config()
-    config.use_v2_model_runner = v2
-    return config
 
 
 def _group(cm, table, slots):
@@ -85,7 +78,7 @@ def fills(monkeypatch):
 
 def test_v2_groups_of_one_step_share_one_build(built, fills):
     owners, owner_config = built
-    config = _config(True)
+    config = _vllm_config()
     attn = [_builder(owners.attn[layer, 0], owner_config, config) for layer in (0, 6)]
     conv = [_builder(owners.conv[layer, 0], owner_config, config) for layer in (0, 6)]
     cm_attn = _common(ATTN_TABLE, ATTN_SLOTS)
@@ -112,7 +105,7 @@ def test_v2_groups_of_one_step_share_one_build(built, fills):
 
 def test_v2_a_new_step_or_padding_builds_again(built, fills):
     owners, owner_config = built
-    builder = _builder(owners.attn[0, 0], owner_config, _config(True))
+    builder = _builder(owners.attn[0, 0], owner_config, _vllm_config())
     cm = _common(ATTN_TABLE, ATTN_SLOTS)
     first = builder.build(0, cm)
     assert builder.build(0, _common(ATTN_TABLE, ATTN_SLOTS)) is not first
@@ -124,7 +117,7 @@ def test_v2_a_new_step_or_padding_builds_again(built, fills):
 
 def test_v2_another_spec_builds_its_own_metadata(built, fills):
     owners, owner_config = built
-    config = _config(True)
+    config = _vllm_config()
     cm = _common(ATTN_TABLE, ATTN_SLOTS)
     sliding = _builder(owners.attn[0, 0], owner_config, config).build(0, cm)
     full = _builder(owners.attn[5, 0], owner_config, config).build(0, cm)
@@ -133,14 +126,12 @@ def test_v2_another_spec_builds_its_own_metadata(built, fills):
     assert full.seq_idx is sliding.seq_idx
 
 
-@pytest.mark.parametrize("config", [_vllm_config, lambda: _config(False)])
-def test_v1_builds_every_group(built, fills, config):
+def test_equal_specs_of_one_step_share_the_build(built, fills):
     owners, owner_config = built
-    attn = [_builder(owners.attn[layer, 0], owner_config, config()) for layer in (0, 6)]
+    attn = [_builder(owners.attn[layer, 0], owner_config) for layer in (0, 6)]
     cm = _common(ATTN_TABLE, ATTN_SLOTS)
     first = attn[0].build(0, cm)
     second = attn[1].build(0, cm)
-    assert len(fills) == 2
-    assert second is not first
-    assert second.seq_idx.data_ptr() != first.seq_idx.data_ptr()
+    assert len(fills) == 1
+    assert second.seq_idx is first.seq_idx
     _check_tokens(second, ATTN_TABLE, ATTN_SLOTS, BLOCK)

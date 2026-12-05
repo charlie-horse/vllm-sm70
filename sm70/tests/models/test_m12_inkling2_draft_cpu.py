@@ -160,34 +160,39 @@ def test_kill_switch(draft_hf_config, monkeypatch):
     monkeypatch.setenv(SWITCH, "0")
     spec = _spec(draft_hf_config)
     assert f"{SWITCH}=0" in draft.speculative_rejection(spec, None)
-    assert draft.speculator_cls(SimpleNamespace(speculative_config=spec)) is None
     assert draft.speculative_rejection(None, None) is None
 
 
-def test_speculator_cls(draft_hf_config, monkeypatch):
-    from vllm.utils import import_utils
-
-    resolved = []
-    monkeypatch.setattr(
-        import_utils,
-        "resolve_obj_by_qualname",
-        lambda name: resolved.append(name) or "cls",
+def _options_spec(hf_config, adaptive=False):
+    return SimpleNamespace(
+        draft_model_config=SimpleNamespace(
+            hf_config=hf_config, architectures=[draft.DRAFT_ARCH]
+        ),
+        target_model_config=SimpleNamespace(),
+        dspark_draft_topk=None,
+        draft_lm_head_quantization=None,
+        quantization=None,
+        kv_cache_dtype=None,
+        num_speculative_tokens=7,
+        enable_adaptive_verification=adaptive,
     )
-    for spec in (
-        None,
-        _spec(draft_hf_config, method="eagle3"),
-        _spec(SimpleNamespace(model_type="qwen3")),
-    ):
-        assert draft.speculator_cls(SimpleNamespace(speculative_config=spec)) is None
-    assert resolved == []
-    cfg = SimpleNamespace(speculative_config=_spec(draft_hf_config))
-    assert draft.speculator_cls(cfg) == "cls"
-    assert resolved == [draft.SPECULATOR_TARGET]
 
 
-def test_rejection_refuses_v1_runner(draft_hf_config):
-    """The speculator hook lives only in the V2 runner, so V1 refuses the draft."""
-    reason = draft.speculative_rejection(
-        _spec(draft_hf_config), None, v2_runner=False
+def test_speculator_config_options(draft_hf_config, monkeypatch):
+    """Upstream's options (draft KV in the model dtype) plus the checks of
+    what the SM70 speculator does not run."""
+    from vllm.v1.worker.gpu.spec_decode.dspark import config as dspark_config
+
+    from vllm_sm70.models.inkling2_sm70.speculator_config import (
+        Inkling2DSparkSm70SpeculatorConfig as cfg,
     )
-    assert reason is not None and "VLLM_USE_V2_MODEL_RUNNER=1" in reason
+
+    monkeypatch.setattr(dspark_config, "_validate_qwen3_omni_dspark", lambda *a: None)
+    spec = _options_spec(draft_hf_config)
+    cfg.apply_options(spec)
+    assert spec.kv_cache_dtype == "auto"
+    with pytest.raises(ValueError, match="adaptive verification"):
+        cfg.apply_options(_options_spec(draft_hf_config, adaptive=True))
+    monkeypatch.setattr(draft_hf_config, "sample_from_anchor", True)
+    with pytest.raises(ValueError, match="sample_from_anchor=False"):
+        cfg.apply_options(_options_spec(draft_hf_config))
