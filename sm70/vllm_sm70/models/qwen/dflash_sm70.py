@@ -482,8 +482,6 @@ def apply_model_emulation(model: nn.Module, config: Any, dtype: torch.dtype) -> 
 # Upstream subclasses (imported lazily: building them imports vllm models)
 # --------------------------------------------------------------------------
 def _build_classes() -> dict[str, type]:
-    import torch.nn.functional as F
-
     from vllm.model_executor.models.qwen3_dflash2 import (
         DFlash2Qwen3DecoderLayer,
         DFlash2Qwen3ForCausalLM,
@@ -540,31 +538,11 @@ def _build_classes() -> dict[str, type]:
                     "(FP32 residual, BF16 RNE, scaled FP16 projections)."
                 )
 
-        def _project_context_kv(
-            self, context_states, num_ctx, num_layers, num_kv_heads, head_dim
-        ):
-            # Upstream's _project_context_kv with the hidden_norm call swapped in.
+        def _normalize_context_states(self, context_states):
+            # Upstream's context-state RMSNorm, swapped for the SM70 hidden_norm.
             if not self.use_sm70_bf16_emulation:
-                return super()._project_context_kv(
-                    context_states, num_ctx, num_layers, num_kv_heads, head_dim
-                )
-            normed = self.hidden_norm(context_states)
-            if self._fused_kv_weight is not None:
-                all_kv = F.linear(
-                    normed, self._fused_kv_weight, self._fused_kv_bias
-                ).view(num_ctx, num_layers, 2, num_kv_heads, head_dim)
-            else:
-                layer_kv = []
-                for proj, q_size in zip(
-                    self._context_qkv_projs, self._context_q_sizes, strict=True
-                ):
-                    qkv, _ = proj(normed)
-                    layer_kv.append(
-                        qkv[:, q_size:].view(num_ctx, 2, num_kv_heads, head_dim)
-                    )
-                all_kv = torch.stack(layer_kv, dim=1)
-            all_kv = all_kv.permute(2, 1, 0, 3, 4).contiguous()
-            return all_kv[0], all_kv[1]
+                return super()._normalize_context_states(context_states)
+            return self.hidden_norm(context_states)
 
     class DFlash2SM70Qwen3ForCausalLM(DFlash2Qwen3ForCausalLM):
         # Upstream builds the model from model_cls.
