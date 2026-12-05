@@ -418,6 +418,18 @@ def _worker(model, cfg):
     )
 
 
+def test_models_include_the_workers_draft_model():
+    """The V2 worker names its draft model through get_draft_model(); the
+    warmup plans the target and the draft model with the same M values."""
+    import torch.nn as nn
+
+    target, draft = nn.Linear(2, 2), nn.Linear(2, 2)
+    worker = SimpleNamespace(get_model=lambda: target, get_draft_model=lambda: draft)
+    assert warmup._models(worker) == [target, draft]
+    worker.get_draft_model = lambda: None  # no speculator, or not a draft model
+    assert warmup._models(worker) == [target]
+
+
 def _run_ranks(models, fakes, cfg=None, groups=None):
     cfg = cfg or vcfg(FLINT_CAPTURE, max_seqs=8, spec=4)
     groups = groups or ThreadGroup.make(len(models))
