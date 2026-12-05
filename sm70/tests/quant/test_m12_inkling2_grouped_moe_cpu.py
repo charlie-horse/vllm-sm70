@@ -315,6 +315,7 @@ def test_softcap_torch_form_writes_into_out():
 # --- interpreted kernels ----------------------------------------------------------------
 
 
+@pytest.mark.integration
 def test_interpreted_suite():
     """Run this module again with TRITON_INTERPRET=1 (Triton reads it at
     import) and require the interpreted cases to pass, none skipped."""
