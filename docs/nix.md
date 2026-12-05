@@ -36,8 +36,7 @@ inputs.vllm-sm70.inputs.nixpkgs.follows = "nixpkgs";
   `builtinModels` there.
 - A host `env` replaces the built-in `env` as a whole. Repeat
   `CUDA_DEVICE_ORDER` and `VLLM_SKIP_P2P_CHECK` from the built-in entry when
-  you set one (e.g. a kill switch). `v2ModelRunner` is a separate field and
-  survives an `env` override.
+  you set one (e.g. a kill switch).
 
 ## Kill switches
 
@@ -111,8 +110,7 @@ serve one without DSpark (or with
    python -m vllm_sm70.models.inkling2_sm70.draft <target dir> <draft dir>
    ```
 
-2. Serve on the V2 runner (`v2ModelRunner = true`, i.e.
-   `VLLM_USE_V2_MODEL_RUNNER=1`) with
+2. Serve with
    `--speculative-config '{"method":"dspark","model":"<draft dir>","num_speculative_tokens":<draft block - 1>}'`.
    Any other speculative config is refused.
 3. Restage whenever the target checkpoint changes.
