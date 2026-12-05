@@ -512,6 +512,27 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # processing.py). Env-only (no Sm70Config field), read for each image.
         "VLLM_SM70_INKLING_IMAGE_EXIF": kill_switch("VLLM_SM70_INKLING_IMAGE_EXIF"),
     },
+    # Qwen4 (qwen4_moe) on SM70: models/qwen4_sm70/, models/qwen4_gguf/.
+    "qwen4": {
+        # "0": qsa_index_scores and qsa_select run their torch references
+        # instead of the Triton score kernel and the batched torch top-k.
+        "VLLM_SM70_QWEN4_QSA_INDEXER": kill_switch("VLLM_SM70_QWEN4_QSA_INDEXER"),
+        # "0": qsa_sparse_attention runs its torch reference instead of the
+        # Triton split-KV kernel.
+        "VLLM_SM70_QWEN4_QSA_ATTN": kill_switch("VLLM_SM70_QWEN4_QSA_ATTN"),
+        # "0": the qwen4_moe config classes and the architecture
+        # Qwen4MoeForConditionalGeneration are not registered
+        # (models/qwen4_sm70/__init__.py). Read once at plugin load.
+        "VLLM_SM70_QWEN4_ALIAS": kill_switch("VLLM_SM70_QWEN4_ALIAS"),
+        # "0": the Qwen4 QSA, indexer and PLE ops take their torch reference
+        # even when a kernel is registered (models/qwen4_sm70/reference.py). Read
+        # per call.
+        "VLLM_SM70_QWEN4_KERNELS": kill_switch("VLLM_SM70_QWEN4_KERNELS"),
+        # "0": vllm-gguf-plugin keeps its own adapter list, without the
+        # Qwen4 GGUF adapter (models/qwen4_gguf/__init__.py). Read once at
+        # plugin load.
+        "VLLM_SM70_QWEN4_GGUF": kill_switch("VLLM_SM70_QWEN4_GGUF"),
+    },
     # Flint top-k candidate sampler.
     "sampler": {
         # "0": Sm70CudaPlatform.get_hidden_state_sampler() returns None, so

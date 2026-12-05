@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen4 (qwen4_moe / Qwen4Exp) text model for SM70.
+
+Upstream's ``Qwen4ExpForConditionalGeneration`` (UP models/qwen4_exp/nvidia/
+model.py:937) built with two swaps: QSA layers are ``Qwen4Sm70QSAAttention``
+(qsa_layer.py) and hyper-connection weights take the model dtype instead of
+bf16 (UP model.py:267, 457). From a GGUF checkpoint the n-gram table is
+also swapped, for ngram_table.py's memory-mapped Q5_1 table. Each swap
+replaces a name in an upstream module only while this class is built. MTP
+(speculative decoding) is refused.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+from collections.abc import Iterable, Iterator
+
+import torch
+from vllm.config import VllmConfig
+from vllm.models.qwen4_exp.nvidia import model as up_model
+from vllm.models.qwen4_exp.nvidia import ngram_embedding as up_ngram
+
+from .ngram_table import Qwen4Sm70NGramTable, attach_ngram_tables
+from .qsa_layer import Qwen4Sm70QSAAttention
+
+__all__ = ["Qwen4Sm70ForConditionalGeneration"]
+
+
+_TABLE_CLASSES = ("Qwen4ExpPLEDeviceEmbedding", "Qwen4ExpPLEPinnedHostEmbedding")
+
+
+def is_gguf(model_config) -> bool:
+    return model_config.quantization == "gguf" or str(model_config.model).endswith(
+        ".gguf"
+    )
+
+
+@contextlib.contextmanager
+def _sm70_build(dtype: torch.dtype, gguf: bool) -> Iterator[None]:
+    """Make the swaps (module docstring) while a model is built."""
+    hc_config = up_model.HyperConnectionConfig
+
+    def hc_config_in_model_dtype(**kwargs):
+        return dataclasses.replace(hc_config(**kwargs), params_dtype=dtype)
+
+    swaps = [
+        (up_model, "Qwen4ExpQSAAttention", Qwen4Sm70QSAAttention),
+        (up_model, "HyperConnectionConfig", hc_config_in_model_dtype),
+    ]
+    if gguf:
+        swaps += [(up_ngram, name, Qwen4Sm70NGramTable) for name in _TABLE_CLASSES]
+    saved = [(module, name, getattr(module, name)) for module, name, _ in swaps]
+    try:
+        for module, name, value in swaps:
+            setattr(module, name, value)
+        yield
+    finally:
+        for module, name, value in saved:
+            setattr(module, name, value)
+
+
+class Qwen4Sm70ForConditionalGeneration(up_model.Qwen4ExpForConditionalGeneration):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
+        if vllm_config.speculative_config is not None:
+            raise NotImplementedError("Qwen4 on SM70 does not support MTP")
+        dtype = vllm_config.model_config.dtype
+        if dtype == torch.bfloat16:
+            raise ValueError("Qwen4 on SM70 runs in float16 (--dtype half)")
+        with _sm70_build(dtype, is_gguf(vllm_config.model_config)):
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loaded = super().load_weights(weights)
+        attach_ngram_tables(self, str(self.model_config.model))
+        return loaded
