@@ -17,6 +17,7 @@ upstream's ``InklingConvState(replicate_hidden=True)``, in the model dtype.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ATTN",
+    "Inkling2AttentionSpec",
     "CONV_STATE",
     "STREAM_ATTN",
     "STREAM_K",
@@ -51,6 +53,14 @@ __all__ = [
 
 ATTN = "attn"
 CONV_STATE = "conv_state"
+
+
+@dataclass(frozen=True, kw_only=True)
+class Inkling2AttentionSpec(AttentionSpec):
+    """``AttentionSpec`` plus the window the metadata builders read (UP
+    builders get the spec, not the manager's params). None: full attention."""
+
+    sliding_window: int | None = None
 
 # Index into Inkling2ConvState.stream_ranges.
 STREAM_K, STREAM_V, STREAM_ATTN, STREAM_MLP = range(4)
@@ -174,11 +184,12 @@ class Inkling2AttentionCache(_CacheOwner):
         return Inkling2AttentionBackend
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
-        spec = AttentionSpec(
+        spec = Inkling2AttentionSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
             dtype=self.dtype,
+            sliding_window=self.sliding_window,
         )
         if self.sliding_window is None:
             return FullAttentionManager.layer_config(spec)
@@ -256,12 +267,13 @@ class Inkling2ConvState(_CacheOwner):
         return Inkling2SconvBackend
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
-        spec = AttentionSpec(
+        spec = Inkling2AttentionSpec(
             block_size=self.block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_size,
             head_size_v=0,  # the four streams fill head_size
             dtype=self.dtype,
+            sliding_window=self.sliding_window,
         )
         return SlidingWindowManager.layer_config(
             spec, sliding_window=self.sliding_window

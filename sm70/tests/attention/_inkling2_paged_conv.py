@@ -61,7 +61,7 @@ class _Pages:
     """One paged cache: its tensor, the builder and each request's blocks."""
 
     def __init__(self, owner, owner_config, builder_config, width, blocks, gen):
-        spec = owner.get_kv_cache_spec(owner_config)
+        spec = owner.get_kv_cache_config(owner_config).spec
         self.owner = owner
         self.block_size = spec.block_size
         owner.kv_cache = torch.full(
