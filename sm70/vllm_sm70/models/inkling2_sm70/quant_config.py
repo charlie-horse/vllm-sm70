@@ -7,7 +7,8 @@ capability 70 and returns no per-layer quant method: only the routed experts
 are quantized (NVFP4 or MXFP8) and the model's expert loader handles them.
 ``expert_formats`` and ``load_expert_formats`` read the per-layer expert
 format from hf_quant_config.json. config.json declares modelopt NVFP4, which
-upstream resolves to "modelopt_fp4"; custom methods are probed first.
+upstream resolves to "modelopt_fp4"; custom methods are probed first. The
+registration replaces vLLM's own "inkling2" method.
 VLLM_SM70_QUANT=0 skips registration. Registration is an import side effect,
 as in vllm_sm70/quant/configs.py: the engine core unpickles
 ``vllm_config.quant_config`` before it loads plugins, so
@@ -18,7 +19,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any
 
 import torch
 from vllm.logger import init_logger
@@ -177,16 +178,8 @@ def _register() -> bool:
             "VLLM_SM70_QUANT=0: SM70 %r quant config not registered.", QUANT_NAME
         )
         return False
-    if QUANT_NAME in get_args(QuantizationMethods):
-        # A built-in of that name is probed in upstream's fixed order and
-        # must be in its overrides list (UP config/model.py:1440-1444).
-        logger.warning(
-            "vllm_sm70: quant method %r is built into this vLLM; keeping it, "
-            "%s is not used.",
-            QUANT_NAME,
-            Inkling2Sm70QuantConfig.__name__,
-        )
-        return False
+    # Replaces vLLM's own "inkling2" config, which needs cc 8.0 and matches
+    # upstream's architectures only, not the --hf-overrides one.
     register_quantization_config(QUANT_NAME)(Inkling2Sm70QuantConfig)
     return True
 

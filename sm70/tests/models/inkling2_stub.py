@@ -432,52 +432,19 @@ def _prompt(seed: int, length: int, span: int) -> list[int]:
     return (TOKEN_BASE + rng.integers(0, span, size=length)).tolist()
 
 
-def _torch_slot_mapping(
-    num_reqs,
-    num_tokens,
-    max_num_tokens,
-    query_start_loc,
-    positions,
-    block_table,
-    block_table_stride,
-    slot_mapping,
-    kv_cache_block_size,
-    total_cp_world_size,
-    total_cp_rank,
-    cp_kv_cache_interleave_size,
-):
-    """Torch form of vLLM's Triton slot-mapping kernel for one CP rank
-    (UP v1/worker/block_table.py ``ComputeSlotMappingKernel``)."""
-    assert total_cp_world_size == 1
-    starts = query_start_loc[: num_reqs + 1].long()
-    token = torch.arange(num_tokens, device=positions.device)
-    req = torch.searchsorted(starts[1:].contiguous(), token, right=True)
-    req = req.clamp(max=num_reqs - 1)
-    blocks = block_table[req, positions // kv_cache_block_size].long()
-    slot_mapping[:num_tokens] = (
-        blocks * kv_cache_block_size + positions % kv_cache_block_size
-    )
-    slot_mapping[num_tokens:max_num_tokens] = -1
-
-
-_torch_slot_mapping.register_warmup = lambda *args, **kwargs: None
-
-
 def _use_cpu_platform() -> None:
-    """Run vLLM's V1 runner on the CPU of a torch-only install."""
+    """Run vLLM's CPU model runner on a torch-only install."""
     import vllm.platforms
     from vllm.platforms.cpu import CpuPlatform
 
     vllm.platforms._current_platform = CpuPlatform()
     from vllm.utils import torch_utils
-    from vllm.v1.worker import block_table
 
     torch_utils.PIN_MEMORY = False
     if not hasattr(torch.ops._C, "init_cpu_memory_env"):
         torch.ops._C.init_cpu_memory_env = lambda nodes: None
     if not hasattr(torch.ops._C, "greedy_argmax"):
         torch.ops._C.greedy_argmax = lambda logits: logits.argmax(dim=-1)
-    block_table._COMPUTE_SLOT_MAPPING_KERNEL = _torch_slot_mapping
 
 
 def _add_import_path(path: str) -> None:
@@ -687,6 +654,8 @@ def run_scenarios(options: dict[str, Any]) -> dict[str, Any]:
     (model_dir / "config.json").write_text(json.dumps(config))
     _add_import_path(str(pathlib.Path(__file__).resolve().parent))
     if options.get("cpu"):
+        # The CPU runner shares the GPU runner's Triton input kernels.
+        os.environ["TRITON_INTERPRET"] = "1"
         _use_cpu_platform()
         register(config_hook=False)
     else:

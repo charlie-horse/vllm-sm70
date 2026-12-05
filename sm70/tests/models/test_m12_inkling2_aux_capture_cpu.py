@@ -70,12 +70,15 @@ def spec(draft_hf_config):
 @pytest.fixture(scope="module")
 def engine(spec) -> Engine:
     from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
-        requires_aux_hidden_states,
         set_eagle3_aux_hidden_state_layers,
     )
 
+    from vllm_sm70.models.inkling2_sm70.speculator_config import (
+        Inkling2DSparkSm70SpeculatorConfig,
+    )
+
     engine = Engine()
-    assert requires_aux_hidden_states(spec)
+    assert Inkling2DSparkSm70SpeculatorConfig(spec).uses_aux_hidden_states
     set_eagle3_aux_hidden_state_layers(engine.model, spec)
     return engine
 

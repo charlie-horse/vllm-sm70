@@ -698,6 +698,8 @@ def test_released_index_keeps_the_mtp_file_out_of_the_weights(tmp_path):
     names = sorted(set(json.loads((DATA / index).read_text())["weight_map"].values()))
     assert names == ["model-00001-of-00001.safetensors"]
     files = [str(tmp_path / name) for name in [*names, "mtp.safetensors"]]
+    for name in files:
+        pathlib.Path(name).touch()  # the filter checks the indexed files exist
     kept = filter_duplicate_safetensors_files(files, str(tmp_path), index)
     assert kept == files[:1]
 
