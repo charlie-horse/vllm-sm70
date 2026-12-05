@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SM70 vocab-parallel top-k candidate sampler against the reference sampler.
+"""SM70 vocab-parallel top-k candidate sampler against the V2 Sampler.
 
-The reference is upstream's PyTorch-native path: FP32 logits divided by the
-temperature, ``apply_top_k_top_p_pytorch`` and ``random_sample`` with FP32
-exponential noise. The kernel reproduces the FP32 draw only, so every
-reference call pins ``use_fp64_gumbel=False``. TP ranks are simulated by
-splitting the vocabulary into shards. Also the Flint TP2 shape set (k=20,
+The reference is the V2 Sampler's path for an admitted batch on the full
+vocabulary: FP32 logits, upstream's temperature kernel, upstream's
+top-k/top-p masking, and upstream's Gumbel-max ``gumbel_sample`` (noise
+keyed by seed, position and token id). TP ranks are simulated by splitting
+the vocabulary into shards. Also the Flint TP2 shape set (k=20,
 75072-logit shards, a padded last shard) and the descending-capture case
 (graphs captured largest batch first on a poisoned pool, smallest replayed
 first).
@@ -19,30 +19,32 @@ import pytest
 
 torch = pytest.importorskip("torch")
 topk_topp = pytest.importorskip("vllm.v1.sample.ops.topk_topp_sampler")
+gumbel = pytest.importorskip("vllm.v1.worker.gpu.sample.gumbel")
 
 pytestmark = pytest.mark.gpu
 
 VOCAB = 150144  # Flint vocabulary; TP2 shards are 75072 logits
 
 
-def _metadata(rows, temperature, top_k, top_p, generators=None):
+def _states(rows, temperature, top_k, top_p, seed=0):
+    """SamplingStates-like per-slot tensors; row r uses slot r."""
+
+    def full(value, dtype):
+        return SimpleNamespace(gpu=torch.full((rows,), value, dtype=dtype, device="cuda"))
+
+    seeds = torch.arange(rows, dtype=torch.int64, device="cuda") * 7919 + seed
     return SimpleNamespace(
-        all_random=True,
-        all_greedy=False,
-        max_num_logprobs=None,
-        logprob_token_ids=None,
-        no_penalties=True,
-        allowed_token_ids_mask=None,
-        bad_words_token_ids={},
-        temperature=torch.full((rows,), temperature, device="cuda"),
-        top_k=torch.full((rows,), top_k, dtype=torch.int32, device="cuda"),
-        top_p=(
-            None
-            if top_p is None
-            else torch.full((rows,), top_p, dtype=torch.float32, device="cuda")
-        ),
-        generators=generators or {},
+        temperature=full(temperature, torch.float32),
+        top_k=full(top_k, torch.int32),
+        top_p=full(1.0 if top_p is None else top_p, torch.float32),
+        seeds=SimpleNamespace(gpu=seeds),
     )
+
+
+def _rows(rows, step=0):
+    idx = torch.arange(rows, dtype=torch.int32, device="cuda")
+    pos = torch.arange(rows, dtype=torch.int64, device="cuda") * 31 + step
+    return idx, pos
 
 
 def _gathered_wire(candidates, logits, tp_size):
@@ -59,12 +61,32 @@ def _gathered_wire(candidates, logits, tp_size):
     return torch.cat(wires, dim=0)
 
 
-def _reference(logits, metadata):
-    scaled = logits.float().div_(metadata.temperature.unsqueeze(1))
-    masked = topk_topp.apply_top_k_top_p_pytorch(scaled, metadata.top_k, metadata.top_p)
-    probs = masked.softmax(dim=-1, dtype=torch.float32)
-    # Pinned FP32 Gumbel/exponential noise.
-    return topk_topp.random_sample(probs, metadata.generators, False), masked
+def _reference(logits, states, idx, pos):
+    """The V2 Sampler for an admitted batch (no fused sampler)."""
+    x = logits.float().clone()
+    gumbel.apply_temperature(x, idx, states.temperature.gpu)
+    top_p = states.top_p.gpu[idx]
+    masked = topk_topp.apply_top_k_top_p(
+        x,
+        states.top_k.gpu[idx],
+        top_p if bool((top_p < 1.0).any()) else None,
+    )
+    sampled = gumbel.gumbel_sample(
+        masked,
+        idx,
+        states.temperature.gpu,
+        states.seeds.gpu,
+        pos,
+        apply_temperature=False,
+        is_drafting=False,
+    )
+    return sampled, masked
+
+
+def _sample(candidates, wire, states, idx, pos, tp_size, vocab=VOCAB):
+    return candidates.sample_topk_candidates(
+        wire, states, idx, pos, tp_size=tp_size, vocab_size=vocab
+    )
 
 
 def _logits(rows, kind, seed, vocab=VOCAB):
@@ -76,15 +98,6 @@ def _logits(rows, kind, seed, vocab=VOCAB):
     elif kind == "ties":
         x = (x * 16).round() / 16
     return x.half()
-
-
-def _offset():
-    return torch.cuda.default_generators[torch.cuda.current_device()].get_offset()
-
-
-def test_reference_noise_is_fp32():
-    probs = torch.ones(1, 8)
-    assert topk_topp.empty_exponential_noise_like(probs, False).dtype == torch.float32
 
 
 @pytest.mark.parametrize("rows", [1, 2])
@@ -126,75 +139,47 @@ def test_local_top32_matches_topk(sampler_gpu, rows, cols, vocab_start):
     ],
 )
 @torch.inference_mode()
-def test_same_token_as_reference(
+def test_same_token_as_v2_sampler(
     sampler_gpu, tp_size, rows, temperature, top_k, top_p, kind
 ):
-    """Same Philox state -> same token and same generator offset."""
+    """Same seed and position -> same token as the V2 Sampler."""
     _, candidates = sampler_gpu
     trials = 64
     matches = 0
     for trial in range(trials):
         logits = _logits(rows, kind, seed=1000 * trial + rows)
-        metadata = _metadata(rows, temperature, top_k, top_p)
+        states = _states(rows, temperature, top_k, top_p, seed=trial)
+        idx, pos = _rows(rows, step=trial)
         wire = _gathered_wire(candidates, logits, tp_size)
-
-        torch.manual_seed(trial)
-        sampled = candidates.sample_topk_candidates(
-            wire, metadata, tp_size=tp_size, vocab_size=VOCAB
-        )
-        offset = _offset()
-        torch.manual_seed(trial)
-        expected, masked = _reference(logits, metadata)
-        assert _offset() == offset
-        assert sampled is not None and sampled.dtype == torch.int32
-        kept = masked.gather(1, sampled.long().unsqueeze(1))
+        sampled = _sample(candidates, wire, states, idx, pos, tp_size)
+        expected, masked = _reference(logits, states, idx, pos)
+        assert sampled is not None and sampled.dtype == torch.int64
+        kept = masked.gather(1, sampled.unsqueeze(1))
         assert bool(torch.isfinite(kept).all()), "sampled a masked token"
-        matches += int(torch.equal(sampled.long(), expected))
-    # Mismatches need an FP32 rounding tie in a cumulative probability or a
-    # race score; ties beyond the 12 spare candidates of a rank are rarer.
+        matches += int(torch.equal(sampled, expected))
+    # Mismatches need an FP32 rounding tie in a cumulative probability (top-p
+    # boundary); ties beyond the 12 spare candidates of a rank are rarer.
     assert matches >= trials - (2 if kind == "ties" else 1)
 
 
 @torch.inference_mode()
-def test_request_generator_matches_reference(sampler_gpu):
-    _, candidates = sampler_gpu
-    for trial in range(32):
-        logits = _logits(1, "peaked", seed=trial)
-        wire = _gathered_wire(candidates, logits, 2)
-        mine = torch.Generator(device="cuda").manual_seed(trial)
-        ref = torch.Generator(device="cuda").manual_seed(trial)
-        default_offset = _offset()
-        sampled = candidates.sample_topk_candidates(
-            wire,
-            _metadata(1, 1.0, 20, 0.95, {0: mine}),
-            tp_size=2,
-            vocab_size=VOCAB,
-        )
-        assert _offset() == default_offset
-        expected, _ = _reference(logits, _metadata(1, 1.0, 20, 0.95, {0: ref}))
-        assert torch.equal(sampled.long(), expected)
-        assert mine.get_offset() == ref.get_offset()
-
-
-@torch.inference_mode()
 def test_distribution_chi_square(sampler_gpu):
-    """Draw frequencies follow the reference's masked softmax."""
+    """Draw frequencies over positions follow the masked softmax."""
     _, candidates = sampler_gpu
     gen = torch.Generator(device="cuda").manual_seed(7)
     logits = (torch.randn(1, VOCAB, device="cuda", generator=gen) * 1.2).half()
-    metadata = _metadata(1, 1.0, 20, 0.95)
+    states = _states(1, 1.0, 20, 0.95, seed=123)
     wire = _gathered_wire(candidates, logits, 2)
-    _, masked = _reference(logits, metadata)
+    idx, pos = _rows(1)
+    _, masked = _reference(logits, states, idx, pos)
     keep = torch.isfinite(masked[0]).nonzero().flatten()
     probs = torch.softmax(masked[0, keep].double(), dim=0)
     draws = 6000
-    torch.manual_seed(123)
     counts = torch.zeros(VOCAB, dtype=torch.float64, device="cuda")
-    for _ in range(draws):
-        token = candidates.sample_topk_candidates(
-            wire, metadata, tp_size=2, vocab_size=VOCAB
-        )
-        counts[token.long()] += 1
+    for step in range(draws):
+        _, pos = _rows(1, step=step)
+        token = _sample(candidates, wire, states, idx, pos, 2)
+        counts[token] += 1
     assert counts.sum().item() == draws
     assert counts[keep].sum().item() == draws, "sampled outside the kept set"
     expected = probs * draws
@@ -215,16 +200,16 @@ def test_tie_overflow_is_counted(sampler_gpu, ties_on_rank):
     if ties_on_rank:
         logits[0, 100 : 100 + ties_on_rank] = 20.0
     logits = logits.half()
-    metadata = _metadata(1, 1.0, 20, 0.95)
+    states = _states(1, 1.0, 20, 0.95)
+    idx, pos = _rows(1)
     before = candidates.overflow_count(device)
-    sampled = candidates.sample_topk_candidates(
-        _gathered_wire(candidates, logits, 2), metadata, tp_size=2, vocab_size=VOCAB
+    sampled = _sample(
+        candidates, _gathered_wire(candidates, logits, 2), states, idx, pos, 2
     )
     assert sampled is not None
     after = candidates.overflow_count(device)
     assert after - before == (1 if ties_on_rank else 0)
     if ties_on_rank:
-        # The reference keeps all 40 ties; the sampled token is one of them.
         assert 100 <= int(sampled.item()) < 100 + ties_on_rank
 
 
@@ -243,7 +228,6 @@ def test_flint_tp2_k20_shards(sampler_gpu, rows, org_vocab):
     per_rank = padded // 2
     full = _logits(rows, "peaked", seed=rows + org_vocab, vocab=padded)
     full[:, org_vocab:] = 60000.0  # padding must never be selected
-    metadata = _metadata(rows, 1.0, 20, 0.95)
     wires = []
     for rank in range(2):
         start = rank * per_rank
@@ -257,16 +241,12 @@ def test_flint_tp2_k20_shards(sampler_gpu, rows, org_vocab):
     logits = full[:, :org_vocab]
     matches = 0
     for trial in range(16):
-        torch.manual_seed(trial)
-        sampled = candidates.sample_topk_candidates(
-            wire, metadata, tp_size=2, vocab_size=org_vocab
-        )
-        offset = _offset()
-        torch.manual_seed(trial)
-        expected, _ = _reference(logits, metadata)
-        assert _offset() == offset
-        assert bool((sampled.long() < org_vocab).all())
-        matches += int(torch.equal(sampled.long(), expected))
+        states = _states(rows, 1.0, 20, 0.95, seed=trial)
+        idx, pos = _rows(rows, step=trial)
+        sampled = _sample(candidates, wire, states, idx, pos, 2, vocab=org_vocab)
+        expected, _ = _reference(logits, states, idx, pos)
+        assert bool((sampled < org_vocab).all())
+        matches += int(torch.equal(sampled, expected))
     assert matches >= 15  # as above: an FP32 rounding tie may flip one draw
 
 
@@ -296,9 +276,9 @@ def test_descending_capture_regression(sampler_gpu):
     """Black box: TP2 candidate sampling captured at batches 8, 4, 2, 1 on a
     fresh stream and a shared, poisoned graph pool, with no eager sampler
     call first; then batch 1 replays before any larger graph. Each replay
-    must equal an eager call from the same RNG state, and capture must not
-    create the overflow counter (or any other per-device state) lazily: it
-    exists from prepare() and keeps its storage.
+    must equal an eager call on the same inputs, and capture must not create
+    the overflow counter (or any other per-device state) lazily: it exists
+    from prepare() and keeps its storage.
     """
     device, candidates = sampler_gpu
     monitor = candidates._overflow_monitor(device)
@@ -309,18 +289,11 @@ def test_descending_capture_regression(sampler_gpu):
     rows = 8
     shard = VOCAB // 2
     logits = torch.empty(rows, VOCAB, dtype=torch.float16, device=device)
-    temperature = torch.ones(rows, device=device)
-    top_k = torch.full((rows,), 20, dtype=torch.int32, device=device)
-    top_p = torch.full((rows,), 0.95, device=device)
+    states = _states(rows, 1.0, 20, 0.95)
+    idx, pos = _rows(rows)
     outputs = {}
 
     def run(batch):
-        meta = SimpleNamespace(
-            temperature=temperature[:batch],
-            top_k=top_k[:batch],
-            top_p=top_p[:batch],
-            generators={},
-        )
         wire = torch.cat(
             [
                 candidates.local_topk_candidates(
@@ -332,11 +305,10 @@ def test_descending_capture_regression(sampler_gpu):
             ],
             dim=0,
         )
-        return candidates.sample_topk_candidates(
-            wire, meta, tp_size=2, vocab_size=VOCAB
-        )
+        return _sample(candidates, wire, states, idx[:batch], pos[:batch], 2)
 
     logits.copy_(_logits(rows, "peaked", seed=11))
+    run(1)  # compile the Triton kernel before capture
     stream = torch.cuda.Stream(device)
     stream.wait_stream(torch.cuda.current_stream(device))
     pool = torch.cuda.graph_pool_handle()
@@ -356,11 +328,10 @@ def test_descending_capture_regression(sampler_gpu):
 
     for step, batch in enumerate((1, 1, 2, 4, 8)):
         logits.copy_(_logits(rows, "peaked" if step % 2 else "flat", seed=20 + step))
-        state = torch.cuda.get_rng_state(device)
+        pos.add_(1)
         graphs[batch].replay()
         torch.cuda.synchronize(device)
         replayed = outputs[batch].clone()
-        torch.cuda.set_rng_state(state, device)
         eager = run(batch)
         assert torch.equal(replayed, eager), (batch, replayed, eager)
         assert bool(((replayed >= 0) & (replayed < VOCAB)).all())

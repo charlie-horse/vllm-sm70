@@ -507,7 +507,7 @@ class FlintSm70Model(nn.Module):
 class FlintSm70ForCausalLM(nn.Module, SupportsPP):
     """Flint causal LM on SM70."""
 
-    # Opt in to the top-k candidate sampler (vllm_sm70/sample_v1.py
+    # Opt in to the top-k candidate sampler (vllm_sm70/sample_hook.py
     # MODEL_OPT_IN). It samples from self.lm_head and self.logits_processor.
     # VLLM_SM70_FLINT_SAMPLER=0 is read in
     # Sm70CudaPlatform.get_hidden_state_sampler. The same opt-in admits the

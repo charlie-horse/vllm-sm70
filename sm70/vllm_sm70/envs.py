@@ -511,7 +511,7 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
     # Flint top-k candidate sampler.
     "sampler": {
         # "0": Sm70CudaPlatform.get_hidden_state_sampler() returns None, so
-        # the V1 runner keeps compute_logits + the upstream Sampler (read
+        # the runner keeps compute_logits + the upstream Sampler (read
         # once per runner, vllm_sm70/_cuda_platform.py).
         "VLLM_SM70_FLINT_SAMPLER": kill_switch("VLLM_SM70_FLINT_SAMPLER"),
         # "0": Sm70Config.greedy_token_fastpath=False, so all-greedy batches
@@ -573,10 +573,6 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # tables ({1, 2, 4, 8, 16, 32} <= max_num_seqs plus max_num_seqs;
         # speculative: verifier, auxiliary and mixed sizes).
         "VLLM_SM70_GRAPH_CAPTURE_SIZES": kill_switch("VLLM_SM70_GRAPH_CAPTURE_SIZES"),
-        # "0": upstream's CUDA graph memory estimate stays in the KV budget
-        # (V1 runner). Otherwise VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0 is
-        # set when unset.
-        "VLLM_SM70_GRAPH_MEMORY_POLICY": kill_switch("VLLM_SM70_GRAPH_MEMORY_POLICY"),
     },
 }
 

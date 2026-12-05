@@ -3,18 +3,16 @@
 """Small-batch top-k/top-p sampling from vocab-parallel logit candidates.
 
 Each TP rank selects the 32 largest logits of its FP16 shard; the ranks
-exchange only those (value, token) rows, and one kernel applies temperature,
-top-k (keeping ties at the k-th value), top-p and the exponential race of
-``random_sample`` to the gathered candidates. With k <= 20 this is the
-reference sampler restricted to the only tokens it can return; the kernel
-draws the exponentials ``q.exponential_()`` would draw for those tokens and
-advances the generator by the same offset.
+exchange only those (value, token) rows, and one Triton kernel
+(vllm_sm70/sample_gumbel.py) applies temperature, top-k, top-p and the V2
+Sampler's Gumbel-max draw to the gathered candidates. With k <= 20 this is
+the V2 Sampler restricted to the only tokens it can return.
 Limit: a rank sends at most 32 candidates, so logits tied with the k-th
 value beyond those 32 cannot be sampled. The kernel counts such rows; the
 count is read back every ``_OVERFLOW_CHECK_INTERVAL`` calls and logged.
-Callers (vllm_sm70/sample_v1.py) pass the sampling metadata, the host copy
-of the per-row top-k, and the LM head. The overflow counter is created by
-``prepare()`` before any CUDA graph capture."""
+The caller (vllm_sm70/sample_hook.py) passes the V2 Sampler and the step's
+InputBatch. The overflow counter is created by ``prepare()`` before any
+CUDA graph capture."""
 
 from __future__ import annotations
 
@@ -23,6 +21,7 @@ from collections.abc import Sequence
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
 from vllm_sm70.ops import sampler as ops
@@ -32,7 +31,8 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         VocabParallelEmbedding,
     )
-    from vllm.v1.sample.metadata import SamplingMetadata
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
 
 logger = logging.getLogger("vllm.sm70")
 
@@ -125,83 +125,43 @@ def overflow_count(device: torch.device) -> int:
     return int(monitor.counter.item())
 
 
-def metadata_reject_reason(
-    sampling_metadata: SamplingMetadata,
-    top_k_cpu: Sequence[int] | None,
-    num_reqs: int,
-) -> str | None:
-    """CPU-only admission of the request batch; None means admitted.
+def metadata_reject_reason(sampler: Sampler, idx_mapping_np: np.ndarray) -> str | None:
+    """CPU-only admission of the request batch from the V2 Sampler's host
+    state; None means admitted.
 
-    ``top_k_cpu`` is the host copy of the per-row top-k (upstream's
-    SamplingMetadata has only the device tensor; reading that would sync).
-    Penalties, logprobs, masks and greedy rows need the full-vocabulary path.
-    Penalties are also the case that needs ``output_token_ids``, which the V1
-    runner refreshes under async scheduling only after this runs. The caller
-    checks its own state (spec decode, structured output, logits processors)
-    separately.
+    Greedy rows, min-p and a fused (FlashInfer / XPU) sampler need the
+    full-vocabulary path. The caller checks its own state (logprobs, logits
+    processors, thinking budget) separately.
     """
+    num_reqs = len(idx_mapping_np)
     if not 1 <= num_reqs <= MAX_ROWS:
         return "batch_size"
-    if not sampling_metadata.all_random or sampling_metadata.all_greedy:
+    states = sampler.sampling_states
+    if np.any(states.temperature.np[idx_mapping_np] == 0.0):
         return "sampling_mode"
-    if sampling_metadata.max_num_logprobs is not None:
-        return "logprobs"
-    if sampling_metadata.logprob_token_ids:
-        return "logprob_token_ids"
-    if not sampling_metadata.no_penalties:
-        return "penalties"
-    if sampling_metadata.allowed_token_ids_mask is not None:
-        return "allowed_token_ids"
-    if sampling_metadata.bad_words_token_ids:
-        return "bad_words"
-    if (
-        sampling_metadata.top_k is None
-        or top_k_cpu is None
-        or len(top_k_cpu) != num_reqs
-        or not all(1 <= int(k) <= MAX_TOP_K for k in top_k_cpu)
-    ):
+    top_k = states.top_k.np[idx_mapping_np]
+    if not np.all((top_k >= 1) & (top_k <= MAX_TOP_K)):
         return "top_k"
-    if sampling_metadata.temperature is None:
-        return "temperature"
-    generators = sampling_metadata.generators
-    if generators and (num_reqs != 1 or len(generators) != 1):
-        # Mixed seeded/unseeded rows draw from several generators.
-        return "generators"
-    return None
-
-
-def argmax_invariant_reject_reason(
-    sampling_metadata: SamplingMetadata,
-) -> str | None:
-    """Only an inactive min-p processor may be among the argmax-invariant ones."""
-    from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
-
-    for processor in sampling_metadata.logitsprocs.argmax_invariant:
-        if isinstance(processor, MinPLogitsProcessor) and not processor.min_p_count:
-            continue
-        return "argmax_invariant_logits_processor"
+    if np.any(states.min_p.np[idx_mapping_np] != 0.0):
+        return "min_p"
+    if sampler.use_flashinfer or sampler.use_xpu_sampler:
+        return "fused_sampler"
     return None
 
 
 def admission_reject_reason(
-    sampling_metadata: SamplingMetadata,
-    top_k_cpu: Sequence[int] | None,
-    num_reqs: int,
-    device: torch.device,
+    sampler: Sampler, idx_mapping_np: np.ndarray, device: torch.device | None
 ) -> str | None:
     """Device, batch and kernel admission of the sampler; None means admitted.
 
-    The caller checks its own state (spec decode, structured output, thinking
-    budget, non-argmax-invariant logits processors) before this.
+    The caller checks its own state (logprobs, logits processors, thinking
+    budget) before this.
     """
-    if device.type != "cuda":
+    if device is None or device.type != "cuda":
         return "non_cuda"
     if torch.cuda.get_device_capability(device) != (7, 0):
         return "non_sm70"
-    reason = metadata_reject_reason(sampling_metadata, top_k_cpu, num_reqs)
-    if reason is not None:
-        return reason
-    reason = argmax_invariant_reject_reason(sampling_metadata)
+    reason = metadata_reject_reason(sampler, idx_mapping_np)
     if reason is not None:
         return reason
     if not ops_available():
@@ -296,13 +256,14 @@ def sample_lm_head_candidates(
     logits_processor: LogitsProcessor,
     lm_head: VocabParallelEmbedding,
     hidden_states: torch.Tensor,
-    sampling_metadata: SamplingMetadata,
+    sampler: Sampler,
+    input_batch: InputBatch,
     *,
     vocab_size: int,
 ) -> torch.Tensor | None:
     """Sample admitted rows from the LM head's vocab-parallel candidates.
 
-    Returns int32 token ids [rows], or None when the shard or tensors do not
+    Returns int64 token ids [rows], or None when the shard or tensors do not
     qualify (the caller then runs the full-vocabulary sampler).
     """
     from vllm.distributed import get_tensor_model_parallel_world_size
@@ -312,9 +273,12 @@ def sample_lm_head_candidates(
         return None
     sampled = sample_topk_candidates(
         wire,
-        sampling_metadata,
+        sampler.sampling_states,
+        input_batch.expanded_idx_mapping,
+        input_batch.positions[input_batch.logits_indices],
         tp_size=get_tensor_model_parallel_world_size(),
         vocab_size=vocab_size,
+        use_fp64=sampler.use_fp64_gumbel,
     )
     if sampled is not None:
         _log_once("SM70 top-k candidate sampler enabled.")
@@ -354,20 +318,22 @@ def shard_supported(logits: torch.Tensor, *, vocab_start: int, num_valid: int) -
 
 def sample_topk_candidates(
     wire: torch.Tensor,
-    sampling_metadata: SamplingMetadata,
+    sampling_states: Any,
+    idx_mapping: torch.Tensor,
+    pos: torch.Tensor,
     *,
     tp_size: int,
     vocab_size: int,
+    use_fp64: bool = False,
 ) -> torch.Tensor | None:
     """Sample one token per row from rank-major gathered wire rows.
 
-    The caller admits the batch with ``metadata_reject_reason`` first.
-    Returns int32 token ids [rows], or None when the tensors do not qualify
-    (the caller then runs the full-vocabulary sampler).
+    ``sampling_states`` is the V2 Sampler's SamplingStates; ``idx_mapping``
+    and ``pos`` give each row's request slot and position. The caller admits
+    the batch with ``metadata_reject_reason`` first. Returns int64 token ids
+    [rows], or None when the tensors do not qualify (the caller then runs
+    the full-vocabulary sampler).
     """
-    temperature = sampling_metadata.temperature
-    top_k = sampling_metadata.top_k
-    top_p = sampling_metadata.top_p
     if (
         not 1 <= tp_size <= _MAX_TP
         or wire.dtype != torch.float32
@@ -376,42 +342,31 @@ def sample_topk_candidates(
         or wire.shape[0] % tp_size != 0
         or not wire.is_contiguous()
         or not LOCAL_K <= vocab_size <= ops.MAX_TOKEN_ID
-        or temperature is None
-        or top_k is None
     ):
         return None
     rows = wire.shape[0] // tp_size
-    generators = sampling_metadata.generators
     if (
         not 1 <= rows <= _MAX_KERNEL_ROWS
-        or temperature.dtype != torch.float32
-        or temperature.shape != (rows,)
-        or not temperature.is_contiguous()
-        or top_k.dtype != torch.int32
-        or top_k.shape != (rows,)
-        or not top_k.is_contiguous()
-        or (
-            top_p is not None
-            and (
-                top_p.dtype != torch.float32
-                or top_p.shape != (rows,)
-                or not top_p.is_contiguous()
-            )
-        )
-        or (generators and (rows != 1 or len(generators) != 1))
+        or idx_mapping.shape != (rows,)
+        or pos.shape != (rows,)
     ):
         return None
-    generator = next(iter(generators.values()), None) if generators else None
+    from vllm_sm70 import sample_gumbel
+
     monitor = _overflow_monitor(wire.device)
-    sampled = ops.sample_topk_candidates(
+    sampled = sample_gumbel.sample(
         wire,
-        temperature,
-        top_k,
-        top_p,
-        generator,
-        vocab_size,
-        tp_size,
-        None if monitor is None else monitor.counter,
+        tp_size=tp_size,
+        local_k=LOCAL_K,
+        vocab_size=vocab_size,
+        idx_mapping=idx_mapping.contiguous(),
+        pos=pos.contiguous(),
+        temperature=sampling_states.temperature.gpu,
+        top_k=sampling_states.top_k.gpu,
+        top_p=sampling_states.top_p.gpu,
+        seeds=sampling_states.seeds.gpu,
+        overflow=None if monitor is None else monitor.counter,
+        use_fp64=use_fp64,
     )
     if monitor is not None:
         monitor.after_call()
