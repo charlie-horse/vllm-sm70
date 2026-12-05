@@ -399,7 +399,7 @@ class ModelOptNvFp4Sm70LinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # Upstream lifecycle: NaN sentinel check, global
-        # scale -> weight_global_scale, input_scale dropped.
+        # scale -> weight_global_scale, input_scale and weight_scale_2 retired.
         self.wkey.process(layer, up_modelopt.WEIGHT)
         self.fmt.post_process(layer)
         state = prepare_nvfp4_linear(layer)

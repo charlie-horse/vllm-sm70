@@ -289,7 +289,9 @@ def _dense_layer(method, k, parts):
 
 def test_dense_create_weights_match_upstream(mods, monkeypatch):
     lin, _, _ = mods()
-    monkeypatch.setattr(up_fp8, "init_fp8_linear_kernel", lambda **k: object())
+    # A block-FP8 kernel that quantizes its own input (no pre-quantized key).
+    kernel = SimpleNamespace(input_quant_key=lambda: None)
+    monkeypatch.setattr(up_fp8, "init_fp8_linear_kernel", lambda **k: kernel)
     parts = [512, 128, 128]  # qkv-like
     ours = _dense_layer(lin.Fp8Sm70LinearMethod(_cfg()), 256, parts)
     theirs = _dense_layer(up_fp8.Fp8LinearMethod(_cfg()), 256, parts)
@@ -305,6 +307,12 @@ def test_dense_create_weights_match_upstream(mods, monkeypatch):
     from vllm.model_executor.layers.linear import WEIGHT_LOADER_V2_SUPPORTED
 
     assert "Fp8Sm70LinearMethod" in WEIGHT_LOADER_V2_SUPPORTED
+    # TurboMind takes FP16 activations: no fusion may hand it FP8 input.
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        get_input_quant_key,
+    )
+
+    assert get_input_quant_key(ours) is None
 
 
 @pytest.mark.parametrize("m", [1, 2, 64])
