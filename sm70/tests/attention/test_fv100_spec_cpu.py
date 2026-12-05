@@ -178,7 +178,11 @@ def _cfg(heads, head_size, spec_tokens, max_num_seqs=8, max_model_len=4096):
         max_model_len=max_model_len,
     )
     spec = (
-        SimpleNamespace(num_speculative_tokens=spec_tokens, parallel_drafting=False)
+        SimpleNamespace(
+            num_speculative_tokens=spec_tokens,
+            max_num_new_slots_for_drafting=0,
+            speculator_config=SimpleNamespace(parallel_drafting=False),
+        )
         if spec_tokens
         else None
     )
@@ -205,7 +209,12 @@ def _builder(monkeypatch, heads=(12, 2), head_size=256, spec_tokens=SPEC_TOKENS)
     monkeypatch.setattr(
         triton_attn, "get_num_attention_heads_from_layers", lambda *a: heads[0]
     )
-    spec = SimpleNamespace(block_size=16, kv_quant_mode=KVQuantMode.NONE)
+    spec = SimpleNamespace(
+        block_size=16,
+        num_kv_heads=heads[1],
+        head_size=head_size,
+        kv_quant_mode=KVQuantMode.NONE,
+    )
     return FlashAttnV100MetadataBuilder(
         spec, ["l0"], _cfg(heads, head_size, spec_tokens), torch.device("cpu")
     )
