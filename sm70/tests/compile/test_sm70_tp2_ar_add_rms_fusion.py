@@ -555,7 +555,7 @@ def test_op_falls_back_to_the_unfused_ops(fusion, monkeypatch, sum2, scale):
     assert torch.equal(out, reduced + res + w)
 
 
-def test_fork_keys_on_the_flint_architecture(fusion):
+def test_fusion_keys_on_the_flint_architecture(fusion):
     # Both the plugin's FlintSm70ForCausalLM and upstream's Flint class count.
     assert set(fusion[0].FLINT_ARCHITECTURES) == {FLINT, FLINT_UPSTREAM}
     assert "Flint-only" in fusion[0].rejection(SimpleNamespace(model_config=None), 2)

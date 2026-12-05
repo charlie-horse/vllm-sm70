@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Check sm70/csrc/flint_moe/PROVENANCE.md against the tree and a fork checkout.
+"""Check sm70/csrc/flint_moe/PROVENANCE.md against the tree.
 
-Same tables and rules as check_flash_v100_provenance.py: file rows (lines,
-sha256; with --fork, verbatim = identical, trimmed = deletions only) and
-definition rows (sha256 of a line span; with --fork, verbatim/trimmed against
-the fork span). Every file under sm70/csrc/flint_moe except PROVENANCE.md
-needs a file row.
+Same tables and rules as check_flash_v100_provenance.py. Every file under
+sm70/csrc/flint_moe except PROVENANCE.md needs a file row.
 
 Usage:
-  sm70/tools/check_flint_moe_provenance.py [--fork /path/to/fork@cf9492a]
-Exit status: 0 = all good, 1 = mismatch, 2 = usage/parse error.
+  sm70/tools/check_flint_moe_provenance.py
+Exit status: 0 = all good, 1 = mismatch, 2 = parse error.
 """
 
 from __future__ import annotations

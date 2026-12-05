@@ -191,8 +191,8 @@ export FLINT_SM70_CHECKPOINT=<Flint checkpoint dir>
 export FLINT_SM70_GOLDEN=<reference greedy outputs, JSON>
 export FLINT_SM70_T4_SEQS_DIR=<token sequences: setK.json, at least 3>
 export FLINT_SM70_T4_ENVELOPE=<envelope JSON>
-export FLINT_SM70_FORK_SCORES_DIR=<reference scores: setK/{eager,eager2,graphs,unfused,graphsonly}.json>
-export FLINT_SM70_T5_FORK_GOLDEN_SCORES=<reference scores of the golden sequences>
+export FLINT_SM70_REF_SCORES_DIR=<reference scores: setK/{eager,eager2,graphs,unfused,graphsonly}.json>
+export FLINT_SM70_T5_REF_GOLDEN_SCORES=<reference scores of the golden sequences>
 OUT=$W/m5 bash sm70/scripts/m5_window.sh
 ```
 
@@ -206,7 +206,7 @@ scores (CPU only). An envelope that lacks a field the gates need fails
 closed; rebuild it from the same scores:
 
 ```sh
-$VLLM_PY $TF envelope --scores-dir $FLINT_SM70_FORK_SCORES_DIR --out $FLINT_SM70_T4_ENVELOPE
+$VLLM_PY $TF envelope --scores-dir $FLINT_SM70_REF_SCORES_DIR --out $FLINT_SM70_T4_ENVELOPE
 ```
 
 ### Mutation check

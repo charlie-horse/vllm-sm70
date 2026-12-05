@@ -394,7 +394,7 @@ in
         default = false;
         description = ''
           Time TurboMind NVFP4 and FP8 kernels for small shapes (M <= 64) at
-          startup, as the fork did (VLLM_SM70_NVFP4_TUNE_SMALL_SHAPES=1,
+          startup (VLLM_SM70_NVFP4_TUNE_SMALL_SHAPES=1,
           VLLM_SM70_FP8_TUNE_SMALL_SHAPES=1). Without `gemmLutPath` each
           start tunes on its own and may pick different kernels than the
           last one (not bitwise reproducible across restarts).

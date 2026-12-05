@@ -127,7 +127,7 @@ def test_every_op_has_a_matching_fake():
         assert defs[f"_{name}_fake"] == names, name
 
 
-def test_no_fork_namespace_pybind_or_policy_left():
+def test_no_legacy_namespace_pybind_or_policy_left():
     bad = []
     for path in sorted(CSRC.iterdir()):
         if path.suffix not in (".cu", ".cuh", ".h", ".cpp", ".cmake"):
@@ -407,7 +407,7 @@ def test_split_lbnhc_views_interleave_k_and_v(fv100):
     fv100.check_kv_cache_views(k, v, head_size=128, num_kv_heads=2)
 
 
-def test_check_kv_views_accepts_the_fork_layout(fv100):
+def test_check_kv_views_accepts_the_paged_layout(fv100):
     k = torch.zeros(5, 16, 2, 256, dtype=torch.float16)
     fv100.check_kv_cache_views(k, k.clone(), head_size=256)
 
@@ -438,7 +438,7 @@ def test_check_kv_views_rejects_unaligned_strides(fv100):
 # ------------------------------------------------------- decode plan/workspace
 
 
-def test_default_partition_size_follows_the_fork(fv100):
+def test_default_partition_size_by_max_seq_len(fv100):
     q = torch.zeros(2, 16, 128, dtype=torch.float16)
     k = torch.zeros(4096, 16, 2, 128, dtype=torch.float16)
     table = torch.zeros(2, 4096, dtype=torch.int32)

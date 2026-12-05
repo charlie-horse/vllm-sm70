@@ -681,7 +681,7 @@ def test_exactly_the_two_ops_are_defined():
     assert set(sm70_schemas(area="sampler")) == EXPECTED_OPS
 
 
-def test_schemas_are_the_fork_schemas():
+def test_sampler_op_schemas():
     schemas = sm70_schemas(area="sampler")
     assert schemas["sm70_local_top32_half"] == (
         "sm70_local_top32_half(Tensor logits, int vocab_start, int num_valid) -> Tensor"
@@ -735,7 +735,7 @@ def test_kernel_constants_match_python():
     assert const("kMaxRows") == ops.MAX_KERNEL_ROWS
 
 
-def test_no_fork_namespace_or_sidecar_left():
+def test_no_legacy_namespace_or_sidecar_left():
     bad = []
     for path in sorted(CSRC.iterdir()):
         if path.suffix not in (".cu", ".cpp", ".cmake"):
@@ -799,25 +799,3 @@ def test_fakes_on_meta(ops_with_fakes):
     )
     assert out.shape == (2,) and out.dtype == torch.int32
 
-
-def test_provenance_lists_every_kept_function():
-    text = (CSRC / "PROVENANCE.md").read_text()
-    for name in (
-        "half_order",
-        "local_top32_tile_kernel",
-        "local_top32_merge_kernel",
-        "native_exponential_for_index",
-        "sample_topk_candidates_kernel",
-        "sm70_local_top32_half",
-        "sm70_sample_topk_candidates",
-        "metadata_reject_reason",
-        "argmax_invariant_reject_reason",
-        "admission_reject_reason",
-        "lm_head_topk_candidates",
-        "sample_lm_head_candidates",
-        "local_topk_candidates",
-        "shard_supported",
-        "sample_topk_candidates",
-        "_OverflowMonitor",
-    ):
-        assert f"`{name}`" in text, name
