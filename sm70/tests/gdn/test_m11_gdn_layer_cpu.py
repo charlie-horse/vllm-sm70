@@ -59,6 +59,7 @@ def _bare(cls, slots=5):
         torch.zeros(slots, HV, D, D, dtype=torch.float32),
     )
     obj._prefill_kernels_warmed_up = False
+    obj.use_replayssm = False
     obj.get_state_dtype = lambda: (torch.float16, torch.float32)
     return obj
 
@@ -221,12 +222,17 @@ def test_decode_refused_runs_upstream_packed_decode(monkeypatch, m11, gdn_stub):
             assert v1 == v2, key
 
 
-@pytest.mark.parametrize("why", ["switch", "no_op"])
+@pytest.mark.parametrize("why", ["switch", "no_op", "replayssm"])
 def test_decode_off_is_upstream_method(monkeypatch, m11, gdn_stub, why):
+    """Upstream's decode runs when the switch is off, the op is missing, or
+    --use-replayssm is on (its decode keeps the ReplaySSM ring caches)."""
     _, cls = m11
     obj = _bare(cls)
     if why == "switch":
         monkeypatch.setenv(SWITCH, "0")
+        monkeypatch.setattr(gdn_stub, "has_op", lambda name: True)
+    elif why == "replayssm":
+        obj.use_replayssm = True
         monkeypatch.setattr(gdn_stub, "has_op", lambda name: True)
     else:
         monkeypatch.setattr(gdn_stub, "has_op", lambda name: False)
