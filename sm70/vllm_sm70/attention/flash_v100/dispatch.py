@@ -272,7 +272,7 @@ def init_fused_decode(impl) -> None:
     """At layer construction: mark sink layers the one-launch kernel takes and
     allocate the device's counters right away (eager, before any capture).
 
-    vLLM v0.33.0's profile run has no attention metadata and the decode
+    vLLM's profile run has no attention metadata and the decode
     graphs are captured largest batch first, so the layer's first eager
     forward is only the capture warmup; allocating here does not depend on
     it. `fused_decode_hook` repeats the (idempotent) prepare on the first

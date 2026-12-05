@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""FLASH_ATTN_V100: the Flash-V100 attention backend for vLLM v0.33.0.
+"""FLASH_ATTN_V100: the Flash-V100 attention backend.
 
 It subclasses the Triton backend, so the KV-cache write
 (`do_kv_cache_update` -> triton_reshape_and_cache_flash), the metadata base

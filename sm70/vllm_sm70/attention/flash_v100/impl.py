@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""FlashAttnV100Impl: Flash-V100 forward for vLLM v0.33.0.
+"""FlashAttnV100Impl: the Flash-V100 attention forward.
 
 Subclasses TritonAttentionImpl:
 

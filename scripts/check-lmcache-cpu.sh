@@ -4,7 +4,7 @@
 # empty and only imports modules and runs `--help`.
 #
 # Usage (on the serving host, after `nix-store --realise $OUT`):
-#   scripts/check-lmcache-cpu.sh /nix/store/<hash>-vllm-sm70-0.33.0
+#   scripts/check-lmcache-cpu.sh /nix/store/<hash>-vllm-sm70-<version>
 # Exit status: 0 when every check passes, 1 otherwise. docs/checks.md.
 set -u
 OUT=${1:?usage: $0 <outPath of .#vllm>}

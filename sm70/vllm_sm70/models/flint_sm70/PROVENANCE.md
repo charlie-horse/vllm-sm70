@@ -8,7 +8,7 @@ byte-identical copies. License: Apache-2.0, as vLLM (SPDX headers kept).
 | `model.py`, `fp16_rescale.py` | `vllm/models/flint/model.py` |
 | `config.py` | `vllm/model_executor/models/config.py` (`FlintModelConfig`, Flash-V100 sink admission) |
 
-Changes from the source, on upstream vLLM v0.33.0 layers:
+Changes from the source, on upstream vLLM layers:
 
 | Source | Here |
 |---|---|
