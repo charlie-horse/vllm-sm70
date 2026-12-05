@@ -508,6 +508,17 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # processing.py). Env-only (no Sm70Config field), read for each image.
         "VLLM_SM70_INKLING_IMAGE_EXIF": kill_switch("VLLM_SM70_INKLING_IMAGE_EXIF"),
     },
+    # Qwen4 (qwen4_moe) on SM70: models/qwen4_sm70/.
+    "qwen4": {
+        # "0": the qwen4_moe config classes and the architecture
+        # Qwen4MoeForConditionalGeneration are not registered
+        # (models/qwen4_sm70/__init__.py). Read once at plugin load.
+        "VLLM_SM70_QWEN4_ALIAS": kill_switch("VLLM_SM70_QWEN4_ALIAS"),
+        # "0": the Qwen4 QSA, indexer and PLE ops take their torch reference
+        # even when a kernel is registered (models/qwen4_sm70/reference.py). Read
+        # per call.
+        "VLLM_SM70_QWEN4_KERNELS": kill_switch("VLLM_SM70_QWEN4_KERNELS"),
+    },
     # Flint top-k candidate sampler.
     "sampler": {
         # "0": Sm70CudaPlatform.get_hidden_state_sampler() returns None, so
