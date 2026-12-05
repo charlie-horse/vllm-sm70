@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SM70 CUDA-graph capture sizes and graph-memory profiling.
+"""SM70 CUDA-graph capture sizes.
 
 On the Flash-V100 compile path, replace upstream's default CUDA-graph
 capture sizes with the SM70 tables below (fewer sizes: less graph memory,
-shorter capture), and (V1 runner only) set
-VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0 when it is unset.
+shorter capture).
 Not applied (see the *_rejection functions) under enforce_eager,
 cudagraph_mode NONE, a disabled compile, a non-Flash-V100 attention
 backend, or explicit user capture sizes.
@@ -25,8 +24,6 @@ from typing import Any
 logger = logging.getLogger("vllm.sm70")
 
 SIZES_SWITCH = "VLLM_SM70_GRAPH_CAPTURE_SIZES"
-MEMORY_SWITCH = "VLLM_SM70_GRAPH_MEMORY_POLICY"
-UPSTREAM_MEMORY_ENV = "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS"
 
 NOMTP_CAPTURE_SIZES = (1, 2, 4, 8, 16, 32)
 SPEC_REQUEST_SIZES = (1, 2, 3, 4, 6, 8, 12, 16)
@@ -81,7 +78,7 @@ def _env_on(name: str) -> bool:
 
 
 def baseline_rejection(vllm_config: Any) -> str | None:
-    """Why the SM70 graph policy does not apply, or None (sizes and memory)."""
+    """Why the SM70 graph policy does not apply, or None."""
     model_config = getattr(vllm_config, "model_config", None)
     if model_config is None:
         return "no model config"
@@ -131,31 +128,7 @@ def sizes_rejection(vllm_config: Any) -> str | None:
     return None
 
 
-def _uses_v2_runner(vllm_config: Any) -> bool:
-    try:
-        return bool(vllm_config.use_v2_model_runner)
-    except Exception:  # an unresolvable runner choice: leave upstream alone
-        logger.debug("vllm_sm70: use_v2_model_runner failed", exc_info=True)
-        return True
-
-
-def memory_rejection(vllm_config: Any) -> str | None:
-    """Why the graph-memory estimate stays upstream's, or None to turn it off."""
-    if os.environ.get(MEMORY_SWITCH) == "0":
-        return f"{MEMORY_SWITCH}=0"
-    if UPSTREAM_MEMORY_ENV in os.environ:
-        return f"{UPSTREAM_MEMORY_ENV} set by the user"
-    reason = baseline_rejection(vllm_config)
-    if reason is not None:
-        return reason
-    if _uses_v2_runner(vllm_config):
-        return "V2 model runner"
-    return None
-
-
 _LOGGED: set[str] = set()
-# True once apply() itself wrote UPSTREAM_MEMORY_ENV in this process.
-_memory_env_written = False
 
 
 def _info_once(fmt: str, *args: Any) -> None:
@@ -166,7 +139,7 @@ def _info_once(fmt: str, *args: Any) -> None:
 
 
 def apply(vllm_config: Any) -> None:
-    """Apply the capture sizes and memory policy before upstream sizes graphs."""
+    """Apply the capture sizes before upstream sizes graphs."""
     reason = sizes_rejection(vllm_config)
     if reason is None:
         sched = vllm_config.scheduler_config
@@ -187,21 +160,3 @@ def apply(vllm_config: Any) -> None:
         # Also seen when a VllmConfig is rebuilt from one that already holds
         # the SM70 sizes: they are then kept as they are.
         _info_once("vllm_sm70: SM70 CUDA graph capture sizes not applied (%s)", reason)
-
-    global _memory_env_written
-    if _memory_env_written and os.environ.get(UPSTREAM_MEMORY_ENV) == "0":
-        return  # a rebuilt VllmConfig in this process: already applied
-    reason = memory_rejection(vllm_config)
-    if reason is None:
-        # Read by the workers' memory profiler; they are spawned after this,
-        # so they inherit it.
-        os.environ[UPSTREAM_MEMORY_ENV] = "0"
-        _memory_env_written = True
-        _info_once(
-            "vllm_sm70: %s=0 (V1 runner: CUDA graph memory is not taken from "
-            "the KV budget, as on the fork); %s=0 restores upstream's estimate",
-            UPSTREAM_MEMORY_ENV,
-            MEMORY_SWITCH,
-        )
-    else:
-        _info_once("vllm_sm70: upstream CUDA graph memory estimate (%s)", reason)

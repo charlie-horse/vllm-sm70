@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SM70 CUDA graph capture sizes and graph-memory policy (CPU)."""
+"""SM70 CUDA graph capture sizes (CPU)."""
 
 import inspect
-import os
 import types
 from types import SimpleNamespace
 
@@ -13,8 +12,6 @@ from vllm_sm70 import graph_policy as gp
 
 SWITCHES = (
     gp.SIZES_SWITCH,
-    gp.MEMORY_SWITCH,
-    gp.UPSTREAM_MEMORY_ENV,
     "VLLM_SM70_FLASH_V100",
     "TORCH_COMPILE_DISABLE",
     "VLLM_USE_BREAKABLE_CUDAGRAPH",
@@ -28,7 +25,6 @@ def _clean_env(monkeypatch):
         monkeypatch.setenv(name, "placeholder")
         monkeypatch.delenv(name)
     gp._LOGGED.clear()
-    monkeypatch.setattr(gp, "_memory_env_written", False)
 
 
 # ---- size tables ----------------------------------------------------------
@@ -107,7 +103,6 @@ def _cfg(
     enforce_eager=False,
     backend=None,
     cudagraph_mode=None,
-    v2=False,
     tokens=8192,
 ):
     spec = (
@@ -135,7 +130,6 @@ def _cfg(
         ),
         speculative_config=spec,
         attention_config=SimpleNamespace(backend=backend),
-        use_v2_model_runner=v2,
     )
 
 
@@ -147,7 +141,7 @@ def test_apply_flint_prod():
 
 
 def test_apply_qwen_spec_v2():
-    cfg = _cfg(max_num_seqs=8, num_spec=7, v2=True)
+    cfg = _cfg(max_num_seqs=8, num_spec=7)
     gp.apply(cfg)
     sizes = cfg.compilation_config.cudagraph_capture_sizes
     assert sizes == gp.speculative_capture_sizes(8, 8)
@@ -210,59 +204,6 @@ def test_dynamic_speculative_decoding_kept():
     assert gp.sizes_rejection(cfg) == "dynamic speculative decoding"
 
 
-# ---- memory policy -----------------------------------------------------------
-
-
-def test_memory_estimate_off_on_v1():
-    gp.apply(_cfg(v2=False))
-    assert os.environ[gp.UPSTREAM_MEMORY_ENV] == "0"
-
-
-def test_memory_estimate_kept_on_v2():
-    gp.apply(_cfg(v2=True))
-    assert gp.UPSTREAM_MEMORY_ENV not in os.environ
-
-
-def test_memory_user_value_wins(monkeypatch):
-    monkeypatch.setenv(gp.UPSTREAM_MEMORY_ENV, "1")
-    gp.apply(_cfg())
-    assert os.environ[gp.UPSTREAM_MEMORY_ENV] == "1"
-
-
-def test_memory_kill_switch(monkeypatch):
-    monkeypatch.setenv(gp.MEMORY_SWITCH, "0")
-    gp.apply(_cfg())
-    assert gp.UPSTREAM_MEMORY_ENV not in os.environ
-
-
-def test_memory_kept_under_eager():
-    gp.apply(_cfg(enforce_eager=True))
-    assert gp.UPSTREAM_MEMORY_ENV not in os.environ
-
-
-def test_rebuilt_config_keeps_policy(caplog):
-    # A second VllmConfig in the same process (e.g. a replace()) sees the
-    # SM70 sizes and the env var it wrote; neither reads as a user setting.
-    first = _cfg(max_num_seqs=20)
-    gp.apply(first)
-    again = _cfg(
-        max_num_seqs=20,
-        sizes=first.compilation_config.cudagraph_capture_sizes,
-        max_size=first.compilation_config.max_cudagraph_capture_size,
-    )
-    with caplog.at_level("INFO", logger="vllm.sm70"):
-        gp.apply(again)
-    assert again.compilation_config.cudagraph_capture_sizes == [1, 2, 4, 8, 16, 20]
-    assert os.environ[gp.UPSTREAM_MEMORY_ENV] == "0"
-    assert gp.memory_rejection(again) == f"{gp.UPSTREAM_MEMORY_ENV} set by the user"
-    assert f"{gp.UPSTREAM_MEMORY_ENV} set by the user" not in caplog.text
-
-
-def test_memory_independent_of_user_sizes():
-    gp.apply(_cfg(sizes=[1, 2]))
-    assert os.environ[gp.UPSTREAM_MEMORY_ENV] == "0"
-
-
 # ---- envs registry ----------------------------------------------------------
 
 
@@ -270,7 +211,7 @@ def test_switches_registered():
     from vllm_sm70 import envs
 
     assert gp.SIZES_SWITCH in envs._SECTIONS["graph"]
-    assert gp.MEMORY_SWITCH in envs._SECTIONS["graph"]
+    assert "VLLM_SM70_GRAPH_MEMORY_POLICY" not in envs._SECTIONS["graph"]
 
 
 # ---- upstream sizing accepts the result (needs vLLM's Python source) -------
