@@ -284,6 +284,10 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # "0": Sm70Config.fp8_block_qpn8=False (no block-scaled QPN8 decode
         # GEMV; FP8 dense linears stay on TurboMind).
         "VLLM_SM70_FP8_BLOCK_QPN8": kill_switch("VLLM_SM70_FP8_BLOCK_QPN8"),
+        # "0": vllm-gguf-plugin's fused-column GGUF weights (qkv_proj,
+        # gate_up_proj) load as the plugin does by itself, which at TP > 1
+        # gives every rank rank 0's rows (vllm_sm70/quant/gguf.py).
+        "VLLM_SM70_GGUF_TP_SHARD": kill_switch("VLLM_SM70_GGUF_TP_SHARD"),
     },
     "models": {
         # "0": Sm70Config.flint_moe_qpn_decode=False (Flint NVFP4 M<=2 decode).
