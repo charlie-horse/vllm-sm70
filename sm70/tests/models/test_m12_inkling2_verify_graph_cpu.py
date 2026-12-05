@@ -335,17 +335,29 @@ def test_builders_declare_uniform_batch_with_a_speculative_config(
 
 
 @pytest.mark.parametrize(
-    ("max_num_seqs", "k", "want"), [(16, 7, 64), (3, 7, 24), (16, 0, 8), (3, 0, 3)]
+    ("max_num_seqs", "k", "want"), [(16, 7, 8), (3, 7, 3), (16, 0, 8), (3, 0, 3)]
 )
 def test_hook_caps_the_capture_in_requests(max_num_seqs, k, want):
     from vllm_sm70.models.inkling2_sm70 import config as icfg
 
     compilation = SimpleNamespace(
-        cudagraph_capture_sizes=None, max_cudagraph_capture_size=None
+        cudagraph_capture_sizes=None,
+        max_cudagraph_capture_size=None,
+        decode_cudagraph_capture_request_sizes=None,
+        max_decode_cudagraph_capture_requests=None,
     )
     scheduler = SimpleNamespace(max_num_seqs=max_num_seqs)
     icfg._cap_decode_graph_batch(compilation, scheduler, k + 1)
-    assert compilation.max_cudagraph_capture_size == want
+    assert compilation.decode_cudagraph_capture_request_sizes == list(
+        range(1, want + 1)
+    )
+    assert compilation.max_cudagraph_capture_size is None
+    compilation.decode_cudagraph_capture_request_sizes = [
+        icfg.DECODE_GRAPH_MAX_BATCH + 1
+    ]
+    with pytest.raises(ValueError, match="FULL decode graphs of at most"):
+        icfg._cap_decode_graph_batch(compilation, scheduler, k + 1)
+    compilation.decode_cudagraph_capture_request_sizes = None
     compilation.max_cudagraph_capture_size = icfg.DECODE_GRAPH_MAX_BATCH * (k + 1) + 1
     with pytest.raises(ValueError, match="FULL decode graphs of at most"):
         icfg._cap_decode_graph_batch(compilation, scheduler, k + 1)

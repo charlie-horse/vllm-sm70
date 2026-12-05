@@ -178,15 +178,10 @@ def test_hook_takes_a_staged_dspark_draft_only(device, route_log, monkeypatch, s
     ("sm70", "given", "switch", "want_schedule", "want_sizes"),
     [
         # Default: steps of 1 request verify 7 drafts, larger ones none.
-        (None, None, None, [(1, 1, 7), (2, 4, 0)], [1, 2, 3, 4, 8]),
-        (
-            {"dspark_spec_max_reqs": 2},
-            None,
-            None,
-            [(1, 2, 7), (3, 4, 0)],
-            [1, 2, 3, 4, 8, 16],
-        ),
-        # Verify steps of 6 tokens; the draft's graph still has 8 per request.
+        (None, None, None, [(1, 1, 7), (2, 4, 0)], None),
+        ({"dspark_spec_max_reqs": 2}, None, None, [(1, 2, 7), (3, 4, 0)], None),
+        # Verify steps of 6 tokens; the draft's block of 8 per request is
+        # wider, so the token sizes hold it.
         (
             {"dspark_spec_tokens": 5},
             None,
@@ -194,7 +189,7 @@ def test_hook_takes_a_staged_dspark_draft_only(device, route_log, monkeypatch, s
             [(1, 1, 5), (2, 4, 0)],
             [1, 2, 3, 4, 6, 8],
         ),
-        ({"dspark_spec_max_reqs": 4}, None, None, None, 32),
+        ({"dspark_spec_max_reqs": 4}, None, None, None, None),
         (
             {"dspark_spec_max_reqs": 4, "dspark_spec_tokens": 5},
             None,
@@ -202,7 +197,7 @@ def test_hook_takes_a_staged_dspark_draft_only(device, route_log, monkeypatch, s
             [(1, 4, 5)],
             [6, 8, 12, 16, 18, 24, 32],
         ),
-        (None, None, "0", None, 32),  # the kill switch: every step verifies
+        (None, None, "0", None, None),  # the kill switch: every step verifies
         (
             None,
             [(1, 2, 3), (3, 4, 0)],
@@ -215,8 +210,9 @@ def test_hook_takes_a_staged_dspark_draft_only(device, route_log, monkeypatch, s
 def test_hook_sets_the_speculation_schedule(
     device, route_log, monkeypatch, sm70, given, switch, want_schedule, want_sizes
 ):
-    """want_sizes: the capture sizes the hook sets, or (no schedule) the
-    largest one alone."""
+    """want_sizes None: decode graphs of 1 to max_num_seqs requests, each
+    query length capped by vLLM at the requests it runs at. Otherwise the
+    deprecated token sizes the hook sets."""
     from vllm_sm70.models.inkling2_sm70 import draft
 
     device(7, 0)
@@ -236,12 +232,13 @@ def test_hook_sets_the_speculation_schedule(
     icfg.Inkling2Sm70ModelConfig.verify_and_update_config(cfg)
     assert spec.num_speculative_tokens_per_batch_size == want_schedule
     compilation = cfg.compilation_config
-    if isinstance(want_sizes, int):
+    if want_sizes is None:
+        assert compilation.decode_cudagraph_capture_request_sizes == [1, 2, 3, 4]
         assert getattr(compilation, "cudagraph_capture_sizes", None) is None
-        assert compilation.max_cudagraph_capture_size == want_sizes
     else:
         assert compilation.cudagraph_capture_sizes == want_sizes
         assert compilation.max_cudagraph_capture_size == want_sizes[-1]
+        assert getattr(compilation, "decode_cudagraph_capture_request_sizes", None) is None
     logged = [line for line in route_log if "schedule" in line]
     assert len(logged) == (want_schedule is not None)
 
@@ -316,7 +313,8 @@ def test_hook_sets_the_turbomind_tuning_knobs(device, route_log, monkeypatch):
     cfg = _vllm_config()
     cfg.model_config.hf_config = SimpleNamespace(num_experts_per_tok=TOP_K)
     icfg.Inkling2Sm70ModelConfig.verify_and_update_config(cfg)
-    assert cfg.compilation_config.max_cudagraph_capture_size == 8
+    want = list(range(1, 9))
+    assert cfg.compilation_config.decode_cudagraph_capture_request_sizes == want
     assert {name: os.environ[name] for name in icfg.TM_TUNE_KNOBS} == {
         "VLLM_SM70_NVFP4_TUNE_SMALL_SHAPES": "1",
         "VLLM_SM70_NVFP4_MOE_TUNE_MAX_TOKENS": str(8 * TOP_K),
@@ -387,24 +385,25 @@ def test_hook_skips_full_graphs_while_dumping_visits(device, route_log, tmp_path
 
 @pytest.mark.parametrize("given", [None, "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"])
 @pytest.mark.parametrize(
-    "sizes, max_size, max_num_seqs, want_max",
+    "requests, max_requests, max_size, max_num_seqs, want",
     [
-        (None, None, None, icfg.DECODE_GRAPH_MAX_BATCH),
-        (None, None, 256, icfg.DECODE_GRAPH_MAX_BATCH),
-        (None, None, 1, 1),
-        (None, None, 3, 3),
-        ([1, 2], None, 256, None),
-        ([1, 2, 8], None, 256, None),
-        (None, 8, 256, 8),
-        (None, 4, 256, 4),
+        (None, None, None, None, list(range(1, 9))),
+        (None, None, None, 256, list(range(1, 9))),
+        (None, None, None, 1, [1]),
+        (None, None, None, 3, [1, 2, 3]),
+        ([1, 2], None, None, 256, [1, 2]),
+        ([1, 2, 8], None, None, 256, [1, 2, 8]),
+        (None, 4, None, 256, None),
+        (None, None, 8, 256, None),  # the deprecated token cap, kept
     ],
 )
 def test_hook_caps_the_decode_graph_batch(
-    device, route_log, monkeypatch, given, sizes, max_size, max_num_seqs, want_max
+    device, route_log, monkeypatch, given, requests, max_requests, max_size,
+    max_num_seqs, want,
 ):
-    """A mode with FULL decode graphs captures decode batches up to
-    DECODE_GRAPH_MAX_BATCH requests (max_num_seqs if fewer) unless the
-    capture sizes are set."""
+    """A mode with FULL decode graphs captures decode batches of 1 to
+    DECODE_GRAPH_MAX_BATCH requests (max_num_seqs if fewer) unless decode
+    request sizes, their maximum or the deprecated capture sizes are set."""
     from vllm.config.compilation import CUDAGraphMode
 
     _set_env(monkeypatch, DECODE_GRAPH, None)
@@ -413,12 +412,16 @@ def test_hook_caps_the_decode_graph_batch(
     device(7, 0)
     cfg = _vllm_config(cudagraph_mode=given and CUDAGraphMode[given])
     cfg.scheduler_config.max_num_seqs = max_num_seqs
-    cfg.compilation_config.cudagraph_capture_sizes = sizes
-    cfg.compilation_config.max_cudagraph_capture_size = max_size
+    comp = cfg.compilation_config
+    comp.decode_cudagraph_capture_request_sizes = requests
+    comp.max_decode_cudagraph_capture_requests = max_requests
+    comp.max_cudagraph_capture_size = max_size
     icfg.Inkling2Sm70ModelConfig.verify_and_update_config(cfg)
     assert icfg.DECODE_GRAPH_MAX_BATCH == 8
-    assert cfg.compilation_config.max_cudagraph_capture_size == want_max
-    assert cfg.compilation_config.cudagraph_capture_sizes == sizes
+    assert comp.decode_cudagraph_capture_request_sizes == want
+    assert comp.max_decode_cudagraph_capture_requests == max_requests
+    assert comp.max_cudagraph_capture_size == max_size
+    assert getattr(comp, "cudagraph_capture_sizes", None) is None
 
 
 @pytest.mark.parametrize(
@@ -453,19 +456,20 @@ def test_decode_capture_cap(sizes, q, want):
 
 
 @pytest.mark.parametrize(
-    "spec, max_num_seqs, want_decode",
+    "spec, max_num_seqs, want_small",
     [
         (None, 8, [1, 2, 4, 8]),
         (None, 3, [1, 2, 3]),
-        ("dspark", 8, [1, 2, 3, 4, 5, 6, 7, 8]),
+        ("dspark", 8, [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64]),
     ],
 )
 def test_hook_adds_mixed_graph_sizes(
-    device, route_log, monkeypatch, spec, max_num_seqs, want_decode
+    device, route_log, monkeypatch, spec, max_num_seqs, want_small
 ):
-    """Breakable graphs and no mode: FULL_AND_PIECEWISE, the decode sizes
-    kept and the mixed sizes added up to max_num_batched_tokens; the TurboMind
-    tuning still covers the decode sizes only."""
+    """Breakable graphs and no mode: FULL_AND_PIECEWISE. Decode graphs of 1
+    to max_num_seqs (at most 8) requests; mixed graphs of the small sizes up
+    to that many decode tokens and the mixed sizes up to
+    max_num_batched_tokens."""
     from vllm.config.compilation import CUDAGraphMode
 
     _set_env(monkeypatch, DECODE_GRAPH, None)
@@ -493,17 +497,28 @@ def test_hook_adds_mixed_graph_sizes(
     comp = cfg.compilation_config
     assert comp.cudagraph_mode is CUDAGraphMode.FULL_AND_PIECEWISE
     q = 8 if spec else 1
-    assert comp.cudagraph_capture_sizes == want_decode + icfg.mixed_capture_sizes(
-        q, 512
+    reqs = min(max_num_seqs, icfg.DECODE_GRAPH_MAX_BATCH)
+    assert comp.decode_cudagraph_capture_request_sizes == list(range(1, reqs + 1))
+    assert comp.prefill_cudagraph_capture_token_sizes == (
+        want_small + icfg.mixed_capture_sizes(q, 512)
     )
-    assert comp.max_cudagraph_capture_size == 512
-    assert icfg.decode_capture_cap(comp.cudagraph_capture_sizes, q) == max(want_decode)
+    assert comp.cudagraph_capture_sizes is None
+    assert comp.max_cudagraph_capture_size is None
 
 
 @pytest.mark.parametrize("given", [None, "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"])
-@pytest.mark.parametrize("sizes, max_size", [(None, 9), (None, 512), ([1, 16], None)])
+@pytest.mark.parametrize(
+    "sizes, max_size, requests, max_requests",
+    [
+        (None, 9, None, None),
+        (None, 512, None, None),
+        ([1, 16], None, None, None),
+        (None, None, [1, 9], None),
+        (None, None, None, 9),
+    ],
+)
 def test_hook_refuses_decode_graphs_above_the_cap(
-    device, route_log, monkeypatch, given, sizes, max_size
+    device, route_log, monkeypatch, given, sizes, max_size, requests, max_requests
 ):
     from vllm.config.compilation import CUDAGraphMode
 
@@ -514,6 +529,8 @@ def test_hook_refuses_decode_graphs_above_the_cap(
     cfg.scheduler_config.max_num_seqs = 256
     cfg.compilation_config.cudagraph_capture_sizes = sizes
     cfg.compilation_config.max_cudagraph_capture_size = max_size
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = requests
+    cfg.compilation_config.max_decode_cudagraph_capture_requests = max_requests
     with pytest.raises(ValueError, match="FULL decode graphs of at most 8"):
         icfg.Inkling2Sm70ModelConfig.verify_and_update_config(cfg)
 
@@ -532,6 +549,9 @@ def test_hook_leaves_capture_sizes_without_decode_graphs(
     cfg.compilation_config.max_cudagraph_capture_size = 512
     icfg.Inkling2Sm70ModelConfig.verify_and_update_config(cfg)
     assert cfg.compilation_config.max_cudagraph_capture_size == 512
+    comp = cfg.compilation_config
+    assert getattr(comp, "decode_cudagraph_capture_request_sizes", None) is None
+    assert getattr(comp, "prefill_cudagraph_capture_token_sizes", None) is None
 
 
 @pytest.mark.parametrize(
@@ -635,6 +655,8 @@ def test_real_vllm_config_runs_the_hook_before_the_graph_defaults(
     assert model_config.quantization == "inkling2"
     monkeypatch.setattr(vllm.platforms, "_current_platform", cuda)
     monkeypatch.setattr(type(cuda), "support_static_graph_mode", lambda self: True)
+    # vllm.config.vllm bound the (CPU) platform when it was imported.
+    monkeypatch.setattr(vllm.config.vllm, "current_platform", cuda)
     kwargs = {}
     if given is not None:
         kwargs["compilation_config"] = CompilationConfig(
@@ -655,8 +677,10 @@ def test_real_vllm_config_runs_the_hook_before_the_graph_defaults(
     assert routes and f"cudagraph_mode {want};" in routes[0]
     if want == "FULL_DECODE_ONLY":
         compilation = config.compilation_config
+        want = list(range(1, icfg.DECODE_GRAPH_MAX_BATCH + 1))
+        assert compilation.decode_cudagraph_capture_request_sizes == want
+        assert compilation.cudagraph_capture_sizes == want
         assert compilation.max_cudagraph_capture_size == icfg.DECODE_GRAPH_MAX_BATCH
-        assert max(compilation.cudagraph_capture_sizes) <= icfg.DECODE_GRAPH_MAX_BATCH
 
 
 @pytest.mark.parametrize(

@@ -41,11 +41,12 @@ def _env(monkeypatch):
     monkeypatch.setattr(moe_tm, "turbomind", lambda: object())
 
 
-def comp(mode=CUDAGraphMode.FULL_DECODE_ONLY, largest=None, sizes=None):
+def comp(mode=CUDAGraphMode.FULL_DECODE_ONLY, largest=None, sizes=None, requests=None):
     return SimpleNamespace(
         cudagraph_mode=mode,
         max_cudagraph_capture_size=largest,
         cudagraph_capture_sizes=sizes,
+        decode_cudagraph_capture_request_sizes=requests,
     )
 
 
@@ -68,6 +69,17 @@ def test_knobs_for_the_decode_graph_cap(largest, sizes, slots):
     assert int(got["VLLM_SM70_NVFP4_MOE_TUNE_MAX_TOKENS"]) <= (
         icfg.DECODE_GRAPH_MAX_BATCH * 8
     )
+
+
+@pytest.mark.parametrize(
+    "requests, query_len, slots",
+    [(list(range(1, 9)), 1, 64), ([1, 2, 3], 1, 24), (list(range(1, 9)), 8, 512)],
+)
+def test_knobs_for_the_decode_request_sizes(requests, query_len, slots):
+    """Decode graphs of up to n requests of query_len tokens: n x query_len x
+    top-k slots."""
+    got = icfg.tm_tuning_env(comp(requests=requests), hf(), query_len)
+    assert got["VLLM_SM70_NVFP4_MOE_TUNE_MAX_TOKENS"] == str(slots)
 
 
 @pytest.mark.parametrize(

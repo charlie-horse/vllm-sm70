@@ -261,43 +261,70 @@ def test_a_step_without_drafts_stores_the_context_only(monkeypatch):
 # --- the graphs vLLM's managers capture under the hook's sizes ---------------
 
 
-def _manager(sizes, schedule, max_num_seqs):
-    """vLLM's CudaGraphManager of a widest query length of Q, as the target's
-    (with the schedule) or the draft's (no schedule) is built."""
+def _graphs(schedule, max_num_seqs):
+    """The (q, requests) decode graphs vLLM's CudaGraphManagers capture under
+    the hook's sizes, resolved by vLLM: the target's and the draft's."""
     from vllm.config import VllmConfig
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.worker.gpu import cudagraph_utils as cu
 
-    spec = SimpleNamespace(num_speculative_tokens_per_batch_size=schedule)
-    spec.uses_dynamic_speculative_decoding = lambda: bool(
-        spec.num_speculative_tokens_per_batch_size
+    from vllm_sm70.models.inkling2_sm70.config import _cap_decode_graph_batch
+
+    spec = SimpleNamespace(
+        num_speculative_tokens_per_batch_size=schedule,
+        enable_adaptive_verification=False,
     )
+    spec.uses_dynamic_speculative_decoding = lambda: bool(schedule)
+    compilation = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        cudagraph_capture_sizes=None,
+        max_cudagraph_capture_size=None,
+        prefill_cudagraph_capture_token_sizes=None,
+        max_prefill_cudagraph_capture_tokens=None,
+        decode_cudagraph_capture_request_sizes=None,
+        max_decode_cudagraph_capture_requests=None,
+        max_decode_cudagraph_capture_tokens=None,
+        use_breakable_cudagraph=False,
+    )
+    scheduler = SimpleNamespace(max_num_seqs=max_num_seqs, max_num_batched_tokens=8192)
+    _cap_decode_graph_batch(compilation, scheduler, Q, schedule)
+    legacy = compilation.cudagraph_capture_sizes is not None
+    if not legacy:
+        # Upstream's shared default grid; FULL_DECODE_ONLY drops it.
+        compilation.cudagraph_capture_sizes = []
+        compilation.prefill_cudagraph_capture_token_sizes = []
     config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
-        compilation_config=SimpleNamespace(
-            cudagraph_capture_sizes=sizes,
-            max_cudagraph_capture_size=sizes[-1],
-            use_breakable_cudagraph=False,
-        ),
+        scheduler_config=scheduler,
+        compilation_config=compilation,
+        model_config=SimpleNamespace(max_model_len=4096),
         parallel_config=SimpleNamespace(tensor_parallel_size=1, data_parallel_size=1),
         speculative_config=spec,
         num_speculative_tokens=K,
+        uniform_decode_query_len=Q,
+        performance_mode="balanced",
         cache_config=SimpleNamespace(use_kda_recoverssm=False),
+        get_draft_decode_cudagraph_request_sizes=lambda: [],
     )
+    target_lens = VllmConfig.get_decode_cudagraph_query_lens(config, Q)
+    VllmConfig._split_cudagraph_capture_sizes(config, legacy, target_lens)
     pp = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    graphs = []
     with (
         mock.patch.object(cu, "get_pp_group", lambda: pp),
         mock.patch.object(cu.current_platform, "get_global_graph_pool", lambda: None),
     ):
-        query_lens = VllmConfig.get_decode_cudagraph_query_lens(config, Q)
-        manager = cu.CudaGraphManager(
-            config, torch.device("cpu"), CUDAGraphMode.FULL_DECODE_ONLY, query_lens
-        )
-    return {
-        (d.uniform_token_count, d.num_reqs)
-        for descs in manager._capture_descs.values()
-        for d in descs
-    }
+        for query_lens in (target_lens, {Q: max_num_seqs}):
+            manager = cu.CudaGraphManager(
+                config, torch.device("cpu"), CUDAGraphMode.FULL_DECODE_ONLY, query_lens
+            )
+            graphs.append(
+                {
+                    (d.uniform_token_count, d.num_reqs)
+                    for descs in manager._capture_descs.values()
+                    for d in descs
+                }
+            )
+    return graphs
 
 
 @pytest.mark.parametrize(
@@ -310,16 +337,11 @@ def test_every_decode_step_has_a_graph(max_num_seqs, max_reqs, tokens):
     draft has no graph of another query length."""
     from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
-    from vllm_sm70.models.inkling2_sm70.config import (
-        DECODE_GRAPH_MAX_BATCH,
-        _schedule_capture_sizes,
-    )
+    from vllm_sm70.models.inkling2_sm70.config import DECODE_GRAPH_MAX_BATCH
 
     schedule = spec_policy.schedule(K, max_num_seqs, max_reqs, tokens)
     reqs = min(max_num_seqs, DECODE_GRAPH_MAX_BATCH)
-    sizes = _schedule_capture_sizes(schedule, Q, reqs)
-    target = _manager(sizes, schedule, max_num_seqs)
-    draft = _manager(sizes, None, max_num_seqs)
+    target, draft = _graphs(schedule, max_num_seqs)
     lookup = build_dynamic_sd_schedule_lookup(schedule, max_num_seqs, K)
     for n in range(1, reqs + 1):
         q = 1 + lookup[n]
