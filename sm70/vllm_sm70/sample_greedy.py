@@ -5,7 +5,8 @@ At temperature 0 each TP rank takes the argmax of its own LM-head shard and
 the ranks all-gather one (value, token id) pair per row and rank, instead of
 the full-vocabulary logits. It uses upstream's
 ``LogitsProcessor.get_top_tokens`` (same LM-head GEMM, soft cap, scale and
-padding mask). The token equals ``Sampler.greedy_sample``'s: each rank's
+vocabulary mask). The token equals the V2 Sampler's at temperature 0
+(argmax, first index on ties): each rank's
 ``max`` returns its first maximal index, ranks own increasing vocab ranges,
 and the cross-rank argmax picks the lowest rank on ties. Token ids travel
 as FP32 and are exact below 2^24.
@@ -13,7 +14,7 @@ With ``VLLM_SM70_TOP1_CUSTOM_AR=1`` the pairs go through upstream's
 ``CustomAllreduce`` eager buffer and one IPC kernel
 (``_sm70_C::custom_ar_top1_argmax``) instead of the NCCL all-gather, when
 ``custom_ar_reject_reason`` admits it. The runner side is
-``Sm70HiddenStateSampler`` in vllm_sm70/sample_v1.py."""
+``Sm70HiddenStateSampler`` in vllm_sm70/sample_hook.py."""
 
 from __future__ import annotations
 
@@ -38,29 +39,6 @@ _CA_ATTRS = ("_ptr", "disabled", "rank", "world_size", "buffer_ptrs", "max_size"
 
 # FP32 carries token ids exactly below 2^24.
 MAX_VOCAB = 1 << 24
-
-
-def metadata_reject_reason(sampling_metadata: Any) -> str | None:
-    """Batch admission: the Sampler would do nothing but argmax.
-
-    The caller checks spec decode, structured output, thinking budget and
-    non-argmax-invariant logits processors (shared with the top-k
-    sampler). Argmax-invariant processors (min-p, top-k/top-p) cannot change a
-    greedy token, so they are not checked.
-    """
-    if not sampling_metadata.all_greedy:
-        return "non_greedy"
-    if sampling_metadata.max_num_logprobs is not None:
-        return "logprobs"
-    if sampling_metadata.logprob_token_ids:
-        return "logprob_token_ids"
-    if not sampling_metadata.no_penalties:
-        return "penalties"
-    if sampling_metadata.allowed_token_ids_mask is not None:
-        return "allowed_token_ids"
-    if sampling_metadata.bad_words_token_ids:
-        return "bad_words"
-    return None
 
 
 def device_reject_reason(device: torch.device | None) -> str | None:
@@ -179,19 +157,15 @@ def local_pair(
     """This rank's [rows, 2] FP32 (max logit, global token id).
 
     The first half of upstream ``get_top_tokens``, line for line: the same
-    LM-head GEMM, soft cap, scale and padding mask, so the pair is the one
+    LM-head GEMM, soft cap, scale and vocabulary mask, so the pair is the one
     get_top_tokens all-gathers.
     """
     logits = logits_processor._apply_head(lm_head, hidden_states, None)
     if logits_processor.soft_cap is not None:
-        logits = (
-            torch.tanh(logits / logits_processor.soft_cap) * logits_processor.soft_cap
-        )
+        logits.div_(logits_processor.soft_cap).tanh_().mul_(logits_processor.soft_cap)
     if logits_processor.scale != 1.0:
-        logits = logits * logits_processor.scale
-    num_pad = lm_head.shard_indices.num_org_vocab_padding
-    if num_pad > 0:
-        logits[..., -num_pad:] = -float("inf")
+        logits *= logits_processor.scale
+    logits_processor._mask_outside_vocab(logits, lm_head)
     local_max_vals, local_max_indices = logits.max(dim=-1)
     global_indices = local_max_indices + lm_head.shard_indices.org_vocab_start_index
     return torch.stack([local_max_vals.float(), global_indices.float()], dim=-1)
@@ -261,7 +235,7 @@ def _debug_log(
 def greedy_tokens(
     logits_processor: Any, lm_head: Any, hidden_states: torch.Tensor
 ) -> torch.Tensor:
-    """int32 token ids [rows]: the argmax of the full-vocabulary logits."""
+    """int64 token ids [rows]: the argmax of the full-vocabulary logits."""
     tp_size = getattr(lm_head, "tp_size", 1)
     rows = hidden_states.shape[0]
     reason = custom_ar_reject_reason(None, rows, tp_size, hidden_states.device)
@@ -283,7 +257,7 @@ def greedy_tokens(
                     _debug_log(
                         "custom_ar", logits_processor, lm_head, hidden_states, pair, top
                     )
-                return top.to(torch.int32)
+                return top
     if reason not in (None, "switch_off", "tp1", "non_cuda", "rows"):
         _log_once(
             logging.INFO,
@@ -293,4 +267,4 @@ def greedy_tokens(
     top = logits_processor.get_top_tokens(lm_head, hidden_states)
     if debug_on():
         _debug_log("all_gather", logits_processor, lm_head, hidden_states, None, top)
-    return top.to(torch.int32)
+    return top.to(torch.int64)
