@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for the SM70 Qwen4 model (vllm_sm70/models/qwen4_sm70/model.py,
+qsa_layer.py) on a tiny config, CPU only.
+
+Each check runs qwen4_tiny.py in its own process: the registered class
+builds at fp16 with no bf16 weights, and the QSA layer's paged prefill and
+decode steps match a dense oracle (torch reference ops).
+"""
+
+import pathlib
+import subprocess
+import sys
+
+import pytest
+
+pytest.importorskip("torch")
+pytest.importorskip("vllm")
+pytest.importorskip("torchvision")  # vLLM's Qwen4Exp module imports it
+transformers = pytest.importorskip("transformers")
+if not hasattr(transformers, "Qwen4ExpConfig"):
+    pytest.skip("transformers has no Qwen4ExpConfig", allow_module_level=True)
+
+SCRIPT = pathlib.Path(__file__).resolve().parent / "qwen4_tiny.py"
+
+
+def _run(*args: str) -> None:
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert proc.returncode == 0 and proc.stdout.strip().endswith("OK"), (
+        proc.stdout[-2000:] + proc.stderr[-4000:]
+    )
+
+
+def test_tiny_model_builds_in_fp16_without_bf16_weights():
+    _run("params")
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16"])
+@pytest.mark.parametrize("budget", ["8", "64"])  # 2 blocks; every block
+def test_qsa_layer_prefill_and_decode_match_dense_oracle(dtype, budget):
+    _run("layer_forward", dtype, budget)

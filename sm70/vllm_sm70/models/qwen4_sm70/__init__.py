@@ -2,7 +2,8 @@
 """Qwen4 (HF ``qwen4_moe``, e.g. Qwen4-35B-A3B) on SM70.
 
 Registers the ``qwen4_moe*`` config classes (configs.py) and the architecture
-``Qwen4MoeForConditionalGeneration`` as vLLM's Qwen4Exp model, on any device.
+``Qwen4MoeForConditionalGeneration`` as the SM70 model (model.py), on any
+device.
 reference.py holds the fp16 op boundary for QSA, its indexer and PLE.
 Kill switch: VLLM_SM70_QWEN4_ALIAS=0 registers nothing.
 """
@@ -15,7 +16,7 @@ logger = logging.getLogger("vllm.sm70")
 
 ARCH = "Qwen4MoeForConditionalGeneration"
 TARGET_ARCH = "Qwen4ExpForConditionalGeneration"
-LAZY_TARGET = "vllm.models.qwen4_exp:Qwen4ExpForConditionalGeneration"
+LAZY_TARGET = "vllm_sm70.models.qwen4_sm70.model:Qwen4Sm70ForConditionalGeneration"
 ALIAS_SWITCH = "VLLM_SM70_QWEN4_ALIAS"
 
 __all__ = ["ARCH", "LAZY_TARGET", "TARGET_ARCH", "register", "register_configs"]
@@ -49,15 +50,12 @@ def register_configs() -> None:
 
 
 def _register_arch() -> None:
-    """Point ``ARCH`` at ``LAZY_TARGET`` and give it the target's config hook.
-
-    An ``ARCH`` entry vLLM already has (vLLM main) is kept.
-    """
+    """Point ``ARCH`` at ``LAZY_TARGET``, replacing an entry vLLM has, and
+    give it the Qwen4Exp config hook."""
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
-    if ARCH not in ModelRegistry.models:
-        ModelRegistry.register_model(ARCH, LAZY_TARGET)
+    ModelRegistry.register_model(ARCH, LAZY_TARGET)
     if ARCH not in MODELS_CONFIG_MAP and TARGET_ARCH in MODELS_CONFIG_MAP:
         MODELS_CONFIG_MAP[ARCH] = MODELS_CONFIG_MAP[TARGET_ARCH]
 
