@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """SM70 CUDA graph capture sizes and graph-memory policy (CPU)."""
 
+import inspect
 import os
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -112,6 +114,11 @@ def _cfg(
         SimpleNamespace(
             num_speculative_tokens=num_spec,
             uses_dynamic_speculative_decoding=lambda: False,
+            max_num_new_slots_for_drafting=0,
+            enable_adaptive_verification=False,
+            speculator_config=SimpleNamespace(
+                parallel_drafting=False, one_token_draft_decodes=False
+            ),
         )
         if num_spec
         else None
@@ -284,7 +291,17 @@ def _upstream_sizes(cfg):
     comp.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
     spec = cfg.speculative_config
     num_spec = spec.num_speculative_tokens if spec else 0
-    fake = SimpleNamespace(
+    class _FakeVllmConfig(SimpleNamespace):
+        # Fields set below; every other attribute is VllmConfig's, on self.
+        def __getattr__(self, name):
+            attr = inspect.getattr_static(VllmConfig, name)
+            if isinstance(attr, property):
+                return attr.fget(self)
+            if isinstance(attr, (staticmethod, classmethod)):
+                return getattr(VllmConfig, name)
+            return types.MethodType(attr, self) if callable(attr) else attr
+
+    fake = _FakeVllmConfig(
         model_config=cfg.model_config,
         compilation_config=comp,
         scheduler_config=cfg.scheduler_config,
