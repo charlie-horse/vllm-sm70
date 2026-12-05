@@ -142,6 +142,9 @@ jobs:
           # Skips compiling the CUDA extension (see sm70's build backend).
           VLLM_SM70_SKIP_EXT: "1"
           TORCH_VERSION: "2.14.0" # docs/pins.md
+          # The pins of nix/gguf-build.nix (docs/pins.md).
+          GGUF_PLUGIN_VERSION: "0.0.5"
+          GGUF_PY_REV: 8b8de44c287ae2390adbb7a6d7e251f514602c43
         run: |
           set -euo pipefail
           base=$(cat patches/BASE)
@@ -159,6 +162,11 @@ jobs:
             echo "sm70/pyproject.toml absent; importing vllm_sm70 from sm70/ via PYTHONPATH"
             echo "PYTHONPATH=$PWD/sm70${PYTHONPATH:+:$PYTHONPATH}" >> "$GITHUB_ENV"
           fi
+          # The plugin's PyPI wheel: its Python is the sdist's; its CUDA
+          # extension does not load on CPU and is not needed here.
+          python -m pip install --no-deps --only-binary :all: "vllm-gguf-plugin==${GGUF_PLUGIN_VERSION}"
+          python -m pip install --no-deps \
+            "gguf @ git+https://github.com/ggml-org/llama.cpp@${GGUF_PY_REV}#subdirectory=gguf-py"
           python -c 'import torch, vllm; print("torch", torch.__version__, "vllm", vllm.__version__)'
 
       - name: Apply patches/series to vLLM BASE source
@@ -237,7 +245,7 @@ jobs:
         run: |
           set -euo pipefail
           # No import-from-derivation: eval must never build anything.
-          for out in vllm tree source; do
+          for out in vllm vllm-gguf tree source; do
             nix eval --option allow-import-from-derivation false \
               --raw ".#packages.x86_64-linux.$out.drvPath"; echo
           done

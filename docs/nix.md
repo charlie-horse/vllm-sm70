@@ -39,6 +39,17 @@ inputs.vllm-sm70.inputs.nixpkgs.follows = "nixpkgs";
   you set one (e.g. a kill switch). `v2ModelRunner` is a separate field and
   survives an `env` override.
 
+## GGUF models
+
+A **GGUF** file is a model in llama.cpp's format, with its own quantized
+(compressed) weight types. Set `services.vllm-sm70.models.<name>.gguf = true`
+to serve that model with `vllmGguf`: `vllm` plus vllm-gguf-plugin and the
+`gguf` Python package (`nix/gguf-build.nix`). Other models keep `vllm`.
+
+- The plugin registers the `gguf` quantization method, model loader and
+  config parser when vLLM loads its plugins, after `vllm_sm70`.
+- `VLLM_PLUGINS` without `gguf` turns the plugin off.
+
 ## Kill switches
 
 Every `VLLM_SM70_*` runtime switch and its kind is in

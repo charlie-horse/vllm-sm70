@@ -145,6 +145,21 @@ let
       "${name} does not serve ${dir}";
     unitsOf name { };
 
+  # `gguf = true` serves from vllmGguf; a model without it keeps `vllm`.
+  ggufUnit =
+    let
+      execOf =
+        extra:
+        builtins.unsafeDiscardStringContext
+          (evalHost "flint" extra).config.systemd.services.vllm.serviceConfig.ExecStart;
+      gguf = execOf { services.vllm-sm70.models.flint.gguf = true; };
+      plain = execOf { };
+    in
+    assert lib.assertMsg (lib.hasInfix "-vllm-sm70-gguf-service-" gguf)
+      "gguf = true does not serve from vllmGguf";
+    assert lib.assertMsg (!lib.hasInfix "-gguf-" plain) "the default serves from vllmGguf";
+    unitsOf "flint" { services.vllm-sm70.models.flint.gguf = true; };
+
   # The LMCache sdist the build itself uses (nix/lmcache-build.nix), so the
   # check tests exactly what ships. Building this check fetches the sdist
   # (~MBs); no compiling.
@@ -164,6 +179,7 @@ in
   '';
 
   module-eval-flint-turbomind-lut = tmUnit;
+  module-eval-flint-gguf = ggufUnit;
   module-eval-inkling-2-mini = inklingUnit "inkling-2-mini" "Inkling-2-Mini";
   module-eval-inkling-2-mini-uncensored =
     inklingUnit "inkling-2-mini-uncensored" "Inkling-2-Mini-Uncensored";
