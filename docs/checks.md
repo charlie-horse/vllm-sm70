@@ -361,7 +361,7 @@ scripts/check-lmcache-cpu.sh $OUT        # exit 0 = all PASS
 | 2 | `cuda_ops*.so` links `libcudart.so.12`, not `.so.13` | a CUDA 13 build |
 | 3 | `$OUT/bin/lmcache server --help` | a broken entry point |
 | 4 | import the MP connector from LMCache and from vLLM | a missing dependency |
-| 5 | patch 0001's markers in the installed adapter | a dropped patch |
+| 5 | the worker adapter has `start_heartbeat` | a worker reaped while idle |
 | 6 | `importlib.metadata.version("lmcache")` is the pinned version | wrong metadata |
 | 7 | dashboard files and app import | missing package data |
 | 8 | cupy's CUDA runtime and NVRTC are 12.x | a CUDA 13 cupy |
@@ -375,7 +375,7 @@ $OUT/bin/python -c "import cupy,torch; s=torch.cuda.Stream(); cupy.cuda.External
 
 ## Check 6: LMCache after 1 h idle
 
-Tests `nix/patches/lmcache/0001-mp-worker-heartbeat-from-registration.patch`:
+Tests that the LMCache worker heartbeat starts at readiness:
 after a vLLM worker has had no long prompt for over an hour, LMCache must
 still store and serve for it.
 

@@ -1,12 +1,8 @@
-# Patches for the LMCache 0.5.6 sdist (docs/pins.md), in order.
+# Patches for the LMCache 0.5.9 sdist (docs/pins.md), in order.
 # ../../lmcache-build.nix applies them with
 #   patchFlags = [ "-p1" "--fuzz=0" "--no-backup-if-mismatch" ];
 # (this is nix/patches/lmcache, not the top-level patches/ series, which is
 # vLLM-only)
 # `checks.<system>.lmcache-patches-apply` checks they apply to the pinned sdist.
 [
-  # Start the MP worker's heartbeat at KV-cache registration, so a worker that
-  # serves no full-chunk request within the registration grace is not reaped
-  # while alive (details in the patch header).
-  ./0001-mp-worker-heartbeat-from-registration.patch
 ]

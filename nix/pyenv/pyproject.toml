@@ -85,7 +85,7 @@ dependencies = [
 # pulls it in, so uv.lock has 0.1.15.post2.
 
 [dependency-groups]
-# Runtime deps of LMCache 0.5.6 (built from the sdist, ../lmcache-build.nix) on
+# Runtime deps of LMCache 0.5.9 (built from the sdist, ../lmcache-build.nix) on
 # our paths (`lmcache server`, the MP connector, the UI) that vLLM's set lacks.
 # A group, not [project] dependencies, so buildVenv (and with it the vLLM tree
 # and sm70-ext) is unchanged; only the runtime venv adds them.

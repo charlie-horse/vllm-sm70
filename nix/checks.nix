@@ -150,7 +150,7 @@ in
 {
   lmcache-patches-apply = pkgs.runCommand "lmcache-patches-apply" { } ''
     tar xzf ${lmcacheSdist}
-    cd lmcache-0.5.6
+    cd lmcache-${self.packages.${pkgs.stdenv.hostPlatform.system}.lmcache.version}
     for p in ${lib.concatMapStringsSep " " (p: "${p}") (import ./patches/lmcache)}; do
       echo "applying $p"
       patch -p1 --fuzz=0 --no-backup-if-mismatch --batch --forward < "$p"

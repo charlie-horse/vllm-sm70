@@ -45,17 +45,13 @@ fi
 r=$(py 'import lmcache.integration.vllm.lmcache_mp_connector, vllm.distributed.kv_transfer.kv_connector.v1.lmcache_mp_connector; print("ok")')
 [ "$r" = ok ] && ok "MP connector imports (lmcache and vllm side)" || bad "MP connector: $r"
 
-# 5. Patch markers in the installed source (a dropped patch must fail here).
-adapter=$LM/integration/vllm/vllm_multi_process_adapter.py
-if grep -q 'Ping from registration on' "$adapter" && grep -q 'def _ensure_heartbeat_started' "$adapter"; then
-  ok "patch 0001 (heartbeat from registration) present"
-else
-  bad "patch 0001 markers missing in $adapter"
-fi
+# 5. The worker adapter starts its heartbeat at readiness (check 6's guard).
+r=$(py 'from lmcache.integration.vllm.vllm_multi_process_adapter import LMCacheMPWorkerAdapter as A; print("ok" if callable(getattr(A, "start_heartbeat", None)) else "missing")')
+[ "$r" = ok ] && ok "worker adapter has start_heartbeat" || bad "worker adapter start_heartbeat: $r"
 
 # 6. Distribution metadata: vLLM's dependency check reads the version.
 r=$(py 'import importlib.metadata as m; print(m.version("lmcache"))')
-[ "$r" = 0.5.6 ] && ok "importlib.metadata version 0.5.6" || bad "version: $r"
+[ "$r" = 0.5.9 ] && ok "importlib.metadata version 0.5.9" || bad "version: $r"
 
 # 7. Dashboard: package data and the module lmcacheUi runs.
 r=$(py 'import lmcache.lmcache_frontend.app; print("ok")')

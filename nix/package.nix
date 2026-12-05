@@ -56,7 +56,7 @@ let
     vllmSrc = src;
   };
 
-  # LMCache 0.5.6 from the sdist for sm_70 (./lmcache-build.nix).
+  # LMCache 0.5.9 from the sdist for sm_70 (./lmcache-build.nix).
   lmcacheBuild = import ./lmcache-build.nix {
     inherit pkgs lib cuda buildVenv site;
   };

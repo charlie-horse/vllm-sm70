@@ -1,10 +1,10 @@
-# LMCache 0.5.6 built from the PyPI sdist for sm_70 (CUDA 12.6) against the
+# LMCache 0.5.9 built from the PyPI sdist for sm_70 (CUDA 12.6) against the
 # same torch as vLLM's tree. The PyPI wheels are a CUDA 13 build (archs 7.5+),
 # so they can't run on sm_70 (docs/pins.md, LMCache).
 # Output layout (put it on PYTHONPATH after `tree` and `sm70ext`):
 #   $out/lmcache/                    the package, incl. cuda_ops, lmcache_native,
 #                                    lmcache_redis and lmcache_fs (*.so)
-#   $out/lmcache-0.5.6.dist-info/    METADATA (version 0.5.6, which vLLM reads)
+#   $out/lmcache-0.5.9.dist-info/    METADATA (version 0.5.9, which vLLM reads)
 #                                    and entry_points.txt (`lmcache` & co.)
 # Patches: ./patches/lmcache (list in default.nix), applied with --fuzz=0.
 # Runtime deps not in vLLM's set are the `lmcache` group in ./pyenv. Five
@@ -28,11 +28,11 @@
   site,
 }:
 let
-  version = "0.5.6";
+  version = "0.5.9";
 
   sdist = pkgs.fetchurl {
-    url = "https://files.pythonhosted.org/packages/84/25/3ccd46844c94e08897aa8d72716a538c07e4583410d84dbc6cd12cb60dc1/lmcache-${version}.tar.gz";
-    sha256 = "d6951e60ce8818a76aa42d0866a4ba85f1c95cd919355fff30ff24dcc3243f1e";
+    url = "https://files.pythonhosted.org/packages/7d/6a/41e830eb812ff7c7961c8bd4d446aa9fa0c1a988630f6380b793ffe05f81/lmcache-${version}.tar.gz";
+    sha256 = "226a729050a9163575af938a7bdd1feca174e3f4f5dfac2b3b3ba7925a71000b";
   };
 
   src = pkgs.applyPatches {
@@ -82,7 +82,7 @@ cuda.backendStdenv.mkDerivation {
   '';
 
   # compileall is only a start-up speedup, so a failure must not fail the
-  # build (`|| true`); lmcache/ 0.5.6 + patches compiles cleanly under 3.13.
+  # build (`|| true`); lmcache/ 0.5.9 + patches compiles cleanly under 3.13.
   installPhase = ''
     runHook preInstall
     mkdir -p $out
