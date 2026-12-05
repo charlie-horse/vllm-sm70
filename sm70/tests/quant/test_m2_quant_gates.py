@@ -25,6 +25,7 @@ pytest.importorskip("vllm")
 
 import torch  # noqa: E402
 
+import vllm.config.vllm as vllm_config_module
 import vllm.model_executor.layers.quantization as me_quant
 import vllm.platforms
 from vllm.config.model import ModelConfig
@@ -86,7 +87,10 @@ def device(monkeypatch):
     def _set(major: int, minor: int, ops: bool = True, cuda: bool = True):
         cls = type("Dev", (_FakeCuda if cuda else _FakeCpu,), {})
         cls.capability = DeviceCapability(major, minor)
-        monkeypatch.setattr(vllm.platforms, "_current_platform", cls())
+        dev = cls()
+        monkeypatch.setattr(vllm.platforms, "_current_platform", dev)
+        # vllm/config/vllm.py binds current_platform when it is imported.
+        monkeypatch.setattr(vllm_config_module, "current_platform", dev)
         sm70 = cuda and (major, minor) == (7, 0)
         monkeypatch.setattr(sm70_platform, "all_visible_gpus_are_sm70", lambda: sm70)
         monkeypatch.setattr(_ext, "is_loaded", lambda: ops)
@@ -251,6 +255,7 @@ def test_detection_lands_on_our_subclass(load_configs, raw, expected):
     configs = load_configs()
     stub = SimpleNamespace(
         quantization=None,
+        quantization_config=None,
         model_arch_config=SimpleNamespace(quantization_config=dict(raw)),
         hf_config=None,
         allow_deprecated_quantization=False,

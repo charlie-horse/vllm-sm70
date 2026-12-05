@@ -8,7 +8,7 @@
 // CustomAllreduce::_ptr in Python), which lives in vLLM's _C_custom_ar .so,
 // and reads only rank_, world_size_, sg_, self_sg_ and buffers_ through the
 // header it was built from (VLLM_SM70_VLLM_CSRC_DIR, the same patched tree as
-// vLLM's _C). The static_asserts below pin that layout for v0.33.0; a CPU
+// vLLM's _C). The static_asserts below pin that layout for patches/BASE; a CPU
 // test pins the headers' hashes (sm70/tests/compile/test_k17_custom_ar_headers.py).
 
 #pragma once
@@ -25,7 +25,7 @@
 namespace vllm_sm70::custom_ar {
 
 // ---------------------------------------------------------------------------
-// ABI pins: upstream v0.33.0 (patches/BASE) + patches/series, x86_64,
+// ABI pins: upstream patches/BASE + patches/series, x86_64,
 // libstdc++. If one fails, upstream changed the structs these kernels read
 // from another .so; re-check every field use before updating them.
 // ---------------------------------------------------------------------------

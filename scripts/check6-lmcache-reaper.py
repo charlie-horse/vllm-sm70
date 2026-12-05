@@ -105,7 +105,7 @@ def prom_sum(samples, base: str, **labels) -> float | None:
 
 
 def vllm_metrics(base_url: str) -> dict:
-    """The vLLM counters this check uses (names verified against v0.33.0)."""
+    """The vLLM counters this check uses (names as patches/BASE exports them)."""
     try:
         text = http("GET", base_url + "/metrics", timeout=30)[1].decode()
     except (OSError, urllib.error.URLError) as e:

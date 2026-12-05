@@ -1322,50 +1322,74 @@ def _print_top1(tag, name, scores):
 
 
 # ---- CPU checks of the harness -------------------------------------------
-def _batch(added=(), removed=(), moved=(), size=2):
-    from vllm.v1.sample.logits_processor import BatchUpdate
+def _req_states(prompt_len, total_len):
+    """V2 per-slot request state: only the fields the forcing processor reads."""
+    from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcRequestState
 
-    return BatchUpdate(batch_size=size, removed=list(removed), added=list(added),
-                       moved=list(moved))
+    def buf(values):
+        return SimpleNamespace(gpu=torch.tensor(values, dtype=torch.int32))
+
+    return LogitsProcRequestState(
+        device=torch.device("cpu"), max_num_reqs=len(prompt_len), vocab_size=10,
+        all_token_ids=None, prompt_len=buf(prompt_len), prefill_len=None,
+        total_len=buf(total_len),
+    )
 
 
-def test_force_processor_masks_and_tracks_state():
+def _ctx(slots, local_pos=None):
+    """V2 batch layout: logits row i belongs to request slot slots[i]."""
+    import numpy as np
+    from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext
+
+    n = len(slots)
+    idx = torch.tensor(slots, dtype=torch.int32)
+    return LogitsContext(
+        expanded_idx_mapping=idx, idx_mapping=idx, idx_mapping_np=idx.numpy(),
+        expanded_local_pos=torch.tensor(local_pos or [0] * n, dtype=torch.int32),
+        input_ids=torch.zeros(n, dtype=torch.int32),
+        pos=torch.zeros(n, dtype=torch.int32),
+        seq_lens_upper_bound_np=np.zeros(n, dtype=np.int32),
+    )
+
+
+def test_force_processor_masks_by_slot_and_step():
+    """V2: a forced request's row keeps only its reference token for the
+    output step (total_len - prompt_len + local_pos); other rows, and steps
+    past the reference, stay untouched. A reused slot takes the new request's
+    reference, or none."""
     from vllm import SamplingParams
-    from vllm.v1.sample.logits_processor import MoveDirectionality
+    from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor
 
     tf = _tf_module()
-    proc = tf.ForceRefLogitsProcessor(None, torch.device("cpu"), False)
-    assert proc.is_argmax_invariant() is False  # applied for greedy requests too
+    assert issubclass(tf.ForceRefLogitsProcessor, LogitsProcessor)
+    prompt_len, total_len = [2, 1, 3], [2, 1, 3]
+    rs = _req_states(prompt_len, total_len)
+    proc = tf.ForceRefLogitsProcessor(None, rs)
     ref = [5, 2, 7]
-    out0, out1 = [], []
-    proc.update_state(_batch(added=[
-        (0, SamplingParams(temperature=0, max_tokens=3, extra_args={tf.FORCE_KEY: ref}),
-         [1, 2], out0),
-        (1, SamplingParams(temperature=0, max_tokens=3), [3], out1),
-    ]))
+    forced = SamplingParams(temperature=0, max_tokens=3, extra_args={tf.FORCE_KEY: ref})
+    assert proc.add_request(2, forced) is True
+    assert proc.add_request(0, SamplingParams(temperature=0, max_tokens=3)) is False
     for step in range(3):
         logits = torch.randn(2, 10)
-        logits[0, 9] = 100.0  # the model's own top-1 is never the reference
-        free = logits[1].clone()
-        res = proc.apply(logits)
-        assert int(res[0].argmax()) == ref[step]
-        assert torch.isinf(res[0]).sum() == 9 and res[0, ref[step]] == 0.0
-        assert torch.equal(res[1], free)  # unforced row untouched
-        out0.append(ref[step])  # the runner appends the sampled id
-        out1.append(int(free.argmax()))
-        proc.update_state(None)
+        logits[1, 9] = 100.0  # the model's own top-1 is never the reference
+        free = logits[0].clone()
+        res = proc.apply(logits, _ctx([0, 2]))  # slot 2 sits in row 1
+        assert int(res[1].argmax()) == ref[step]
+        assert torch.isinf(res[1]).sum() == 9 and res[1, ref[step]] == 0.0
+        assert torch.equal(res[0], free)  # unforced row untouched
+        rs.total_len.gpu += 1  # the runner commits the sampled ids
     logits = torch.randn(2, 10)
-    assert torch.equal(proc.apply(logits.clone()), logits)  # past the reference
-    # A swap moves the state with the request; a removal drops it.
-    out2 = [4]
-    proc.update_state(_batch(
-        added=[(1, SamplingParams(extra_args={tf.FORCE_KEY: [8, 3]}), [1], out2)],
-        removed=[0], moved=[(0, 1, MoveDirectionality.SWAP)],
-    ))
-    assert set(proc.forced) == {0}
-    assert int(proc.apply(torch.randn(2, 10))[0].argmax()) == 3  # step 1 of [8, 3]
-    proc.update_state(_batch(removed=[0], size=0))
-    assert proc.forced == {}
+    assert torch.equal(proc.apply(logits.clone(), _ctx([0, 2])), logits)
+    # Speculative rows of one request: each row is one step further.
+    rs.total_len.gpu[2] = prompt_len[2]
+    res = proc.apply(torch.randn(3, 10), _ctx([2, 2, 2], [0, 1, 2]))
+    assert res.argmax(dim=1).tolist() == ref
+    # Slot 2 is reused: by a request with another reference, then by none.
+    assert proc.add_request(2, SamplingParams(extra_args={tf.FORCE_KEY: [8, 3]}))
+    assert int(proc.apply(torch.randn(1, 10), _ctx([2]))[0].argmax()) == 8
+    assert proc.add_request(2, SamplingParams()) is False
+    logits = torch.randn(1, 10)
+    assert torch.equal(proc.apply(logits.clone(), _ctx([2])), logits)
 
 
 def test_force_processor_validate_params():

@@ -3,7 +3,7 @@
 Source: charlie-horse/vLLM at commit `cf9492a01` (`csrc/custom_all_reduce.cu`,
 `csrc/custom_all_reduce.cuh`, `csrc/torch_bindings.cpp` and the Python
 callers named below). License: Apache-2.0. The kernels build against
-upstream v0.33.0's own `custom_all_reduce.cuh`,
+upstream's own (`patches/BASE`) `custom_all_reduce.cuh`,
 `custom_collective_common.cuh` and `type_convert.cuh` (pinned in
 `UPSTREAM_HEADERS.sha256`); no upstream file is patched.
 

@@ -384,7 +384,28 @@ def test_subclasses_use_upstream_factories():
     # The upstream hooks we rely on still exist.
     assert up.DFlash2Qwen3Model.decoder_layer_cls is up.DFlash2Qwen3DecoderLayer
     assert up.DFlash2Qwen3ForCausalLM.model_cls is up.DFlash2Qwen3Model
-    assert hasattr(up.DFlash2Qwen3Model, "_project_context_kv")
+    assert hasattr(up.DFlash2Qwen3Model, "_normalize_context_states")
+
+
+def test_context_states_take_the_emulated_hidden_norm(monkeypatch):
+    """With BF16 emulation the context states are normalized by the SM70
+    hidden_norm; upstream's projection (every K/V branch) does the rest.
+    Without emulation upstream's RMSNorm runs."""
+    from vllm.model_executor.models import qwen3_dflash2 as up
+
+    cls = m7.DFlash2SM70Qwen3Model
+    assert "_project_context_kv" not in vars(cls)
+    obj = cls.__new__(cls)
+    nn.Module.__init__(obj)
+    obj.hidden_norm = lambda x: x * 2
+    x = torch.randn(3, 4)
+    obj.use_sm70_bf16_emulation = True
+    assert torch.equal(obj._normalize_context_states(x), x * 2)
+    monkeypatch.setattr(
+        up.DFlash2Qwen3Model, "_normalize_context_states", lambda self, x: "upstream"
+    )
+    obj.use_sm70_bf16_emulation = False
+    assert obj._normalize_context_states(x) == "upstream"
 
 
 def test_attention_forward_copy_matches_upstream_source():

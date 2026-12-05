@@ -131,7 +131,11 @@ def test_builder_flags(monkeypatch):
         AttentionCGSupport.UNIFORM_BATCH
     )
     assert FlashAttnV100MetadataBuilder.supports_draft_decode_metadata_update is False
-    spec = SimpleNamespace(num_speculative_tokens=7, parallel_drafting=False)
+    spec = SimpleNamespace(
+            num_speculative_tokens=7,
+            max_num_new_slots_for_drafting=0,
+            speculator_config=SimpleNamespace(parallel_drafting=False),
+        )
     spec_cfg = SimpleNamespace(speculative_config=spec)
     # Verify batches are capture-safe unless the spec kill switch is off.
     monkeypatch.delenv("VLLM_SM70_FLASH_V100_SPEC", raising=False)
@@ -347,7 +351,7 @@ def builder(monkeypatch):
         scheduler_config=SimpleNamespace(max_num_seqs=8),
         speculative_config=None,
     )
-    spec = SimpleNamespace(block_size=16)
+    spec = SimpleNamespace(block_size=16, num_kv_heads=2, head_size=128)
     return FlashAttnV100MetadataBuilder(spec, ["l0"], vllm_config, torch.device("cpu"))
 
 
