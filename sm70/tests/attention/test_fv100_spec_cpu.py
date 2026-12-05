@@ -196,7 +196,6 @@ def _cfg(heads, head_size, spec_tokens, max_num_seqs=8, max_model_len=4096):
             max_num_seqs=max_num_seqs, max_num_batched_tokens=256
         ),
         speculative_config=spec,
-        use_v2_model_runner=False,
     )
 
 

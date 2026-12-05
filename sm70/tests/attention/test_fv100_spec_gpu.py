@@ -59,7 +59,6 @@ def _cfg(heads, head_size, max_model_len, max_num_seqs=16, spec=SPEC_TOKENS):
         speculative_config=SimpleNamespace(
             num_speculative_tokens=spec, parallel_drafting=False
         ),
-        use_v2_model_runner=False,
     )
 
 
