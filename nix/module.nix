@@ -26,6 +26,7 @@ let
 
   inherit (vllmSm70Packages)
     vllm
+    vllmGguf
     flintCheckpoint
     ;
 
@@ -264,7 +265,8 @@ let
   downloads = model.downloads or [ ];
   modelPath = model.path or (lib.head downloads).dir;
   # One package serves every model; `package` stays as a per-model override.
-  package = model.package or vllm;
+  # `gguf = true` picks the package with GGUF support.
+  package = model.package or (if model.gguf or false then vllmGguf else vllm);
   lmcache = model.lmcache or true;
 
   serveArgs = [
@@ -357,7 +359,8 @@ in
     # store `path`; optional maxModelLen / gpuMemoryUtilization / maxNumSeqs /
     # maxNumBatchedTokens overrides (--max-num-batched-tokens, default 8192);
     # `lmcache` (default true) and its `lmcacheChunkSize`; `package`
-    # (the wrapped vllm to run, default this flake's `vllm`); extra service `env`
+    # (the wrapped vllm to run, default this flake's `vllm`); `gguf` (default
+    # false: run `vllmGguf`, which can load GGUF models); extra service `env`
     # (a host value replaces the built-in one as a whole); `v2ModelRunner`
     # (default false: sets VLLM_USE_V2_MODEL_RUNNER=1, kept when `env` is
     # replaced; an explicit `env` value still wins); `asyncScheduling`
