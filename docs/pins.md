@@ -8,6 +8,7 @@ and hashes there.
 |---|---|
 | upstream vLLM tag and commit | `patches/BASE`, `nix/source.nix`, `BASE_COMMIT` in `.github/workflows/ci.yml` |
 | FetchContent sources | `nix/deps.nix` |
+| upstream csrc headers the custom all-reduce kernels build against | `sm70/csrc/custom_ar/UPSTREAM_HEADERS.sha256`, `PINNED_BASE` in `sm70/tests/compile/test_k17_custom_ar_headers.py` |
 | torch, Triton and the Python lock | `nix/pyenv/pyproject.toml`, `nix/pyenv/uv.lock`; `TORCH_VERSION` in `ci.yml` |
 | CUDA toolkit and host compiler | `nix/package.nix` |
 | nixpkgs and flake inputs | `flake.lock` |
@@ -43,7 +44,12 @@ These keep the build working on Volta ([volta.md](volta.md)).
 4. Update the torch and Triton pins in `nix/pyenv/pyproject.toml` to what
    the tag requires, then re-lock: `uv lock --python 3.13` in `nix/pyenv/`.
    Update `TORCH_VERSION` in `ci.yml`.
-5. `nix build .#vllm`, then run the [GPU gate](checks.md#gpu-gate).
+5. Re-pin `sm70/csrc/custom_ar`: diff the new tag's `csrc/custom_all_reduce.cuh`,
+   `custom_collective_common.cuh` and `type_convert.cuh` against the old
+   tag. If a struct the kernels read changed, fix the kernels and the
+   `static_assert`s in `custom_ar_common.cuh`. Then write the new hashes to
+   `UPSTREAM_HEADERS.sha256` and the tag to `PINNED_BASE`.
+6. `nix build .#vllm`, then run the [GPU gate](checks.md#gpu-gate).
 
 ## LMCache
 
