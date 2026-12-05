@@ -26,6 +26,7 @@ SCRIPT = pathlib.Path(__file__).resolve().parent / "qwen4_tiny.py"
 def _run(*args: str) -> None:
     proc = subprocess.run(
         [sys.executable, str(SCRIPT), *args],
+        check=False,
         capture_output=True,
         text=True,
         timeout=600,
@@ -37,6 +38,10 @@ def _run(*args: str) -> None:
 
 def test_tiny_model_builds_in_fp16_without_bf16_weights():
     _run("params")
+
+
+def test_gguf_model_builds_the_ngram_table_stand_in():
+    _run("gguf_table")
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float16"])

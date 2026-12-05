@@ -87,7 +87,9 @@ def _load_kernels() -> None:
     try:
         from . import qsa_triton
     except ImportError:
-        logger.warning("vllm_sm70: Qwen4 QSA kernels unavailable; torch references run.")
+        logger.warning(
+            "vllm_sm70: Qwen4 QSA kernels unavailable; torch references run."
+        )
         return
 
     def add(name: str, fn: Callable[..., Any]) -> None:
@@ -104,8 +106,10 @@ def _on_cuda(t: torch.Tensor) -> bool:
 def _rms_gemma(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """fp32 ``x * rsqrt(mean(x^2) + eps) * (1 + weight)`` over the last dim."""
     x = x.float()
-    return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * (
-        1.0 + weight.float()
+    return (
+        x
+        * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+        * (1.0 + weight.float())
     )
 
 
@@ -229,7 +233,7 @@ def qsa_sparse_attention_ref(
     valid entries of packed[t, :-1], rounded to q's dtype, times
     sigmoid(gate) in fp32, rounded again. A row with no entries gives zeros.
     """
-    num_rows, num_heads, head_dim = q.shape
+    num_heads = q.shape[1]
     group = num_heads // k_cache.shape[2]
     out = torch.zeros_like(q)
     sel = packed[:, :-1].long()

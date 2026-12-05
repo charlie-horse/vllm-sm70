@@ -16,8 +16,8 @@ transformers = pytest.importorskip("transformers")
 if not hasattr(transformers, "Qwen4ExpConfig"):
     pytest.skip("transformers has no Qwen4ExpConfig", allow_module_level=True)
 
-from vllm_sm70.models import qwen4_sm70  # noqa: E402
-from vllm_sm70.models.qwen4_sm70 import configs  # noqa: E402
+from vllm_sm70.models import qwen4_sm70
+from vllm_sm70.models.qwen4_sm70 import configs
 
 DATA = pathlib.Path(__file__).resolve().parent / "data" / "qwen4_35b_a3b"
 
@@ -72,11 +72,14 @@ def test_kill_switch_registers_nothing(registry, monkeypatch):
     assert not any(k in cfg_registry for k in configs.CONFIG_CLASSES)
 
 
-def test_existing_arch_entry_is_kept(registry):
+def test_existing_arch_entry_is_replaced(registry):
     models, _, _ = registry
     models.register_model(qwen4_sm70.ARCH, "some.module:SomeClass")
     qwen4_sm70.register()
-    assert models.models[qwen4_sm70.ARCH].module_name == "some.module"
+    assert (
+        models.models[qwen4_sm70.ARCH].module_name
+        == "vllm_sm70.models.qwen4_sm70.model"
+    )
 
 
 def test_existing_config_type_is_kept(registry):

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import torch
 from torch import nn
-
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
@@ -103,7 +102,9 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         if vllm_config.cache_config is None:
             raise ValueError("Qwen4 QSA requires a paged KV cache")
         if vllm_config.cache_config.cache_dtype not in ("auto", "float16", "half"):
-            raise NotImplementedError("Qwen4 QSA on SM70 needs a cache in the model dtype")
+            raise NotImplementedError(
+                "Qwen4 QSA on SM70 needs a cache in the model dtype"
+            )
         if vllm_config.lora_config is not None:
             raise NotImplementedError("Qwen4 QSA on SM70 does not support LoRA")
         self.config = config
@@ -126,7 +127,10 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         self.dual_chunk_attention_config = None
 
         self.indexer = _IndexerParams(config, quant_config, f"{prefix}.indexer")
-        if self.indexer.index_head_dim > self.head_dim or self.indexer.index_kv_heads != 1:
+        if (
+            self.indexer.index_head_dim > self.head_dim
+            or self.indexer.index_kv_heads != 1
+        ):
             raise ValueError("Qwen4 QSA on SM70 needs one indexer key head <= head_dim")
         self.qkv_proj = QKVParallelLinear(
             self.hidden_size,
@@ -184,7 +188,9 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
             dtype=self.kv_cache_torch_dtype,
         )
 
-    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
         qkv, _ = self.qkv_proj(hidden_states)
         projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
@@ -212,7 +218,9 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         di, hkv, ratio = ix.index_head_dim, self.num_kv_heads, ix.compress_ratio
         pos = pos[:n].long()
 
-        key_cache, value_cache = self.kv_cache.transpose(1, 2).split(self.head_dim, dim=-1)
+        key_cache, value_cache = self.kv_cache.transpose(1, 2).split(
+            self.head_dim, dim=-1
+        )
         page = key_cache.shape[1]
         if page % ratio:
             raise ValueError("Qwen4 QSA needs a block size divisible by compress_ratio")
@@ -237,7 +245,9 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
 
         # Pool each block that a token of this batch completes.
         token_to_req = torch.searchsorted(
-            md.query_start_loc[1:].long(), torch.arange(n, device=pos.device), right=True
+            md.query_start_loc[1:].long(),
+            torch.arange(n, device=pos.device),
+            right=True,
         )
         block_table = md.block_table
         done = live & ((pos + 1) % ratio == 0)
@@ -254,13 +264,17 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
                 lambda x, p: apply_rope_1d(self.rotary_emb, p, x[:, None])[:, 0],
                 first,
             )
-            value_cache[m_pg[:, 0], first % page, hkv, :di] = pooled.to(value_cache.dtype)
+            value_cache[m_pg[:, 0], first % page, hkv, :di] = pooled.to(
+                value_cache.dtype
+            )
 
         visible = ((pos + 1) // ratio).to(torch.int32)
         width = block_table.shape[1] * page // ratio
         pooled_cache = value_cache[:, ::ratio, hkv, :di]
         t2r = token_to_req.to(torch.int32)
-        scores = ops.qsa_index_scores(q_idx, pooled_cache, block_table, t2r, visible, width)
+        scores = ops.qsa_index_scores(
+            q_idx, pooled_cache, block_table, t2r, visible, width
+        )
         packed = ops.qsa_select(scores, visible, pos, ix.token_topk, ratio)
         out = torch.zeros_like(q)
         out[:n] = ops.qsa_sparse_attention(

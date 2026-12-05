@@ -12,7 +12,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from vllm_sm70.models.qwen4_sm70 import reference as ops  # noqa: E402
+from vllm_sm70.models.qwen4_sm70 import reference as ops
 
 R = 4  # compress ratio
 
@@ -54,7 +54,9 @@ def test_select_matches_loop():
     assert packed.dtype == torch.int32
     assert packed.shape == (positions.numel(), token_topk + R - 1 + 1)
     for t in range(positions.numel()):
-        want = _expected_tokens(scores[t], int(visible[t]), int(positions[t]), token_topk)
+        want = _expected_tokens(
+            scores[t], int(visible[t]), int(positions[t]), token_topk
+        )
         row = packed[t, :-1].tolist()
         got = [x for x in row if x >= 0]
         assert len(got) == len(set(got))
@@ -89,7 +91,9 @@ def test_index_scores_match_loop():
         for b in range(width):
             if b < int(visible[t]):
                 want = sum(max(0.0, float(q[t, h] @ keys[b])) for h in range(hi))
-                assert math.isclose(float(scores[t, b]), want, rel_tol=1e-5, abs_tol=1e-5)
+                assert math.isclose(
+                    float(scores[t, b]), want, rel_tol=1e-5, abs_tol=1e-5
+                )
             else:
                 assert scores[t, b] == float("-inf")
 
@@ -206,7 +210,7 @@ def test_pool_block_keys_is_mean_then_gemma_rms():
     mean = raw.mean(1)
     want = mean / torch.sqrt(mean.square().mean(-1, keepdim=True) + 1e-6) * (1 + w)
     torch.testing.assert_close(ops.pool_block_keys(raw, w, 1e-6), want)
-    rope = lambda x, p: x + p[:, None]  # noqa: E731
+    rope = lambda x, p: x + p[:, None]
     got = ops.pool_block_keys(raw, w, 1e-6, rope, torch.tensor([0.0, 4.0]))
     torch.testing.assert_close(got, want + torch.tensor([[0.0], [4.0]]))
 
@@ -225,11 +229,15 @@ def test_ple_gate_matches_formula():
 
     for s in range(hc):
         sl = slice(s * h, (s + 1) * h)
-        d = (rms(key[:, sl], nk[sl]) * rms(hidden[:, sl], nq[sl])).sum(-1) / math.sqrt(h)
+        d = (rms(key[:, sl], nk[sl]) * rms(hidden[:, sl], nq[sl])).sum(-1) / math.sqrt(
+            h
+        )
         g = torch.sigmoid(torch.sign(d) * torch.sqrt(d.abs().clamp_min(1e-6)))
         want_g = g[:, None] * value
         torch.testing.assert_close(gated[:, sl], want_g, atol=1e-5, rtol=1e-5)
-        torch.testing.assert_close(normed[:, sl], rms(want_g, nc[sl]), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(
+            normed[:, sl], rms(want_g, nc[sl]), atol=1e-4, rtol=1e-4
+        )
     g16, n16 = ops.ple_gate_ref(
         key.half(), value.half(), hidden.half(), nk, nq, nc, eps
     )
@@ -255,14 +263,18 @@ def test_ple_short_conv_matches_conv1d_and_chunks():
     qsl = torch.tensor([0, 11, 16], dtype=torch.int32)
     state = torch.zeros(2, c, span)
     out = ops.ple_short_conv_ref(x, w, dil, qsl, state)
-    torch.testing.assert_close(out, torch.cat([want(a) for a in xs]), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(
+        out, torch.cat([want(a) for a in xs]), atol=1e-5, rtol=1e-5
+    )
     torch.testing.assert_close(state[0], xs[0][-span:].t())
 
     # The same request in two chunks, carrying the state, gives the same output.
     state = torch.zeros(1, c, span)
     first = ops.ple_short_conv_ref(xs[0][:7], w, dil, torch.tensor([0, 7]), state)
     second = ops.ple_short_conv_ref(xs[0][7:], w, dil, torch.tensor([0, 4]), state)
-    torch.testing.assert_close(torch.cat([first, second]), want(xs[0]), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(
+        torch.cat([first, second]), want(xs[0]), atol=1e-5, rtol=1e-5
+    )
 
 
 def test_dispatch_uses_kernel_only_on_cuda_and_switch(monkeypatch):
@@ -277,8 +289,13 @@ def test_dispatch_uses_kernel_only_on_cuda_and_switch(monkeypatch):
     monkeypatch.setattr(ops, "_kernels_loaded", True)  # no qsa_triton here
     ops.register_kernel("qsa_select", kernel)
     try:
-        args = (torch.zeros(1, 1), torch.zeros(1, dtype=torch.int32),
-                torch.zeros(1, dtype=torch.long), 4, R)
+        args = (
+            torch.zeros(1, 1),
+            torch.zeros(1, dtype=torch.int32),
+            torch.zeros(1, dtype=torch.long),
+            4,
+            R,
+        )
         assert ops.qsa_select(*args) != "kernel"  # CPU tensors: reference
         monkeypatch.setattr(ops, "_on_cuda", lambda t: True)
         assert ops.qsa_select(*args) == "kernel"

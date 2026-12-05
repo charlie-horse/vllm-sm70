@@ -19,7 +19,7 @@ BLOCK = 8
 RATIO = 4
 
 
-def tiny_config(budget: int) -> dict:
+def tiny_config(budget: int, ple: bool = False) -> dict:
     cfg = json.loads((DATA / "config.json").read_text())
     text = cfg["text_config"]
     text.update(
@@ -28,7 +28,9 @@ def tiny_config(budget: int) -> dict:
         indexer_compress_ratio=RATIO, num_hidden_layers=2,
         layer_types=["linear_attention", "full_attention"], num_experts=4,
         num_experts_per_tok=2, moe_intermediate_size=32,
-        shared_expert_intermediate_size=32, hc_lowrank=8, ple_layer_ids=[],
+        shared_expert_intermediate_size=32, hc_lowrank=8,
+        ple_layer_ids=[2] if ple else [], ple_embed_dim=64, ngram_vocab_size_base=1000,
+        split_ngram_parts=4, make_ngram_vocab_size_divisible_by=8,
         vocab_size=256, linear_num_key_heads=2, linear_num_value_heads=4,
         linear_key_head_dim=16, linear_value_head_dim=16,
         max_position_embeddings=4096,
@@ -40,7 +42,7 @@ def tiny_config(budget: int) -> dict:
     return cfg
 
 
-def build(dtype: torch.dtype, budget: int = 8):
+def build(dtype: torch.dtype, budget: int = 8, ple: bool = False):
     """(vllm_config, model) for the tiny config, on CPU, TP 1."""
     import vllm.platforms
     from vllm.platforms.cpu import CpuPlatform
@@ -61,7 +63,7 @@ def build(dtype: torch.dtype, budget: int = 8):
     from vllm.utils.torch_utils import set_default_torch_dtype
 
     path = pathlib.Path(tempfile.mkdtemp())
-    (path / "config.json").write_text(json.dumps(tiny_config(budget)))
+    (path / "config.json").write_text(json.dumps(tiny_config(budget, ple)))
     config = EngineArgs(
         model=str(path), dtype=str(dtype).removeprefix("torch."),
         skip_tokenizer_init=True, max_model_len=256, enforce_eager=True,
@@ -96,6 +98,18 @@ def check_params() -> None:
     from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAAttention
 
     assert up_model.Qwen4ExpQSAAttention is Qwen4ExpQSAAttention
+
+
+def check_gguf_table() -> None:
+    """From GGUF, the n-gram table is the attachable stand-in, no table."""
+    from vllm_sm70.models.qwen4_sm70 import model as sm70_model
+    from vllm_sm70.models.qwen4_sm70.ngram_table import Qwen4Sm70NGramTable
+
+    sm70_model.is_gguf = lambda model_config: True
+    _, model = build(torch.float16, ple=True)
+    tables = [m for m in model.modules() if isinstance(m, Qwen4Sm70NGramTable)]
+    assert len(tables) == 1 and tables[0].table is None
+    assert tables[0].embedding_dim * 16 == 64  # 2 orders x 8 heads
 
 
 def _oracle(layer, positions, hidden, budget, picked):
@@ -148,7 +162,7 @@ def _oracle(layer, positions, hidden, budget, picked):
 
 
 def check_layer_forward(dtype_name: str, budget: str) -> None:
-    import vllm_sm70.models.qwen4_sm70.qsa_layer as qsa_layer
+    from vllm_sm70.models.qwen4_sm70 import qsa_layer
 
     dtype = getattr(torch, dtype_name)
     _, model = build(dtype, int(budget))
@@ -193,7 +207,7 @@ def check_layer_forward(dtype_name: str, budget: str) -> None:
             block_table=table,
         )
         ctx = SimpleNamespace(attn_metadata={layer.layer_name: md})
-        qsa_layer.get_forward_context = lambda: ctx
+        qsa_layer.get_forward_context = lambda c=ctx: c
         with torch.no_grad():
             outs.append(layer(positions[start:end], hidden[start:end]))
     got = torch.cat(outs).float()
@@ -201,11 +215,15 @@ def check_layer_forward(dtype_name: str, budget: str) -> None:
         want = _oracle(layer, positions, hidden, int(budget), picked).float()
     tol = 1e-4 if dtype == torch.float32 else 2e-2
     err = (got - want).abs().max().item()
-    assert torch.isfinite(got).all() and err <= tol * max(1.0, want.abs().max().item()), err
+    assert torch.isfinite(got).all() and err <= tol * max(
+        1.0, want.abs().max().item()
+    ), err
 
 
 if __name__ == "__main__":
-    {"params": check_params, "layer_forward": check_layer_forward}[sys.argv[1]](
-        *sys.argv[2:]
-    )
+    {
+        "params": check_params,
+        "gguf_table": check_gguf_table,
+        "layer_forward": check_layer_forward,
+    }[sys.argv[1]](*sys.argv[2:])
     print("OK")
