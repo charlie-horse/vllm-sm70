@@ -265,7 +265,7 @@ def _shards(vllm_env, weight, tp_size, *, poison_padding=False):
 def _reference(lp, heads, hidden):
     parts = [lp._apply_head(h, hidden, None) for h in heads]
     logits = torch.cat(parts, dim=-1)[..., : lp.org_vocab_size]
-    return logits.to(torch.float32).argmax(dim=-1).to(torch.int32)
+    return logits.to(torch.float32).argmax(dim=-1)
 
 
 class _Exchange:
@@ -329,7 +329,7 @@ def _run(vllm_env, ex, lp, heads, hidden):
             vllm_env(len(heads), rank)
             ex.rank = rank
             tokens = sample_greedy.greedy_tokens(lp, head, hidden)
-            assert tokens.dtype == torch.int32
+            assert tokens.dtype == torch.int64
             out.append(tokens)
     return out
 
