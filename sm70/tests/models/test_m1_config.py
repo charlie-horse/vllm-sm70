@@ -853,7 +853,8 @@ def _inkling_mixed_graph_off(name):
     comp = cfg.compilation_config
     assert comp.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
     assert comp.cudagraph_capture_sizes is None
-    assert comp.max_cudagraph_capture_size == 4
+    assert comp.max_cudagraph_capture_size is None
+    assert comp.decode_cudagraph_capture_request_sizes == [1, 2, 3, 4]
 
 
 def _inkling_merged_proj(name, on):

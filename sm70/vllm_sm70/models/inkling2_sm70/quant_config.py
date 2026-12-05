@@ -7,9 +7,9 @@ capability 70 and returns no per-layer quant method: only the routed experts
 are quantized (NVFP4 or MXFP8) and the model's expert loader handles them.
 ``expert_formats`` and ``load_expert_formats`` read the per-layer expert
 format from hf_quant_config.json. config.json declares modelopt NVFP4, which
-upstream resolves to "modelopt_fp4"; custom methods are probed first. The
-registration replaces vLLM's own "inkling2" method.
-VLLM_SM70_QUANT=0 skips registration. Registration is an import side effect,
+upstream resolves to "modelopt_fp4"; vLLM probes "inkling2" first. The
+registration replaces vLLM's own "inkling2" class.
+VLLM_SM70_QUANT=0 skips registration, so "inkling2" is vLLM's own class. Registration is an import side effect,
 as in vllm_sm70/quant/configs.py: the engine core unpickles
 ``vllm_config.quant_config`` before it loads plugins, so
 ``vllm_sm70.quant.register()`` imports this module in every process.
@@ -190,14 +190,19 @@ REGISTERED = _register()
 def register() -> None:
     """Make sure "inkling2" resolves to this module's class.
 
-    Registers it again when the name is gone from the registry; raises when
-    another class holds it. No-op when registration was skipped.
+    Registers it again when the name is gone from the registry or resolves to
+    vLLM's own class; raises when another class holds it. No-op when
+    registration was skipped.
     """
     if not (REGISTERED and envs.VLLM_SM70_QUANT):
         return
+    from vllm.models.inkling2.quant_config import Inkling2QuantConfig
+
     try:
         resolved = get_quantization_config(QUANT_NAME)
     except (KeyError, ValueError):
+        resolved = None
+    if resolved is None or resolved is Inkling2QuantConfig:
         register_quantization_config(QUANT_NAME)(Inkling2Sm70QuantConfig)
         return
     if resolved is not Inkling2Sm70QuantConfig:
