@@ -7,6 +7,7 @@ qwen.py); the tests check that mapping.to_hf gives back the HF tensors.
 
 from __future__ import annotations
 
+import pathlib
 import types
 
 import pytest
@@ -441,6 +442,31 @@ def test_register_and_kill_switch(monkeypatch):
     assert weights_adapter._ADAPTER_REGISTRY.count(Qwen4GGUFAdapter) == 1
     cfg = types.SimpleNamespace(model_type="qwen4_moe")
     assert isinstance(weights_adapter.get_weights_adapter(cfg), Qwen4GGUFAdapter)
+
+
+def test_config_parser_keeps_qwen4_architectures(monkeypatch):
+    """The "gguf" config parser reads the Qwen4-35B-A3B config.json and keeps
+    its architectures; the plugin's own parser would refuse qwen4_moe when
+    transformers' causal-LM table lacks it."""
+    pytest.importorskip("vllm_gguf_plugin")
+    from vllm.transformers_utils import config as vcfg
+
+    from vllm_sm70.models import qwen4_gguf, qwen4_sm70
+    from vllm_sm70.models.qwen4_gguf.adapter import Qwen4GGUFConfigParser
+
+    monkeypatch.setattr(
+        vcfg,
+        "_CONFIG_FORMAT_TO_CONFIG_PARSER",
+        dict(vcfg._CONFIG_FORMAT_TO_CONFIG_PARSER),
+    )
+    qwen4_sm70.register_configs()
+    assert qwen4_gguf.register()
+    parser = vcfg.get_config_parser("gguf")
+    assert isinstance(parser, Qwen4GGUFConfigParser)
+    data = pathlib.Path(__file__).resolve().parent / "data" / "qwen4_35b_a3b"
+    _, config = parser.parse(str(data), trust_remote_code=False)
+    assert config.model_type == "qwen4_moe"
+    assert config.architectures == ["Qwen4MoeForConditionalGeneration"]
 
 
 def test_dims_from_real_config():

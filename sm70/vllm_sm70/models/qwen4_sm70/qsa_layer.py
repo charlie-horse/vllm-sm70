@@ -31,7 +31,8 @@ from vllm.models.qwen4_exp.nvidia import model as up_model
 from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAAttention
 from vllm.v1.attention.backend import AttentionBackend, AttentionType
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from . import reference as ops
 
@@ -93,10 +94,12 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         vllm_config: VllmConfig,
         config,
         layer_id: int,
+        topk_indices_buffer: torch.Tensor | None = None,
         quant_config: QuantizationConfig | None = None,
         reduce_results: bool = True,
         prefix: str = "",
     ) -> None:
+        # topk_indices_buffer: upstream's shared top-k buffer, unused here.
         nn.Module.__init__(self)
         model_config = vllm_config.model_config
         if vllm_config.cache_config is None:
@@ -178,15 +181,16 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return TritonAttentionBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         # One extra KV head carries the indexer keys (module docstring).
-        return FullAttentionSpec(
+        spec = AttentionSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=self.num_kv_heads + 1,
             head_size=self.head_dim,
             head_size_v=self.head_dim,
             dtype=self.kv_cache_torch_dtype,
         )
+        return FullAttentionManager.layer_config(spec)
 
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor

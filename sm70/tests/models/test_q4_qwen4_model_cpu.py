@@ -15,10 +15,11 @@ import pytest
 
 pytest.importorskip("torch")
 pytest.importorskip("vllm")
-pytest.importorskip("torchvision")  # vLLM's Qwen4Exp module imports it
-transformers = pytest.importorskip("transformers")
-if not hasattr(transformers, "Qwen4ExpConfig"):
-    pytest.skip("transformers has no Qwen4ExpConfig", allow_module_level=True)
+# vLLM requires both, so where vLLM imports these must too: fail, not skip.
+import torchvision  # noqa: F401  (vLLM's Qwen4Exp module imports it)
+import transformers
+
+assert hasattr(transformers, "Qwen4ExpConfig"), "transformers has no Qwen4ExpConfig"
 
 SCRIPT = pathlib.Path(__file__).resolve().parent / "qwen4_tiny.py"
 

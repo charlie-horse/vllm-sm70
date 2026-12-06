@@ -72,5 +72,7 @@ class Qwen4Sm70ForConditionalGeneration(up_model.Qwen4ExpForConditionalGeneratio
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded = super().load_weights(weights)
-        attach_ngram_tables(self, str(self.model_config.model))
+        # The GGUF file: with a separate --hf-config-path, `model` is that dir.
+        mc = self.model_config
+        attach_ngram_tables(self, str(getattr(mc, "model_weights", "") or mc.model))
         return loaded

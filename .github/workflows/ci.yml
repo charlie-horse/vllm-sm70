@@ -157,7 +157,9 @@ jobs:
           base=$(cat patches/BASE)
           python -m pip install --upgrade pip
           # CPU torch keeps the runner small; vllm_sm70 unit tests never touch CUDA.
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==${TORCH_VERSION}"
+          # torchvision: vLLM's Qwen4Exp model imports it (test_q4_qwen4_model_cpu.py).
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu \
+            "torch==${TORCH_VERSION}" "torchvision<0.30"
           # The vLLM wheel without its CUDA deps, plus its pure-Python requirements at BASE.
           # The per-commit wheel index has every BASE_COMMIT, release candidates included.
           python -m pip install --no-deps \

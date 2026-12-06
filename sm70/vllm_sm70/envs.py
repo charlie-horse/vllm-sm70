@@ -527,9 +527,9 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # even when a kernel is registered (models/qwen4_sm70/reference.py). Read
         # per call.
         "VLLM_SM70_QWEN4_KERNELS": kill_switch("VLLM_SM70_QWEN4_KERNELS"),
-        # "0": vllm-gguf-plugin keeps its own adapter list, without the
-        # Qwen4 GGUF adapter (models/qwen4_gguf/__init__.py). Read once at
-        # plugin load.
+        # "0": vllm-gguf-plugin keeps its own adapter list and config
+        # parser, without the Qwen4 GGUF adapter and parser
+        # (models/qwen4_gguf/__init__.py). Read once at plugin load.
         "VLLM_SM70_QWEN4_GGUF": kill_switch("VLLM_SM70_QWEN4_GGUF"),
     },
     # Flint top-k candidate sampler.

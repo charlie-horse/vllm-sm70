@@ -16,8 +16,11 @@ from typing import TYPE_CHECKING
 
 import gguf
 import torch
+from vllm.transformers_utils.config import HFConfigParser
+from vllm_gguf_plugin.config_parser import GGUFConfigParser
 from vllm_gguf_plugin.gguf_utils import (
     detect_gguf_multimodal,
+    is_gguf,
     maybe_patch_hf_config_from_gguf,
 )
 from vllm_gguf_plugin.weights_adapter.base import GGUFLoadSpec
@@ -112,3 +115,22 @@ class Qwen4GGUFAdapter(GGUFWeightsAdapter):
         yield from plugin_format(mapping.ple_constants(files), model_config.dtype)
         hf = mapping.to_hf(mapping.read_gguf(files), dims)
         yield from plugin_format(hf, model_config.dtype)
+
+
+class Qwen4GGUFConfigParser(GGUFConfigParser):
+    """The plugin's "gguf" config parser, plus the Qwen4 model types.
+
+    The plugin's parser takes architectures from transformers' causal-LM
+    table, which may lack qwen4_moe. A Qwen4 config keeps its own.
+    """
+
+    def parse(self, model, trust_remote_code, revision=None, code_revision=None, **kw):
+        args = dict(revision=revision, code_revision=code_revision, **kw)
+        config_dict, config = HFConfigParser().parse(
+            self._resolve_config_source(model), trust_remote_code, **args
+        )
+        if config.model_type not in MODEL_TYPES:
+            return super().parse(model, trust_remote_code, **args)
+        if is_gguf(model):
+            config = maybe_patch_hf_config_from_gguf(str(model), config)
+        return config_dict, config
