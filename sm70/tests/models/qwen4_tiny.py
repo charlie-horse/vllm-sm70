@@ -56,12 +56,22 @@ def build(dtype: torch.dtype, budget: int = 8, ple: bool = False):
     import vllm_sm70
 
     vllm_sm70.register()
+    import vllm.triton_utils
     from vllm.config import set_current_vllm_config
     from vllm.distributed import init_distributed_environment, initialize_model_parallel
     from vllm.engine.arg_utils import EngineArgs
     from vllm.model_executor.models import ModelRegistry
     from vllm.utils.torch_utils import set_default_torch_dtype
 
+    # CI's CPU env has no triton-cpu; the tiny model needs none, so pass that check.
+    def check_and_update_config(vllm_config, _orig=cpu.check_and_update_config):
+        had, vllm.triton_utils.HAS_TRITON = vllm.triton_utils.HAS_TRITON, True
+        try:
+            return _orig(vllm_config)
+        finally:
+            vllm.triton_utils.HAS_TRITON = had
+
+    cpu.check_and_update_config = check_and_update_config
     path = pathlib.Path(tempfile.mkdtemp())
     (path / "config.json").write_text(json.dumps(tiny_config(budget, ple)))
     config = EngineArgs(
