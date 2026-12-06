@@ -439,6 +439,33 @@ def test_weight_type_loader_takes_tuple_shard_ids(monkeypatch):
     ]
 
 
+def test_moe_apply_sends_padding_rows_to_expert_zero(monkeypatch):
+    """Padding rows (expert -1) reach the plugin's MoE as expert 0 with weight
+    0; real rows pass through unchanged."""
+    pytest.importorskip("vllm_gguf_plugin")
+    from vllm_gguf_plugin.quantization import fused_moe
+
+    from vllm_sm70.models.qwen4_gguf import plugin_compat
+
+    seen = {}
+
+    def plain(self, layer, x, topk_weights, topk_ids, *args, **kw):
+        seen.update(ids=topk_ids, weights=topk_weights)
+        return x
+
+    monkeypatch.setattr(fused_moe.GGUFMoEMethod, "apply", plain)
+    plugin_compat.patch()
+    plugin_compat.patch()
+    ids = torch.tensor([[3, 7], [-1, -1]], dtype=torch.int32)
+    weights = torch.tensor([[0.6, 0.4], [0.5, 0.5]])
+    fused_moe.GGUFMoEMethod.apply(
+        None, None, torch.zeros(2, 4), weights, ids, None, None
+    )
+    assert seen["ids"].dtype == torch.int32
+    assert seen["ids"].tolist() == [[3, 7], [0, 0]]
+    assert torch.equal(seen["weights"], torch.tensor([[0.6, 0.4], [0.0, 0.0]]))
+
+
 def test_every_rule_names_vllm_params():
     for rule in mapping.RULES:
         assert len(rule.hf) == len(rule.vllm), rule
