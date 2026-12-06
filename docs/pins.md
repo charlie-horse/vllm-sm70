@@ -13,6 +13,7 @@ and hashes there.
 | CUDA toolkit and host compiler | `nix/package.nix` |
 | nixpkgs and flake inputs | `flake.lock` |
 | LMCache sdist | `nix/lmcache-build.nix` |
+| vllm-gguf-plugin sdist and the llama.cpp commit of gguf-py | `nix/gguf-build.nix`; `GGUF_PLUGIN_VERSION` and `GGUF_PY_REV` in `ci.yml` |
 
 ## Rules
 
@@ -62,3 +63,13 @@ These keep the build working on Volta ([volta.md](volta.md)).
 - After a bump, the `lmcache-patches-apply` flake check must pass and the
   [LMCache build check](checks.md#lmcache-build-check) must pass on the
   serving host.
+
+## GGUF
+
+- vllm-gguf-plugin is built from the PyPI sdist with
+  `TORCH_CUDA_ARCH_LIST=7.0` against the same torch as vLLM. The build fails
+  if its `_C_gguf` extension is missing.
+- `gguf` (gguf-py) comes from the `gguf-py/` folder of a pinned llama.cpp
+  commit, not from PyPI. Move the commit only to one whose gguf-py still has
+  every GGUF architecture the served models use.
+- Change a GGUF pin in `nix/gguf-build.nix` and `ci.yml` in one PR.

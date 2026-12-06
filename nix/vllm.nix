@@ -10,6 +10,8 @@
 #   lmcacheUi  wrapper with only bin/python, able to import
 #              lmcache.lmcache_frontend.app (kept off the system PATH).
 #   tree       the sm_70-built vLLM tree.
+#   vllmGguf   `vllm` with vllm-gguf-plugin and gguf-py on PYTHONPATH
+#              (./gguf-build.nix), so it can serve GGUF models.
 
 # vllm/python/lmcache/tree come from ./package.nix. LMCache 0.5.9 is built
 # from the sdist for sm_70 (./lmcache-build.nix, with ./patches/lmcache) and
@@ -40,6 +42,23 @@ in
     ];
     passthru = { inherit (build) venv tree lmcacheBuild; };
   };
+  # The inner wrapper prepends its own PYTHONPATH, so the GGUF entries follow
+  # sm70ext; vLLM loads general plugins in that order (vllm_sm70 first, then
+  # gguf).
+  vllmGguf =
+    pkgs.runCommand "vllm-sm70-gguf-service-${src.version}"
+      {
+        nativeBuildInputs = [ pkgs.makeWrapper ];
+        passthru = { inherit (build) venv tree lmcacheBuild gguf; };
+      }
+      ''
+        mkdir -p $out/bin
+        for exe in python vllm lmcache; do
+          makeWrapper ${build.vllm}/bin/$exe $out/bin/$exe \
+            --prefix PYTHONPATH : ${build.gguf.plugin}:${build.gguf.ggufPy}
+        done
+        ln -s ${hf}/bin/hf $out/bin/hf
+      '';
   # Only bin/python (kept off the system PATH); it imports
   # lmcache.lmcache_frontend.app like the vllm wrapper does.
   lmcacheUi = pkgs.runCommand "lmcache-ui-sm70-${src.version}" { } ''

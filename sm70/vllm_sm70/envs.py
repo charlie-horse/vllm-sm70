@@ -284,6 +284,10 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # "0": Sm70Config.fp8_block_qpn8=False (no block-scaled QPN8 decode
         # GEMV; FP8 dense linears stay on TurboMind).
         "VLLM_SM70_FP8_BLOCK_QPN8": kill_switch("VLLM_SM70_FP8_BLOCK_QPN8"),
+        # "0": vllm-gguf-plugin's fused-column GGUF weights (qkv_proj,
+        # gate_up_proj) load as the plugin does by itself, which at TP > 1
+        # gives every rank rank 0's rows (vllm_sm70/quant/gguf.py).
+        "VLLM_SM70_GGUF_TP_SHARD": kill_switch("VLLM_SM70_GGUF_TP_SHARD"),
     },
     "models": {
         # "0": Sm70Config.flint_moe_qpn_decode=False (Flint NVFP4 M<=2 decode).
@@ -506,6 +510,27 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # Otherwise they are turned upright first (inkling2_sm70/
         # processing.py). Env-only (no Sm70Config field), read for each image.
         "VLLM_SM70_INKLING_IMAGE_EXIF": kill_switch("VLLM_SM70_INKLING_IMAGE_EXIF"),
+    },
+    # Qwen4 (qwen4_moe) on SM70: models/qwen4_sm70/, models/qwen4_gguf/.
+    "qwen4": {
+        # "0": qsa_index_scores and qsa_select run their torch references
+        # instead of the Triton score kernel and the batched torch top-k.
+        "VLLM_SM70_QWEN4_QSA_INDEXER": kill_switch("VLLM_SM70_QWEN4_QSA_INDEXER"),
+        # "0": qsa_sparse_attention runs its torch reference instead of the
+        # Triton split-KV kernel.
+        "VLLM_SM70_QWEN4_QSA_ATTN": kill_switch("VLLM_SM70_QWEN4_QSA_ATTN"),
+        # "0": the qwen4_moe config classes and the architecture
+        # Qwen4MoeForConditionalGeneration are not registered
+        # (models/qwen4_sm70/__init__.py). Read once at plugin load.
+        "VLLM_SM70_QWEN4_ALIAS": kill_switch("VLLM_SM70_QWEN4_ALIAS"),
+        # "0": the Qwen4 QSA, indexer and PLE ops take their torch reference
+        # even when a kernel is registered (models/qwen4_sm70/reference.py). Read
+        # per call.
+        "VLLM_SM70_QWEN4_KERNELS": kill_switch("VLLM_SM70_QWEN4_KERNELS"),
+        # "0": vllm-gguf-plugin keeps its own adapter list and config
+        # parser, without the Qwen4 GGUF adapter and parser
+        # (models/qwen4_gguf/__init__.py). Read once at plugin load.
+        "VLLM_SM70_QWEN4_GGUF": kill_switch("VLLM_SM70_QWEN4_GGUF"),
     },
     # Flint top-k candidate sampler.
     "sampler": {
