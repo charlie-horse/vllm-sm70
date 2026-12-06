@@ -13,10 +13,11 @@
 # docs/pins.md); none is an import problem on our paths, and no runtime-deps
 # check runs (lmcache is not a resolved lock entry; vLLM reads only the version).
 
+# The gRPC stubs (`lmcache server` imports them) come from LMCache's own
+# _generate.py, run with nixpkgs' grpcio-tools: the sdist pins grpcio-tools
+# 1.78, which needs protobuf<7. The generated code must not be newer than the
+# runtime's protobuf and grpcio.
 # Not built:
-# - the gRPC stubs (`build_py` runs grpc_tools.protoc; grpcio-tools 1.78 needs
-#   protobuf<7, the lock has 7.x). Only `--transport grpc` needs them; the
-#   services use the default zmq transport.
 # - rust/raw_block (a separate maturin package; only the raw-block L2 adapter
 #   uses it, and it fails lazily).
 # - NIXL / Mooncake / Aerospike / HF3FS: their headers and libs are not inputs.
@@ -34,6 +35,8 @@ let
     url = "https://files.pythonhosted.org/packages/7d/6a/41e830eb812ff7c7961c8bd4d446aa9fa0c1a988630f6380b793ffe05f81/lmcache-${version}.tar.gz";
     sha256 = "226a729050a9163575af938a7bdd1feca174e3f4f5dfac2b3b3ba7925a71000b";
   };
+
+  grpcTools = pkgs.python3.withPackages (ps: [ ps.grpcio-tools ]);
 
   src = pkgs.applyPatches {
     name = "lmcache-${version}-sm70-source";
@@ -78,6 +81,7 @@ cuda.backendStdenv.mkDerivation {
     # nvcc needs a few GB per job; never more than 8 jobs.
     export MAX_JOBS=$(( NIX_BUILD_CORES > 8 ? 8 : NIX_BUILD_CORES ))
     ${buildVenv}/bin/python setup.py build_ext --inplace
+    ${grpcTools}/bin/python lmcache/v1/transport/grpc/_proto_gen/_generate.py
     runHook postBuild
   '';
 

@@ -42,7 +42,7 @@ else
 fi
 
 # 4. vLLM's LMCache MP connector, from both sides.
-r=$(py 'import lmcache.integration.vllm.lmcache_mp_connector, vllm.distributed.kv_transfer.kv_connector.v1.lmcache_mp_connector; print("ok")')
+r=$(py 'import lmcache.integration.vllm.lmcache_mp_connector, vllm.distributed.kv_transfer.kv_connector.v1.lmcache_mp_connector, lmcache.v1.multiprocess.config; print("ok")')
 [ "$r" = ok ] && ok "MP connector imports (lmcache and vllm side)" || bad "MP connector: $r"
 
 # 5. The worker adapter starts its heartbeat at readiness (check 6's guard).

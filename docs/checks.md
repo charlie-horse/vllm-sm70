@@ -360,7 +360,7 @@ scripts/check-lmcache-cpu.sh $OUT        # exit 0 = all PASS
 | 1 | import `lmcache.cuda_ops`, `lmcache_native`, `lmcache_redis`, `lmcache_fs` | a missing extension |
 | 2 | `cuda_ops*.so` links `libcudart.so.12`, not `.so.13` | a CUDA 13 build |
 | 3 | `$OUT/bin/lmcache server --help` | a broken entry point |
-| 4 | import the MP connector from LMCache and from vLLM | a missing dependency |
+| 4 | import the MP connector from LMCache and from vLLM, and the server config | a missing dependency or gRPC stub |
 | 5 | the worker adapter has `start_heartbeat` | a worker reaped while idle |
 | 6 | `importlib.metadata.version("lmcache")` is the pinned version | wrong metadata |
 | 7 | dashboard files and app import | missing package data |
