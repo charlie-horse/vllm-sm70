@@ -171,6 +171,11 @@ def check_layer_forward(dtype_name: str, budget: str) -> None:
     with torch.no_grad():
         for p in layer.parameters():
             p.copy_(torch.randn(p.shape, generator=gen) * 0.2)
+    # CPUs with AMX would take a packed-weight path that needs vLLM's
+    # compiled ops; the plain torch matmul path works on every CPU.
+    from vllm.model_executor.layers import utils as layer_utils
+
+    layer_utils.check_cpu_sgl_kernel = lambda *args: False
     for module in layer.modules():
         method = getattr(module, "quant_method", None)
         if method is not None:
