@@ -350,9 +350,7 @@ in
     # `lmcache` (default true) and its `lmcacheChunkSize`; `package`
     # (the wrapped vllm to run, default this flake's `vllm`); `gguf` (default
     # false: run `vllmGguf`, which can load GGUF models); extra service `env`
-    # (a host value replaces the built-in one as a whole); `v2ModelRunner`
-    # (default false: sets VLLM_USE_V2_MODEL_RUNNER=1, kept when `env` is
-    # replaced; an explicit `env` value still wins); `asyncScheduling`
+    # (a host value replaces the built-in one as a whole); `asyncScheduling`
     # (default false); `preStart` (shell commands run as the vllm user before
     # every start, with the model's `package` first on PATH); and
     # model-specific `vllm serve` `args`.
