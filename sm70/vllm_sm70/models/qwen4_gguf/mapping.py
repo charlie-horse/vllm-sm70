@@ -22,6 +22,7 @@ import torch
 
 Q = gguf.GGMLQuantizationType
 FLOAT_TYPES = (Q.F32, Q.F16, Q.BF16)
+INT_TYPES = (Q.I8, Q.I16, Q.I32, Q.I64)
 
 
 @dataclass
@@ -34,7 +35,7 @@ class Tensor:
 
     @property
     def quantized(self) -> bool:
-        return self.qtype not in FLOAT_TYPES
+        return self.qtype not in FLOAT_TYPES + INT_TYPES
 
 
 @dataclass(frozen=True)

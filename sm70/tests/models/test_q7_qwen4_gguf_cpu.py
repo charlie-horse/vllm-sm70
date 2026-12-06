@@ -366,6 +366,18 @@ def test_ple_constants_exact(files):
     }
 
 
+def test_ple_constants_reach_the_plugin_as_int64(files):
+    """Integer tensors go to the plugin unchanged, not as quantized bytes."""
+    pytest.importorskip("vllm_gguf_plugin")
+    from vllm_sm70.models.qwen4_gguf import adapter
+
+    *_, paths = files
+    want = {n: t.data.tolist() for n, t in mapping.ple_constants(paths)}
+    out = dict(adapter.plugin_format(mapping.ple_constants(paths), torch.float16))
+    assert {n: x.tolist() for n, x in out.items()} == want
+    assert all(x.dtype == torch.int64 for x in out.values())
+
+
 def test_out_proj_route(files):
     d, _, _, paths = files
     got = dict(mapping.to_hf(mapping.read_gguf(paths), d))
