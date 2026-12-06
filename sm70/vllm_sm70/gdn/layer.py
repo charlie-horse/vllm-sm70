@@ -13,7 +13,8 @@ Overrides:
 - `_warmup_prefill_kernels`: upstream's warmup (its chunk op is already the
   FlashQLA OOT op), then one FlashQLA decode at 1 and 2 tokens, dense and at
   the real row stride.
-VLLM_SM70_GDN_DECODE_FLASHQLA=0 makes both overrides the upstream methods;
+VLLM_SM70_GDN_DECODE_FLASHQLA=0, or --use-replayssm, makes both overrides
+the upstream methods;
 VLLM_SM70_GDN_FLASHQLA_PREFILL=0 is read by the prefill op itself."""
 
 from __future__ import annotations
@@ -52,7 +53,9 @@ def register_qwen_gdn_layer():
         def _forward_core_decode_non_spec(
             self, mixed_qkv, b, a, core_attn_out, attn_metadata
         ):
-            if not _decode_on():
+            # --use-replayssm: upstream's decode keeps the ReplaySSM ring
+            # caches, which FlashQLA does not write.
+            if not _decode_on() or self.use_replayssm:
                 return super()._forward_core_decode_non_spec(
                     mixed_qkv, b, a, core_attn_out, attn_metadata
                 )
@@ -99,7 +102,7 @@ def register_qwen_gdn_layer():
             # VLLM_SM70_GDN_DECODE_FLASHQLA=0 skips it (only "0" acts).
             first = not self._prefill_kernels_warmed_up
             super()._warmup_prefill_kernels(qkv_or_qkvz, v_dim)
-            if first and _decode_on():
+            if first and _decode_on() and not self.use_replayssm:
                 self._sm70_warmup_flashqla_decode(qkv_or_qkvz, v_dim)
 
         def _sm70_warmup_flashqla_decode(self, qkv_or_qkvz, v_dim):

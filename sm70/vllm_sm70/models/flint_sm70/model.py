@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Flint on SM70 (fp16), on upstream vLLM v0.33.0 layers.
+"""Flint on SM70 (fp16), on upstream vLLM layers.
 
 Reuses upstream's ``vllm.models.flint.configs.FlintConfig``. Routed experts
 are built by ``FusedMoEFactory``, which makes its own expert mapping. The
@@ -295,7 +295,7 @@ class FlintSm70Attention(nn.Module):
             rotary_emb=self.rotary_emb,
             kv_cache_dtype=self.attn.kv_cache_dtype,
             attn_type=self.attn.attn_type,
-            # vLLM v0.33.0 Attention has no such attribute; the getattr
+            # vLLM's Attention has no such attribute; the getattr
             # keeps the gate correct if it exists.
             calculate_kv_scales=bool(
                 getattr(self.attn, "calculate_kv_scales", False)
@@ -507,7 +507,7 @@ class FlintSm70Model(nn.Module):
 class FlintSm70ForCausalLM(nn.Module, SupportsPP):
     """Flint causal LM on SM70."""
 
-    # Opt in to the top-k candidate sampler (vllm_sm70/sample_v1.py
+    # Opt in to the top-k candidate sampler (vllm_sm70/sample_hook.py
     # MODEL_OPT_IN). It samples from self.lm_head and self.logits_processor.
     # VLLM_SM70_FLINT_SAMPLER=0 is read in
     # Sm70CudaPlatform.get_hidden_state_sampler. The same opt-in admits the

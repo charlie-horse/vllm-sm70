@@ -33,6 +33,7 @@ from .layers import all_reduce
 from .ops import _compat
 from .ops import dspark as ops
 from .sconv import _store_rows
+from .speculator_config import Inkling2DSparkSm70SpeculatorConfig
 
 __all__ = ["SWITCH", "Inkling2DSparkSm70Model", "kernels_on"]
 
@@ -380,6 +381,8 @@ class Inkling2DSparkSm70Model(nn.Module):
     ``Inkling2DSparkSm70Speculator`` (speculator.py)."""
 
     allow_patterns_overrides: ClassVar[list[str]] = ["mtp.safetensors"]
+    # The speculator this is a draft model of (UP SpeculativeDraftModel).
+    speculator_config_class = Inkling2DSparkSm70SpeculatorConfig
     has_own_embed_tokens = False
     has_own_lm_head = False
     draft_id_to_target_id = None

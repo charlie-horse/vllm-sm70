@@ -287,10 +287,11 @@ class _TpGroup:
 class _Table:
     """Blocks of one owner: a pool and each request's block ids."""
 
-    def __init__(self, name: str, spec: Any, num_blocks: int, seed: int) -> None:
+    def __init__(
+        self, name: str, spec: Any, window: int | None, num_blocks: int, seed: int
+    ) -> None:
         self.name = name
         self.block_size = int(spec.block_size)
-        window = getattr(spec, "sliding_window", None)
         self.window = None if window is None else int(window)
         self.pool = list(range(1, num_blocks))
         random.Random(seed).shuffle(self.pool)
@@ -378,6 +379,7 @@ class PagedHarness:
         self.metadata: list[dict[str, Any]] = []  # last step, per rank
         self.batch: HarnessBatch | None = None  # last step
         self._specs: list[dict[str, Any]] = []
+        self._windows: dict[str, int | None] = {}
         self._builders: list[dict[Any, Any]] = []
 
     def _stand_in(self, max_num_batched_tokens: int) -> SimpleNamespace:
@@ -469,7 +471,11 @@ class PagedHarness:
                 raise HarnessError(f"rank {rank} registered no cache owner")
             specs = {}
             for name, owner in owners.items():
-                spec = owner.get_kv_cache_spec(config)
+                layer_config = owner.get_kv_cache_config(config)
+                spec = layer_config.spec
+                self._windows[name] = getattr(
+                    layer_config.manager_config.params, "sliding_window", None
+                )
                 if self.conv_block_size and hasattr(owner, "stream_ranges"):
                     spec = spec.copy_with_new_block_size(self.conv_block_size)
                 specs[name] = spec
@@ -483,7 +489,9 @@ class PagedHarness:
                 other = specs[name]
                 if (type(other), other.block_size) != (type(spec), spec.block_size):
                     raise HarnessError(f"{name}: the ranks' specs disagree")
-            self.tables[name] = _Table(name, spec, self.num_blocks, self.seed + index)
+            self.tables[name] = _Table(
+                name, spec, self._windows[name], self.num_blocks, self.seed + index
+            )
         for owners, specs in zip(self.owners, self._specs):
             caches = {}
             for name, owner in owners.items():

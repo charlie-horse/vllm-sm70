@@ -57,9 +57,25 @@ def _stub_stable_libtorch(monkeypatch):
 
 
 def _specs(block_size: int, tp: int = TP, dtype=torch.float16) -> dict:
-    """The specs the model's cache owners publish."""
+    """The KV cache layer configs the model's cache owners publish."""
     owners, vllm_config = build(block_size, tp, dtype)
-    return owners.kv_cache_specs(vllm_config)
+    return owners.kv_cache_configs(vllm_config)
+
+
+def _spec(group):
+    """The layout every layer of `group` shares."""
+    (spec,) = set(group.kv_cache_specs.values())
+    return spec
+
+
+def _window(group) -> int | None:
+    return getattr(group.manager_config.params, "sliding_window", None)
+
+
+def _blocks_per_request(group, vllm_config) -> int:
+    return group.manager_cls.max_allocated_blocks_per_request(
+        group.manager_config, group.block_size, False, vllm_config
+    )
 
 
 def _vllm_config(block_size: int, layout: str, batched_tokens: int = 8192):
@@ -93,31 +109,30 @@ def _plan(block_size: int, layout: str):
 
 
 def _kinds(groups) -> list[tuple[str, int | None, int]]:
-    """(spec type, sliding window, block size) per group, sorted."""
+    """(manager, sliding window, block size) per group, sorted."""
     return sorted(
-        (
-            type(g.kv_cache_spec).__name__,
-            getattr(g.kv_cache_spec, "sliding_window", None),
-            g.kv_cache_spec.block_size,
-        )
-        for g in groups
+        (g.manager_cls.__name__, _window(g), _spec(g).block_size) for g in groups
     )
 
 
 UNIFIED_KINDS = sorted(
-    [("FullAttentionSpec", None, 32)]
-    + [("SlidingWindowSpec", 1024, 32)] * 5
-    + [("SlidingWindowSpec", 4, 4)] * 6
+    [("FullAttentionManager", None, 32)]
+    + [("SlidingWindowManager", 1024, 32)] * 5
+    + [("SlidingWindowManager", 4, 4)] * 6
 )
 
 
 def test_spec_counts_and_bytes_per_token():
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
-    specs = _specs(32)
-    attn = [s for n, s in specs.items() if ".attn" in n]
-    conv = [s for n, s in specs.items() if ".conv_state" in n]
-    full = [s for s in attn if isinstance(s, FullAttentionSpec)]
+    configs = _specs(32)
+    attn = [c.spec for n, c in configs.items() if ".attn" in n]
+    conv = [c.spec for n, c in configs.items() if ".conv_state" in n]
+    full = [
+        c.spec
+        for n, c in configs.items()
+        if ".attn" in n and c.manager_cls is FullAttentionManager
+    ]
     assert (len(attn), len(full), len(conv)) == (48, 8, 48)
     assert {s.page_size_bytes // s.block_size for s in attn} == {2_048}
     assert {s.head_size for s in conv} == {2_048}
@@ -139,8 +154,8 @@ def test_block_32_gives_12_groups_of_8_with_equal_pages(layout):
     assert all(len(g.layer_names) == 8 for g in groups)
     # An exact partition of the 96 owners: no padding layers.
     assert sorted(n for g in groups for n in g.layer_names) == sorted(specs)
-    assert {g.kv_cache_spec.page_size_bytes for g in groups} == {PAGE}
-    assert {g.kv_cache_spec.page_size_padded for g in groups} == {None}
+    assert {_spec(g).page_size_bytes for g in groups} == {PAGE}
+    assert {_spec(g).page_size_padded for g in groups} == {None}
     assert _kinds(groups) == UNIFIED_KINDS
     assert (
         _get_kv_cache_bytes_per_block(
@@ -170,7 +185,7 @@ def test_block_16_layer_outer_is_lifted_to_the_block_32_plan():
     vllm_config, _, groups = _plan(16, LAYER_OUTER)
     assert len(groups) == 12
     assert all(len(g.layer_names) == 8 for g in groups)
-    assert {g.kv_cache_spec.page_size_bytes for g in groups} == {PAGE}
+    assert {_spec(g).page_size_bytes for g in groups} == {PAGE}
     assert _kinds(groups) == UNIFIED_KINDS
     assert resolve_kv_cache_block_sizes(
         SimpleNamespace(kv_cache_groups=groups), vllm_config
@@ -185,7 +200,7 @@ def test_block_16_block_outer_packs_18_groups():
     vllm_config, specs, groups = _plan(16, BLOCK_OUTER)
     assert sorted(len(g.layer_names) for g in groups) == [4] * 12 + [8] * 6
     assert sorted(n for g in groups for n in g.layer_names) == sorted(specs)
-    assert {g.kv_cache_spec.page_size_bytes for g in groups} == {4 * PAGE}
+    assert {g.page_size_bytes for g in groups} == {4 * PAGE}
     assert resolve_kv_cache_block_sizes(
         SimpleNamespace(kv_cache_groups=groups), vllm_config
     ) == (16, 4)
@@ -207,40 +222,66 @@ def test_per_request_caps(
     vllm_config = _vllm_config(32, LAYER_OUTER, batched_tokens)
     total = {4: 0, 1024: 0}
     for group in groups:
-        spec = group.kv_cache_spec
-        window = getattr(spec, "sliding_window", None)
+        spec, window = _spec(group), _window(group)
         if window is None:
             continue
-        blocks = spec.max_admission_blocks_per_request(
-            max_in_flight_tokens=batched_tokens, max_model_len=1_048_576
+        blocks = group.manager_cls.max_admission_blocks(
+            group.manager_config,
+            spec.block_size,
+            max_in_flight_tokens=batched_tokens,
+            max_model_len=1_048_576,
         )
         assert blocks == math.ceil((window - 1 + batched_tokens) / spec.block_size) + 1
         assert blocks == {4: conv_blocks, 1024: sliding_blocks}[window]
-        assert spec.max_memory_usage_bytes(vllm_config) == blocks * PAGE
+        assert _blocks_per_request(group, vllm_config) == blocks
         total[window] += blocks * PAGE * len(group.layer_names)
     assert round(total[4] / 1e9, 2) == conv_gb
     assert round(total[1024] / 1e9, 2) == sliding_gb
+
+
+def test_the_stub_probe_reports_conv_bytes_per_layer():
+    """The GPU cache-plumbing test's conv bound at B = 2048: its stub's probe
+    reports one layer's page, so peak x page x layers is per request."""
+    import pathlib
+
+    spec_path = pathlib.Path(__file__).parents[1] / "models" / "inkling2_stub.py"
+    spec = importlib.util.spec_from_file_location("_inkling2_stub_probe", spec_path)
+    stub = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stub)
+    batched = 2048
+    _, _, groups = _plan(32, LAYER_OUTER)
+    pool = SimpleNamespace(null_block=SimpleNamespace(block_id=0), num_gpu_blocks=1)
+    scheduler = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(block_pool=pool),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+        schedule=None,
+        _preempt_request=None,
+    )
+    report = stub._Probe(scheduler).report(batched)
+    conv = [g for g in report["groups"] if g["window"] == 4]
+    assert len(conv) == 6 and all(g["page_bytes"] == PAGE for g in conv)
+    conv_bytes = sum(g["cap"] * g["page_bytes"] * g["layers"] for g in conv)
+    assert round(conv_bytes / 1e9, 2) == 1.62
+    assert conv_bytes <= 2_000_000_000  # CONV_LIMIT of the GPU test
 
 
 @pytest.mark.parametrize(
     "tokens, gb", [(100_000, 1.64), (262_144, 4.29), (1_048_576, 17.18)]
 )
 def test_global_kv_per_request(tokens, gb):
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
-
     _, _, groups = _plan(32, LAYER_OUTER)
-    (full,) = [g for g in groups if isinstance(g.kv_cache_spec, FullAttentionSpec)]
-    blocks = math.ceil(tokens / full.kv_cache_spec.block_size)
+    (full,) = [g for g in groups if g.manager_cls.__name__ == "FullAttentionManager"]
+    blocks = math.ceil(tokens / _spec(full).block_size)
     assert round(blocks * PAGE * len(full.layer_names) / 1e9, 2) == gb
 
 
 def test_tp1_bf16_bytes_per_token():
     """Upstream's TP1 layout: pages already equal at its default block 16."""
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
-    specs = _specs(16, tp=1, dtype=torch.bfloat16)
-    assert {s.page_size_bytes for s in specs.values()} == {PAGE}
-    full = [s for s in specs.values() if isinstance(s, FullAttentionSpec)]
+    configs = _specs(16, tp=1, dtype=torch.bfloat16)
+    assert {c.spec.page_size_bytes for c in configs.values()} == {PAGE}
+    full = [c.spec for c in configs.values() if c.manager_cls is FullAttentionManager]
     assert sum(s.page_size_bytes // s.block_size for s in full) == 32_768
 
 
@@ -263,13 +304,7 @@ def _capacity(batched_tokens: int, batches: int, num_blocks: int, model_len: int
         kv_cache_groups=groups, num_blocks=num_blocks, hisparse_host_num_blocks=None
     )
     tokens, _ = get_kv_cache_capacity(vllm_config, kv_cache_config)
-    per_request = sum(
-        math.ceil(
-            g.kv_cache_spec.max_memory_usage_bytes(vllm_config)
-            / g.kv_cache_spec.page_size_bytes
-        )
-        for g in groups
-    )
+    per_request = sum(_blocks_per_request(g, vllm_config) for g in groups)
     return tokens, per_request
 
 

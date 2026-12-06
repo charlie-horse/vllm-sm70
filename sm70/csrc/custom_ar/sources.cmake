@@ -40,7 +40,7 @@ if(SM70_HAS_CUDA AND SM70_ARCHS)
       file(SHA256 "${VLLM_SM70_VLLM_CSRC_DIR}/${_name}" _got)
       if(NOT _got STREQUAL _want)
         message(FATAL_ERROR "custom_ar: ${VLLM_SM70_VLLM_CSRC_DIR}/${_name} "
-                            "is not the pinned v0.33.0 header (sha256 ${_got}, "
+                            "is not the pinned header (sha256 ${_got}, "
                             "want ${_want}); see csrc/custom_ar/PROVENANCE.md")
       endif()
     endforeach()

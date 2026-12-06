@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Top-k candidate sampler ops: wrappers and fakes over torch.ops._sm70_C.
+"""Top-k candidate sampler op: wrapper and fake over torch.ops._sm70_C.
 
-The two ops, `sm70_local_top32_half` and `sm70_sample_topk_candidates`, are
-defined in csrc/sampler/sampler_ops.cpp. The sampling logic that uses them
-is vllm_sm70/sample.py.
+The op, `sm70_local_top32_half`, is defined in csrc/sampler/sampler_ops.cpp.
+The sampling logic that uses it is vllm_sm70/sample.py.
 """
 
 from __future__ import annotations
@@ -23,7 +22,7 @@ from vllm_sm70 import _ext
 
 _ext.load()
 
-OPS = ("sm70_local_top32_half", "sm70_sample_topk_candidates")
+OPS = ("sm70_local_top32_half",)
 
 # Kernel constants (csrc/sampler/topk_candidates_sampler.cu).
 LOCAL_K = 32  # kLocalK: candidates per TP rank
@@ -31,8 +30,7 @@ WIRE_WIDTH = 2 * LOCAL_K  # kWireWidth: 32 values, then 32 token ids
 TILE = 2048  # kTile: logits per selection block
 MAX_TILES = 128  # kMaxTiles
 MAX_LOCAL_VOCAB = MAX_TILES * TILE  # 262144 logits per rank
-MAX_CANDIDATES = 128  # kMaxCandidates: tp_size * LOCAL_K <= 128, so TP <= 4
-MAX_TP = MAX_CANDIDATES // LOCAL_K
+MAX_TP = 4  # tp_size * LOCAL_K <= 128 candidates per row
 MAX_KERNEL_ROWS = 8  # kMaxRows
 MAX_TOKEN_ID = 1 << 24  # token ids travel as exact FP32
 
@@ -46,7 +44,7 @@ def has_op(name: str) -> bool:
 
 
 def available() -> bool:
-    """Both sampler ops are present in the loaded _sm70_C."""
+    """The sampler op is present in the loaded _sm70_C."""
     return all(has_op(name) for name in OPS)
 
 
@@ -67,24 +65,8 @@ def local_top32_half(
     return _op("sm70_local_top32_half")(logits, vocab_start, num_valid)
 
 
-def sample_topk_candidates(
-    wire: torch.Tensor,
-    temperature: torch.Tensor,
-    top_k: torch.Tensor,
-    top_p: torch.Tensor | None,
-    generator: torch.Generator | None,
-    vocab_size: int,
-    tp_size: int,
-    overflow: torch.Tensor | None,
-) -> torch.Tensor:
-    """int32 [rows] token ids sampled from rank-major gathered wire rows."""
-    return _op("sm70_sample_topk_candidates")(
-        wire, temperature, top_k, top_p, generator, vocab_size, tp_size, overflow
-    )
-
-
 # ---------------------------------------------------------------------------
-# Fake impls (shape/dtype only), registered only when the op exists.
+# Fake impl (shape/dtype only), registered only when the op exists.
 # ---------------------------------------------------------------------------
 
 if has_op("sm70_local_top32_half"):
@@ -94,19 +76,3 @@ if has_op("sm70_local_top32_half"):
         logits: torch.Tensor, vocab_start: int, num_valid: int
     ) -> torch.Tensor:
         return logits.new_empty((logits.shape[0], WIRE_WIDTH), dtype=torch.float32)
-
-
-if has_op("sm70_sample_topk_candidates"):
-
-    @register_fake("_sm70_C::sm70_sample_topk_candidates")
-    def _sm70_sample_topk_candidates_fake(
-        wire: torch.Tensor,
-        temperature: torch.Tensor,
-        top_k: torch.Tensor,
-        top_p: torch.Tensor | None,
-        generator: torch.Generator | None,
-        vocab_size: int,
-        tp_size: int,
-        overflow: torch.Tensor | None,
-    ) -> torch.Tensor:
-        return wire.new_empty((wire.shape[0] // tp_size,), dtype=torch.int32)

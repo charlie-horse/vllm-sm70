@@ -2,13 +2,14 @@
 """Fixtures for the top-k candidate sampler tests.
 
 GPU tests are marked `gpu` and need an SM70 device plus a built
-vllm_sm70._sm70_C with the sampler ops. Run them from the repo root with the
+vllm_sm70._sm70_C with the sampler op. Run them from the repo root with the
 built package first on PYTHONPATH:
 
     pytest -m gpu sm70/tests/sampler
 
-The parity tests import upstream vLLM's reference sampler
-(vllm.v1.sample.ops.topk_topp_sampler), so vLLM must be importable too.
+The parity tests import the V2 Sampler's pieces
+(vllm.v1.worker.gpu.sample.gumbel, vllm.v1.sample.ops.topk_topp_sampler),
+so vLLM must be importable too.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ def sampler_gpu():
     counter prepared (as kernel_warmup does before capture), else skip.
 
     Like tm_gpu (tests/ops/conftest.py): with an SM70 GPU present, a missing
-    _sm70_C or one without the sampler ops is a broken build or a wrong
+    _sm70_C or one without the sampler op is a broken build or a wrong
     PYTHONPATH, so the test fails instead of skipping and cannot pass on stubs.
     """
     torch = pytest.importorskip("torch")
@@ -45,7 +46,7 @@ def sampler_gpu():
     from vllm_sm70 import sample
 
     if not sample.ops_available():
-        pytest.fail("_sm70_C is loaded but has no K16 sampler ops")
+        pytest.fail("_sm70_C is loaded but has no K16 sampler op")
     torch.cuda.set_device(device)
     sample.prepare(device)
     return device, sample

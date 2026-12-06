@@ -10,9 +10,9 @@ symlink to the target's ``mtp.safetensors``. Stage it with
 
 and pass the draft dir as ``"model"`` with ``"method": "dspark"`` in
 ``--speculative-config``. ``speculative_rejection`` is the engine-config
-hook's check; ``speculator_cls`` answers the platform hook
-``Sm70CudaPlatform.get_speculator_cls`` for the V2 runner.
-``VLLM_SM70_INKLING_DSPARK=0`` turns both off.
+hook's check; ``VLLM_SM70_INKLING_DSPARK=0`` makes it refuse every
+speculative config. The draft's architecture names its speculator
+(speculator_config.py).
 """
 
 from __future__ import annotations
@@ -26,9 +26,6 @@ from typing import Any
 DRAFT_MODEL_TYPE = "inkling2_dspark"
 DRAFT_ARCH = "Inkling2DSparkSm70Model"
 DRAFT_LAZY_TARGET = "vllm_sm70.models.inkling2_sm70.dspark:Inkling2DSparkSm70Model"
-SPECULATOR_TARGET = (
-    "vllm_sm70.models.inkling2_sm70.speculator.Inkling2DSparkSm70Speculator"
-)
 DRAFT_WEIGHTS = "mtp.safetensors"
 METHOD = "dspark"
 STAGE_COMMAND = "python -m vllm_sm70.models.inkling2_sm70.draft"
@@ -37,11 +34,9 @@ __all__ = [
     "DRAFT_ARCH",
     "DRAFT_LAZY_TARGET",
     "DRAFT_MODEL_TYPE",
-    "SPECULATOR_TARGET",
     "draft_config",
     "enabled",
     "speculative_rejection",
-    "speculator_cls",
     "stage_draft_dir",
 ]
 
@@ -98,12 +93,9 @@ def _is_inkling_draft(spec: Any) -> bool:
     return getattr(hf_config, "model_type", None) == DRAFT_MODEL_TYPE
 
 
-def speculative_rejection(
-    spec: Any, target_hf_config: Any, v2_runner: bool = True
-) -> str | None:
+def speculative_rejection(spec: Any, target_hf_config: Any) -> str | None:
     """Why the target can't serve ``spec``, or None (no spec, or method
-    dspark with a staged draft whose block and visits fit the target, on the
-    V2 runner)."""
+    dspark with a staged draft whose block and visits fit the target)."""
     if spec is None:
         return None
     if not enabled():
@@ -117,11 +109,6 @@ def speculative_rejection(
             f"supports speculative decoding only with method {METHOD} and a "
             f"{DRAFT_MODEL_TYPE} draft dir ({STAGE_COMMAND}), got method "
             f"{method}"
-        )
-    if not v2_runner:
-        return (
-            f"runs a {DRAFT_MODEL_TYPE} draft only on the V2 model runner; set "
-            "VLLM_USE_V2_MODEL_RUNNER=1"
         )
     draft = spec.draft_model_config.hf_config
     k = getattr(spec, "num_speculative_tokens", None)
@@ -140,18 +127,6 @@ def speculative_rejection(
             f"{draft.target_layer_ids}; restage it from this checkpoint"
         )
     return None
-
-
-def speculator_cls(vllm_config: Any) -> type | None:
-    """The speculator class of an Inkling 2 DSpark draft, or None."""
-    spec = getattr(vllm_config, "speculative_config", None)
-    if spec is None or not enabled():
-        return None
-    if getattr(spec, "method", None) != METHOD or not _is_inkling_draft(spec):
-        return None
-    from vllm.utils.import_utils import resolve_obj_by_qualname
-
-    return resolve_obj_by_qualname(SPECULATOR_TARGET)
 
 
 def main(argv: list[str]) -> int:

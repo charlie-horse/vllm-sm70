@@ -11,8 +11,7 @@ GPU (``-m gpu``) checks only what is exact, inside ONE engine: with the
   (``seeded_parity_unverified``).
 Near-tie rule: a request may diverge only once, to the reference's
   (logprobs=2) #2 token, when its #1 - #2 gap is <= NEAR_TIE_NATS; the rest is
-  not compared. The sampler is a V1-runner hook: tests set
-  VLLM_USE_V2_MODEL_RUNNER=0.
+  not compared.
 """
 
 from __future__ import annotations
@@ -34,7 +33,7 @@ from vllm_sm70.models import flint_sm70
 SAMPLER_SWITCH = "VLLM_SM70_FLINT_SAMPLER"
 GREEDY_SWITCH = "VLLM_SM70_GREEDY_TOKEN_FASTPATH"
 
-# Log lines (vllm_sm70/sample.py, sample_v1.py), once per process = per rank.
+# Log lines (vllm_sm70/sample.py, sample_hook.py), once per process = per rank.
 SAMPLER_ON_LOG = "SM70 top-k candidate sampler enabled."
 SAMPLER_GREEDY_REJECT_LOG = "SM70 top-k candidate sampler rejected: sampling_mode"
 GREEDY_ON_LOG = "SM70 greedy top-1 fast path enabled."
@@ -88,21 +87,21 @@ def vllm_config(monkeypatch):
 
 
 def test_model_declares_the_sampler_opt_in():
-    from vllm_sm70 import sample_v1
+    from vllm_sm70 import sample_hook
     from vllm_sm70.models.flint_sm70 import model as m
 
-    assert sample_v1.MODEL_OPT_IN == "supports_sm70_topk_sampler"
+    assert sample_hook.MODEL_OPT_IN == "supports_sm70_topk_sampler"
     assert m.FlintSm70ForCausalLM.supports_sm70_topk_sampler is True
     # Only the Flint model opts in, not its decoder stack.
-    assert not getattr(m.FlintSm70Model, sample_v1.MODEL_OPT_IN, False)
+    assert not getattr(m.FlintSm70Model, sample_hook.MODEL_OPT_IN, False)
 
 
 def test_sampler_passes_the_model_gate_on_flint(vllm_config):
     """The sampler's model gate: the opt-in, lm_head and logits_processor. A step that
-    passes it gets the next rejection (spec decode here), not "model"."""
+    passes it gets the next rejection (batch size here), not "model"."""
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm_sm70.models.flint_sm70 import model as m
-    from vllm_sm70.sample_v1 import Sm70HiddenStateSampler
+    from vllm_sm70.sample_hook import Sm70HiddenStateSampler
 
     flint = m.FlintSm70ForCausalLM.__new__(m.FlintSm70ForCausalLM)
     torch.nn.Module.__init__(flint)
@@ -112,15 +111,17 @@ def test_sampler_passes_the_model_gate_on_flint(vllm_config):
     other.lm_head = flint.lm_head
     other.logits_processor = flint.logits_processor
 
-    class _Runner:  # weak-referenceable stand-in for the V1 runner
-        device = "cpu"
+    import numpy as np
 
-    runner = _Runner()
     hook = Sm70HiddenStateSampler()
-    hook.prepare(runner, SimpleNamespace(model_config=None))
-    args = (torch.zeros(1, 8), SimpleNamespace(), SimpleNamespace(), object())
+    hook.prepare(SimpleNamespace(device="cpu"), SimpleNamespace(model_config=None))
+    sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(temperature=SimpleNamespace(np=np.ones(1)))
+    )
+    batch = SimpleNamespace(idx_mapping_np=np.zeros(1, dtype=np.int32), num_reqs=2)
+    args = (torch.zeros(1, 8), batch, sampler)
     assert hook.reject_reason(other, *args) == "model"
-    assert hook.reject_reason(flint, *args) == "spec_decode"
+    assert hook.reject_reason(flint, *args) == "batch_size"
 
 
 def test_k16_admits_the_flint_tp2_lm_head(tp, vllm_config):
@@ -158,7 +159,7 @@ def test_k16_admits_the_flint_tp2_lm_head(tp, vllm_config):
     ],
 )
 def test_sampler_kill_switch_only_zero(platform_cls, monkeypatch, raw, on):
-    from vllm_sm70.sample_v1 import Sm70HiddenStateSampler
+    from vllm_sm70.sample_hook import Sm70HiddenStateSampler
 
     # The same hook carries the greedy fast path; turn it off so the getter
     # answers for the sampler alone (fast path: tests/sampler/
@@ -177,10 +178,10 @@ def test_kernel_warmup_prepares_the_sampler_only_when_on(
     platform_cls, monkeypatch, sampler_off
 ):
     """kernel_warmup's step (3) (before capture) binds the sampler via
-    sample_v1.prepare_worker; with VLLM_SM70_FLINT_SAMPLER=0 it does not.
+    sample_hook.prepare_worker; with VLLM_SM70_FLINT_SAMPLER=0 it does not.
     Here step (1) is stubbed and (2) skipped (no get_model); the order is
     covered by tests/plugin/test_kernel_warmup_order.py."""
-    from vllm_sm70 import sample_v1, warmup
+    from vllm_sm70 import sample_hook, warmup
 
     monkeypatch.setenv(GREEDY_SWITCH, "0")  # the sampler alone (see above)
     if sampler_off:
@@ -189,7 +190,7 @@ def test_kernel_warmup_prepares_the_sampler_only_when_on(
         monkeypatch.delenv(SAMPLER_SWITCH, raising=False)
     prepared = []
     monkeypatch.setattr(warmup, "run", lambda worker: None)
-    monkeypatch.setattr(sample_v1, "prepare_worker", prepared.append)
+    monkeypatch.setattr(sample_hook, "prepare_worker", prepared.append)
     worker = SimpleNamespace()  # no get_model: the router step is skipped
     assert platform_cls.kernel_warmup(worker) is None
     assert prepared == ([] if sampler_off else [worker])
@@ -218,7 +219,6 @@ PROMPTS = [
     "1, 1, 2, 3, 5, 8,",
 ]
 TINY_IDS = [[1, 2, 3, 4, 5], [7, 8, 9]]
-V1_RUNNER = {"VLLM_USE_V2_MODEL_RUNNER": "0"}  # the sampler hook is V1-only
 
 
 def _gpus_used_mib():
@@ -462,7 +462,7 @@ def _sampler_exact(make_llm, prompts, n, monkeypatch, capfd, *, tp):
     engine: the sampler never engaged; its greedy is printed next to the
     "on" engine's greedy, not gated (engine-instance noise)."""
     reqs = [(prompts, _greedy_logprobs_params(n)), (prompts, _top1_params(n))]
-    no_f12 = {**V1_RUNNER, GREEDY_SWITCH: "0"}  # greedy -> upstream, not the fast path
+    no_f12 = {GREEDY_SWITCH: "0"}  # greedy -> upstream, not the fast path
     on, on_logs = _run(
         make_llm, {**no_f12, SAMPLER_SWITCH: None}, reqs, monkeypatch, capfd
     )
@@ -497,10 +497,10 @@ def _greedy_fastpath_exact(make_llm, prompts, n, monkeypatch, capfd, *, tp):
     greedy is printed next to the "on" engine's, not gated."""
     reqs = [(prompts, _greedy_params(n)), (prompts, _greedy_logprobs_params(n))]
     on, on_logs = _run(
-        make_llm, {**V1_RUNNER, GREEDY_SWITCH: None}, reqs, monkeypatch, capfd
+        make_llm, {GREEDY_SWITCH: None}, reqs, monkeypatch, capfd
     )
     off, off_logs = _run(
-        make_llm, {**V1_RUNNER, GREEDY_SWITCH: "0"}, reqs[:1], monkeypatch, capfd
+        make_llm, {GREEDY_SWITCH: "0"}, reqs[:1], monkeypatch, capfd
     )
     assert on_logs.count(GREEDY_ON_LOG) == tp, "F12 enabled line not once per rank"
     assert on_logs.count(GREEDY_LOGPROBS_REJECT_LOG) == tp, (
@@ -543,10 +543,10 @@ seeded_parity_unverified = pytest.mark.xfail(
 def _sampler_seeded_on_off(make_llm, prompt, n, monkeypatch, capfd):
     reqs = [([prompt], _seeded_params(n))]
     on, on_logs = _run(
-        make_llm, {**V1_RUNNER, SAMPLER_SWITCH: None}, reqs, monkeypatch, capfd
+        make_llm, {SAMPLER_SWITCH: None}, reqs, monkeypatch, capfd
     )
     off, off_logs = _run(
-        make_llm, {**V1_RUNNER, SAMPLER_SWITCH: "0"}, reqs, monkeypatch, capfd
+        make_llm, {SAMPLER_SWITCH: "0"}, reqs, monkeypatch, capfd
     )
     # Hard failures even under the xfail below (it only covers AssertionError).
     if SAMPLER_ON_LOG not in on_logs:
@@ -559,7 +559,7 @@ def _sampler_seeded_on_off(make_llm, prompt, n, monkeypatch, capfd):
 @pytest.mark.gpu
 @one_gpu
 def test_g1_tiny_sampler_top1_equals_greedy(tmp_path, monkeypatch, capfd):
-    """G1 (1 GPU): tiny Flint TP1, V1 runner, CUDA graphs: in the sampler
+    """G1 (1 GPU): tiny Flint TP1, CUDA graphs: in the sampler
     engine, top_k=1 gives upstream greedy's tokens; absent when killed."""
     path = _tiny_flint_dir(tmp_path)
     _sampler_exact(
@@ -581,7 +581,7 @@ def test_g2_tiny_sampler_seeded_on_off(tmp_path, monkeypatch, capfd):
 @two_gpus
 @needs_ckpt
 def test_g3_ckpt_tp2_sampler_top1_equals_greedy(monkeypatch, capfd):
-    """G3 (2 GPUs): checkpoint TP2, V1 runner, CUDA graphs: as G1, with the
+    """G3 (2 GPUs): checkpoint TP2, CUDA graphs: as G1, with the
     sampler lines once on each rank."""
     _sampler_exact(_ckpt_llm, PROMPTS, 64, monkeypatch, capfd, tp=2)
 
@@ -599,7 +599,7 @@ def test_g4_ckpt_tp2_sampler_seeded_on_off(monkeypatch, capfd):
 @pytest.mark.gpu
 @one_gpu
 def test_g5_tiny_greedy_fastpath_equals_upstream(tmp_path, monkeypatch, capfd):
-    """G5 (1 GPU): tiny Flint TP1, V1 runner, CUDA graphs: in one engine, the
+    """G5 (1 GPU): tiny Flint TP1, CUDA graphs: in one engine, the
     greedy fast path gives upstream greedy's tokens; absent when killed."""
     path = _tiny_flint_dir(tmp_path)
     _greedy_fastpath_exact(

@@ -2,9 +2,9 @@
 """Tests for the Inkling 2 chat renderer (vllm_sm70/models/inkling2_sm70/).
 
 CPU only: upstream's Inkling 2 rendering cases with a fake one-id-per-char
-tokenizer, the request fields the renderer reads, payload splitting with a
-real HF fast tokenizer, and the ``inkling2_sm70``
-mode in vLLM's tokenizer and renderer registries at faked cc 8.0.
+tokenizer, the request fields the ``inkling2_sm70`` renderer reads, payload
+splitting with a real HF fast tokenizer, and the mode in vLLM's tokenizer
+and renderer registries at faked cc 8.0.
 """
 
 import types
@@ -17,21 +17,21 @@ pytest.importorskip("vllm")
 import vllm.platforms
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.platforms.interface import DeviceCapability, Platform, PlatformEnum
+from vllm.renderers.inkling import _HfBackedTmlTokenizer
+from vllm.renderers.inkling import (
+    _resolve_inkling2_reasoning_effort as _resolve_reasoning_effort,
+)
+from vllm.renderers.inkling_encoding import (
+    OPTIONAL_SPECIAL_TOKENS,
+    SPECIAL_TOKEN_SPELLINGS,
+    render_inkling2_messages,
+)
 from vllm.renderers.params import ChatParams
 
 from vllm_sm70 import _ext
 from vllm_sm70 import platform as sm70_platform
 from vllm_sm70.models import inkling2_sm70
-from vllm_sm70.models.inkling2_sm70.inkling2_encoding import (
-    OPTIONAL_SPECIAL_TOKENS,
-    SPECIAL_TOKEN_SPELLINGS,
-    render_inkling2_messages,
-)
-from vllm_sm70.models.inkling2_sm70.renderer import (
-    Inkling2Sm70Renderer,
-    _HfBackedTmlTokenizer,
-    _resolve_reasoning_effort,
-)
+from vllm_sm70.models.inkling2_sm70.renderer import Inkling2Sm70Renderer
 
 # Special-token ids of the Inkling 2 Mini tokenizer_config.json.
 _INKLING2_VOCAB = {
@@ -112,14 +112,22 @@ def _decode(token_ids):
     return "".join(_INKLING2_ID_TO_SPECIAL.get(tid, chr(tid)) for tid in token_ids)
 
 
+def _tokenizer(hf_tokenizer=None):
+    """The adapter as the renderer builds it for Inkling 2: payload text
+    never encodes to framing tokens."""
+    hf_tokenizer = hf_tokenizer or FakeInkling2HfTokenizer()
+    return _HfBackedTmlTokenizer(hf_tokenizer, split_special_tokens=True)
+
+
 def render_inkling2_text(messages, **kwargs):
-    tokenizer = _HfBackedTmlTokenizer(FakeInkling2HfTokenizer())
+    tokenizer = _tokenizer()
     return _decode(render_inkling2_messages(messages, tokenizer, **kwargs))
 
 
 def _renderer():
     renderer = Inkling2Sm70Renderer.__new__(Inkling2Sm70Renderer)
-    renderer._inkling_tokenizer = _HfBackedTmlTokenizer(FakeInkling2HfTokenizer())
+    renderer._is_inkling2 = True
+    renderer._inkling_tokenizer = _tokenizer()
     return renderer
 
 
@@ -477,7 +485,7 @@ class TestRequestFields:
     @pytest.mark.parametrize("token", sorted(_INKLING2_VOCAB))
     def test_framing_token_string_in_text_is_not_special(self, token):
         text = f"a{token}b"
-        tokenizer = _HfBackedTmlTokenizer(FakeInkling2HfTokenizer())
+        tokenizer = _tokenizer()
         assert tokenizer.encode_text(text) == [ord(ch) for ch in text]
         messages = [
             {"role": "system", "content": text},
@@ -515,16 +523,21 @@ class TestRequestFields:
             _EFFORT_09 + (instruction if single else "") + "<|end_message|>" + _USER_Q
         )
 
-    def test_request_level_parallel_tool_calls_is_not_read(self):
-        # v0.33.0 does not carry the request field into ChatParams.
+    @pytest.mark.parametrize(
+        ("request_level", "kwargs", "single"),
+        [(False, {}, True), (False, {"parallel_tool_calls": True}, True),
+         (True, {"parallel_tool_calls": False}, True), (True, {}, False)],
+    )  # fmt: skip
+    def test_request_level_parallel_tool_calls(self, request_level, kwargs, single):
         text = _decode(
             _render_request(
                 [{"role": "user", "content": "q"}],
                 tools=[_WEATHER_TOOL],
-                parallel_tool_calls=False,
+                parallel_tool_calls=request_level,
+                chat_template_kwargs=kwargs,
             )
         )
-        assert "at most one function" not in text
+        assert ("at most one function" in text) is single
 
     def test_one_marker_id_per_image_and_no_pad(self):
         # The multimodal processor expands the bare marker (id 200005).
@@ -577,7 +590,7 @@ class TestRequestFields:
 
 class TestTokenizerAdapter:
     def test_inkling2_vocab_needs_no_audio_tokens(self):
-        tokenizer = _HfBackedTmlTokenizer(FakeInkling2HfTokenizer())
+        tokenizer = _tokenizer()
         assert tokenizer.encode_special("<|content_xml|>") == 200024
         assert tokenizer.encode_special("<|content_tool_error|>") == 200022
         with pytest.raises(ValueError, match="does not define"):
@@ -592,7 +605,7 @@ class TestTokenizerAdapter:
                 return vocab
 
         with pytest.raises(ValueError, match=r"missing special tokens.*end_message"):
-            _HfBackedTmlTokenizer(Incomplete())
+            _tokenizer(Incomplete())
 
     def test_unused_slot_spelling_resolves(self):
         class Unused(FakeInkling2HfTokenizer):
@@ -602,19 +615,29 @@ class TestTokenizerAdapter:
                 return vocab
 
         assert (
-            _HfBackedTmlTokenizer(Unused()).encode_special("<|content_xml|>") == 200024
+            _tokenizer(Unused()).encode_special("<|content_xml|>") == 200024
         )
         assert all(SPECIAL_TOKEN_SPELLINGS.values())
 
 
-def test_renderer_constructs_on_inkling2_vocab():
-    config = types.SimpleNamespace(
+def _vllm_config(model_type="inkling2_loop"):
+    return types.SimpleNamespace(
         model_config=types.SimpleNamespace(
-            renderer_num_workers=1, supports_multimodal_inputs=False
+            renderer_num_workers=1,
+            supports_multimodal_inputs=False,
+            hf_config=types.SimpleNamespace(model_type=model_type),
         ),
         parallel_config=types.SimpleNamespace(_api_process_rank=0),
     )
-    renderer = Inkling2Sm70Renderer(config, FakeInkling2HfTokenizer())
+
+
+def test_renderer_refuses_a_non_inkling2_checkpoint():
+    with pytest.raises(ValueError, match="Inkling 2"):
+        Inkling2Sm70Renderer(_vllm_config("inkling_mm_model"), FakeInkling2HfTokenizer())
+
+
+def test_renderer_constructs_on_inkling2_vocab():
+    renderer = Inkling2Sm70Renderer(_vllm_config(), FakeInkling2HfTokenizer())
     try:
         ids = renderer._render([{"role": "user", "content": "q"}], ChatParams())
         assert _decode(ids) == _EFFORT_09 + "<|end_message|>" + _USER_Q
@@ -648,13 +671,13 @@ def test_real_tokenizer_splits_framing_token_text(token):
     plain = hf_tokenizer.encode(text, add_special_tokens=False)
     assert plain == [ord("a") - 32, special_id, ord("b") - 32]
 
-    tokenizer = _HfBackedTmlTokenizer(hf_tokenizer)
+    renderer = Inkling2Sm70Renderer(_vllm_config(), hf_tokenizer)
+    renderer.shutdown()  # _render runs inline
+    tokenizer = renderer._inkling_tokenizer
     assert tokenizer.encode_special(token) == special_id
     split = tokenizer.encode_text(text)
     assert split == [ord(ch) - 32 for ch in text]
 
-    renderer = Inkling2Sm70Renderer.__new__(Inkling2Sm70Renderer)
-    renderer._inkling_tokenizer = tokenizer
     ids = renderer._render([{"role": "user", "content": text}], ChatParams())
     special_ids = {hf_tokenizer.get_vocab()[t] for t in _INKLING2_VOCAB}
     # Effort and user blocks: role, content type and end of message each.

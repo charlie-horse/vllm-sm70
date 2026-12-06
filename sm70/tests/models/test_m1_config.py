@@ -674,8 +674,7 @@ def _inkling_tm_prefill_tile_off(name):
 
 
 def _inkling_dspark_off(name):
-    """The Inkling 2 hook refuses a staged DSpark draft and the speculator
-    hook has none; the accepted case is in
+    """The Inkling 2 hook refuses a staged DSpark draft; the accepted case is in
     tests/models/test_m12_inkling2_draft_cpu.py."""
     pytest.importorskip("vllm")
     from vllm_sm70.models.inkling2_sm70 import draft
@@ -685,7 +684,6 @@ def _inkling_dspark_off(name):
         method="dspark", draft_model_config=SimpleNamespace(hf_config=hf_config)
     )
     assert name in draft.speculative_rejection(spec, None)
-    assert draft.speculator_cls(SimpleNamespace(speculative_config=spec)) is None
 
 
 def _inkling_dspark_auto_off(name):
@@ -855,7 +853,8 @@ def _inkling_mixed_graph_off(name):
     comp = cfg.compilation_config
     assert comp.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
     assert comp.cudagraph_capture_sizes is None
-    assert comp.max_cudagraph_capture_size == 4
+    assert comp.max_cudagraph_capture_size is None
+    assert comp.decode_cudagraph_capture_request_sizes == [1, 2, 3, 4]
 
 
 def _inkling_merged_proj(name, on):

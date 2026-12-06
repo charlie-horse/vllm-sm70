@@ -7,7 +7,7 @@ What: the parser registers as "glm47_sm70" (on import, and from
   keeps extraction on even with enable_thinking=False / thinking=False, full
   and streaming. The MODEL_OPENS_CASES give the expected
   reasoning/content. A GLM-4.7 template (prompt opens <think>) still honours
-  the switch. adjust_request keeps special tokens. Upstream v0.33.0 "glm47"
+  the switch. adjust_request keeps special tokens. Upstream "glm47"
   leaks "<think>" into content for the same Flint request.
 The tokenizer is a byte-level BPE built in memory.
 """
@@ -207,7 +207,7 @@ def test_flint_template_keeps_reasoning_whatever_the_switch(kwargs, streaming):
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full", "stream"])
 def test_upstream_glm47_leaks_think_into_content(streaming):
-    """The bug this module fixes (upstream v0.33.0 behaviour, pinned)."""
+    """The bug this module fixes (upstream behaviour, pinned)."""
     kw = {"chat_template_kwargs": {"enable_thinking": False}}
     up = _parser(name="glm47", **kw)
     ours = _parser(**kw)

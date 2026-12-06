@@ -57,9 +57,10 @@ def _cfg(heads, head_size, max_model_len, max_num_seqs=16, spec=SPEC_TOKENS):
             max_num_seqs=max_num_seqs, max_num_batched_tokens=8192
         ),
         speculative_config=SimpleNamespace(
-            num_speculative_tokens=spec, parallel_drafting=False
+            num_speculative_tokens=spec,
+            max_num_new_slots_for_drafting=0,
+            speculator_config=SimpleNamespace(parallel_drafting=False),
         ),
-        use_v2_model_runner=False,
     )
 
 
@@ -73,7 +74,12 @@ def _builders(monkeypatch, heads, head_size, block_size, device, max_model_len):
         triton_attn, "get_num_attention_heads_from_layers", lambda *a: heads[0]
     )
     cfg = _cfg(heads, head_size, max_model_len)
-    spec = SimpleNamespace(block_size=block_size, kv_quant_mode=KVQuantMode.NONE)
+    spec = SimpleNamespace(
+        block_size=block_size,
+        num_kv_heads=heads[1],
+        head_size=head_size,
+        kv_quant_mode=KVQuantMode.NONE,
+    )
     return (
         FlashAttnV100MetadataBuilder(spec, ["l0"], cfg, device),
         triton_attn.TritonAttentionMetadataBuilder(spec, ["l0"], cfg, device),

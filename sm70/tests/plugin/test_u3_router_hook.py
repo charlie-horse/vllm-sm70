@@ -43,7 +43,7 @@ def _fake_runner(runner_mod, calls):
         gate=gate,
         _fse_fuse_gate=False,
         _sequence_parallel_context=contextlib.nullcontext,
-        _maybe_dispatch=lambda h, r: (h, r),
+        _maybe_dispatch=lambda h, r: (h, r, None),
         _apply_quant_method=apply,
         _maybe_combine=lambda shared, h: h,
         _forward_impl=cls._forward_impl,

@@ -17,6 +17,11 @@ defaults:
   run:
     shell: bash
 
+env:
+  # The commit patches/BASE must resolve to (docs/pins.md). Change it only
+  # together with patches/BASE and nix/source.nix, in one PR.
+  BASE_COMMIT: 76491c69304a0da39d7a99d591000285745a0206
+
 jobs:
   patch-series:
     name: Patch series applies on BASE
@@ -74,10 +79,6 @@ jobs:
           echo "VLLM_SRC=$src" >> "$GITHUB_ENV"
 
       - name: Assert BASE tag is the pinned commit
-        env:
-          # The commit patches/BASE must resolve to (docs/pins.md). Change it only
-          # together with patches/BASE and nix/source.nix, in one PR.
-          BASE_COMMIT: 4ba787ec9959e566d3b587a796dff07673324da5
         run: |
           set -euo pipefail
           base=$(cat patches/BASE)
@@ -155,7 +156,9 @@ jobs:
           # CPU torch keeps the runner small; vllm_sm70 unit tests never touch CUDA.
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==${TORCH_VERSION}"
           # The vLLM wheel without its CUDA deps, plus its pure-Python requirements at BASE.
-          python -m pip install --no-deps "vllm==${base#v}"
+          # The per-commit wheel index has every BASE_COMMIT, release candidates included.
+          python -m pip install --no-deps \
+            "https://wheels.vllm.ai/${BASE_COMMIT}/vllm-${base#v}-cp38-abi3-manylinux_2_28_x86_64.whl"
           curl -fsSL "https://raw.githubusercontent.com/vllm-project/vllm/${base}/requirements/common.txt" \
             | grep -vE '^\s*(#|-r|$)' > "$RUNNER_TEMP/vllm-common.txt"
           python -m pip install -r "$RUNNER_TEMP/vllm-common.txt" pytest "pytest-xdist==3.8.0"

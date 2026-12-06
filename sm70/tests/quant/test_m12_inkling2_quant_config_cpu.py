@@ -24,6 +24,7 @@ pytest.importorskip("vllm")
 import torch
 import vllm.model_executor.layers.quantization as me_quant
 import vllm.platforms
+from vllm.config.load import LoadConfig
 from vllm.config.model import ModelConfig
 from vllm.config.vllm import VllmConfig
 from vllm.platforms.interface import DeviceCapability, Platform, PlatformEnum
@@ -99,9 +100,8 @@ def load(monkeypatch):
             monkeypatch.delenv("VLLM_SM70_QUANT", raising=False)
         else:
             monkeypatch.setenv("VLLM_SM70_QUANT", quant_env)
+        # vLLM's own "inkling2" stays in QUANTIZATION_METHODS.
         me_quant._CUSTOMIZED_METHOD_TO_QUANT_CONFIG.pop("inkling2", None)
-        if "inkling2" in me_quant.QUANTIZATION_METHODS:
-            me_quant.QUANTIZATION_METHODS.remove("inkling2")
         from vllm_sm70.models.inkling2_sm70 import quant_config
 
         return importlib.reload(quant_config)
@@ -125,6 +125,7 @@ def _hf_config(path):
 def _detect(quant_cfg, hf_config, user_quant=None):
     stub = SimpleNamespace(
         quantization=user_quant,
+        quantization_config=None,
         model_arch_config=SimpleNamespace(quantization_config=copy.deepcopy(quant_cfg)),
         hf_config=hf_config,
         allow_deprecated_quantization=False,
@@ -206,7 +207,7 @@ def _quant_config(dtype):
         hf_overrides={},
         revision=None,
     )
-    return VllmConfig._get_quantization_config(model_config, None)
+    return VllmConfig._get_quantization_config(model_config, LoadConfig())
 
 
 @pytest.mark.parametrize("cap", [(7, 0), (8, 0)])
@@ -228,12 +229,19 @@ def test_pickle_and_reimport(load):
     qc.register()
 
 
-def test_custom_method_is_probed_before_builtins(load):
-    load()
-    assert "inkling2" in me_quant.QUANTIZATION_METHODS
+def test_inkling2_replaces_vllms_own_class(load):
+    """vLLM's own "inkling2" is probed before "modelopt"; the slot holds the
+    SM70 class."""
     from typing import get_args
 
-    assert "inkling2" not in get_args(me_quant.QuantizationMethods)
+    from vllm.models.inkling2.quant_config import Inkling2QuantConfig
+
+    qc = load()
+    assert "inkling2" in get_args(me_quant.QuantizationMethods)
+    assert me_quant.QUANTIZATION_METHODS.count("inkling2") == 1
+    resolved = me_quant.get_quantization_config("inkling2")
+    assert resolved is qc.Inkling2Sm70QuantConfig
+    assert resolved is not Inkling2QuantConfig
 
 
 def test_register_detects_overwritten_slot(load):
@@ -246,8 +254,13 @@ def test_register_detects_overwritten_slot(load):
 
 
 def test_register_restores_missing_slot(load):
+    """Without the SM70 entry "inkling2" falls back to vLLM's own class;
+    register() puts the SM70 one back."""
+    from vllm.models.inkling2.quant_config import Inkling2QuantConfig
+
     qc = load()
     del me_quant._CUSTOMIZED_METHOD_TO_QUANT_CONFIG["inkling2"]
+    assert me_quant.get_quantization_config("inkling2") is Inkling2QuantConfig
     qc.register()
     assert me_quant.get_quantization_config("inkling2") is qc.Inkling2Sm70QuantConfig
     me_quant.QUANTIZATION_METHODS.remove("inkling2")
@@ -258,11 +271,16 @@ def test_register_restores_missing_slot(load):
 
 
 def test_kill_switch_keeps_upstream(load):
+    """VLLM_SM70_QUANT=0: "inkling2" is vLLM's own class, which claims
+    upstream's architectures only, not the SM70 one."""
+    from vllm.models.inkling2.quant_config import Inkling2QuantConfig
+
     qc = load("0")
     assert not qc.REGISTERED
-    assert "inkling2" not in me_quant.QUANTIZATION_METHODS
     qc.register()  # no-op
+    assert me_quant.get_quantization_config("inkling2") is Inkling2QuantConfig
     hf_config = _hf_config(MINI)
+    hf_config.architectures = [inkling2_sm70.ARCH]
     assert _detect(hf_config.quantization_config, hf_config) == "modelopt_fp4"
 
 

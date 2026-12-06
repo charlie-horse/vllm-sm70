@@ -155,6 +155,7 @@ def test_fused_add_rms_norm_priority_is_vllm_c(
     cc = SimpleNamespace(
         backend="inductor" if inductor else "eager",
         mode=CompilationMode.VLLM_COMPILE if inductor else CompilationMode.NONE,
+        uses_rope_kernel=lambda: False,
     )
     cfg = SimpleNamespace(
         compilation_config=cc,
@@ -169,6 +170,7 @@ def test_fused_add_rms_norm_priority_is_vllm_c(
         assert ours.fused_add_rms_norm == theirs.fused_add_rms_norm
     assert ours.rms_norm == theirs.rms_norm
     assert ours.gelu_and_mul_sparse == theirs.gelu_and_mul_sparse
+    assert ours.rotary_embedding == theirs.rotary_embedding
     if inductor:
         assert theirs.fused_add_rms_norm == ["native"]
 
@@ -186,7 +188,11 @@ def test_fused_add_rms_norm_priority_merges_into_kernel_config(
 
     monkeypatch.setattr(vllm.platforms, "_current_platform", platform_cls())
     monkeypatch.setattr(ar_rms_fusion, "rejection", lambda config, tp: None)
-    cc = SimpleNamespace(backend="inductor", mode=CompilationMode.VLLM_COMPILE)
+    cc = SimpleNamespace(
+        backend="inductor",
+        mode=CompilationMode.VLLM_COMPILE,
+        uses_rope_kernel=lambda: False,
+    )
     cfg = SimpleNamespace(
         compilation_config=cc,
         model_config=SimpleNamespace(architectures=["FlintSm70ForCausalLM"]),
@@ -226,7 +232,11 @@ def test_fused_add_rms_norm_pin_is_logged(platform_cls, monkeypatch, reason, exp
     monkeypatch.setattr(
         _cuda_platform.logger, "info", lambda msg, *a: seen.append(msg % a if a else msg)
     )
-    cc = SimpleNamespace(backend="inductor", mode=CompilationMode.VLLM_COMPILE)
+    cc = SimpleNamespace(
+        backend="inductor",
+        mode=CompilationMode.VLLM_COMPILE,
+        uses_rope_kernel=lambda: False,
+    )
     cfg = SimpleNamespace(
         compilation_config=cc,
         model_config=SimpleNamespace(),

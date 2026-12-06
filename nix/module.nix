@@ -52,8 +52,7 @@ let
     };
 
   # Environment of the Qwen DFlash2 and Inkling 2 entries: Flint's (see
-  # there). The V2 model runner is the separate `v2ModelRunner` field, so a
-  # host that replaces `env` (e.g. to set a kill switch) keeps it.
+  # there).
   qwenEnv = {
     CUDA_DEVICE_ORDER = "PCI_BUS_ID";
     VLLM_SKIP_P2P_CHECK = "0";
@@ -81,8 +80,6 @@ let
       asyncScheduling = true;
       lmcache = true;
       lmcacheChunkSize = 256;
-      # DSpark drafts need the V2 model runner.
-      v2ModelRunner = true;
       env = qwenEnv // { VLLM_USE_BREAKABLE_CUDAGRAPH = "1"; };
       preStart = ''
         python -m vllm_sm70.models.inkling2_sm70.draft ${targetDir} ${draftDir}
@@ -108,7 +105,7 @@ let
     };
 
   # Built-in models (see the `models` option for the fields). The Qwen entries
-  # run async scheduling, the V2 runner and Flash-V100 attention. Each
+  # run async scheduling and Flash-V100 attention. Each
   # built-in field is a mkDefault, so a host overrides one field, e.g.
   #   services.vllm-sm70.models."qwen3.8-27b".asyncScheduling = false;
   builtinModels = {
@@ -177,10 +174,6 @@ let
         asyncScheduling = true;
         # Mamba cache blocks must be >= max-num-seqs.
         maxNumSeqs = 20;
-        # DFlash candidate-head drafts need the V2 model runner ("Model Runner
-        # V1 does not support: DFlash candidate-head drafts"); the wrapper
-        # defaults it to 0 for Flint.
-        v2ModelRunner = true;
         env = qwenEnv;
         args = [
           "--tool-call-parser" "qwen3_coder"
@@ -222,10 +215,6 @@ let
         # drafting request (M=8 rows). More requests fall back to the batched
         # kernels (more total throughput, slower per request).
         maxNumSeqs = 8;
-        # DFlash candidate-head drafts need the V2 model runner ("Model Runner
-        # V1 does not support: DFlash candidate-head drafts"); the wrapper
-        # defaults it to 0 for Flint.
-        v2ModelRunner = true;
         env = qwenEnv;
         args = [
           "--tool-call-parser" "qwen3_coder"
@@ -299,7 +288,7 @@ let
       kv_role = "kv_both";
       kv_load_failure_policy = "recompute";
       kv_connector_extra_config = {
-        "lmcache.mp.host" = "tcp://127.0.0.1";
+        "lmcache.mp.host" = "grpc://127.0.0.1";
         "lmcache.mp.port" = lcfg.port;
       };
     })
@@ -358,9 +347,7 @@ in
     # maxNumBatchedTokens overrides (--max-num-batched-tokens, default 8192);
     # `lmcache` (default true) and its `lmcacheChunkSize`; `package`
     # (the wrapped vllm to run, default this flake's `vllm`); extra service `env`
-    # (a host value replaces the built-in one as a whole); `v2ModelRunner`
-    # (default false: sets VLLM_USE_V2_MODEL_RUNNER=1, kept when `env` is
-    # replaced; an explicit `env` value still wins); `asyncScheduling`
+    # (a host value replaces the built-in one as a whole); `asyncScheduling`
     # (default false); `preStart` (shell commands run as the vllm user before
     # every start, with the model's `package` first on PATH); and
     # model-specific `vllm serve` `args`.
@@ -528,7 +515,6 @@ in
       environment =
         env
         // { HF_HUB_OFFLINE = "1"; }
-        // lib.optionalAttrs (model.v2ModelRunner or false) { VLLM_USE_V2_MODEL_RUNNER = "1"; }
         // tmEnv
         // (model.env or { });
       path = lib.mkIf (model ? preStart) [ package ];

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inkling 2 on SM70: greedy tokens without the full-vocabulary logits.
 
-The model opts in to the V1 hidden-state sampler (vllm_sm70/sample_v1.py,
+The model opts in to the hidden-state sampler (vllm_sm70/sample_hook.py,
 ``supports_sm70_topk_sampler``), so an all-greedy batch the greedy fast path
 admits (vllm_sm70/sample_greedy.py) takes ``get_top_tokens`` in place of
 compute_logits, the logit all-gather and the Sampler. Other batches keep the

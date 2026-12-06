@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Regression check 6: LMCache still stores and serves after 1 h of quiet.
 
-Guards nix/patches/lmcache/0001-mp-worker-heartbeat-from-registration.patch
-(a worker idle past --worker-registration-grace-seconds must not be reaped).
+Guards the LMCache worker heartbeat from readiness (a worker idle past
+--worker-registration-grace-seconds must not be reaped).
 Operator steps: docs/checks.md. Phases: start (after `systemctl restart vllm`;
 wait for registration, record the anchor), finish (wait to anchor + --wait-min,
 send one long prompt twice with a GPU prefix-cache flood in between, judge),
@@ -105,7 +105,7 @@ def prom_sum(samples, base: str, **labels) -> float | None:
 
 
 def vllm_metrics(base_url: str) -> dict:
-    """The vLLM counters this check uses (names verified against v0.33.0)."""
+    """The vLLM counters this check uses (names as patches/BASE exports them)."""
     try:
         text = http("GET", base_url + "/metrics", timeout=30)[1].decode()
     except (OSError, urllib.error.URLError) as e:

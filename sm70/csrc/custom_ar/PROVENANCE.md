@@ -1,7 +1,7 @@
 # csrc/custom_ar: provenance
 
 License: Apache-2.0, copyright contributors to the vLLM project. The kernels
-build against upstream v0.33.0's own `custom_all_reduce.cuh`,
+build against upstream's own (`patches/BASE`) `custom_all_reduce.cuh`,
 `custom_collective_common.cuh` and `type_convert.cuh` (pinned in
 `UPSTREAM_HEADERS.sha256`); no upstream file is patched.
 

@@ -21,7 +21,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_011nZrmTunjuSkk6L8stBVhg
 
 diff --git a/vllm/third_party/flash_linear_attention/ops/fused_recurrent.py b/vllm/third_party/flash_linear_attention/ops/fused_recurrent.py
-index 2f3997e995fe..571ba3d8a77a 100644
+index 6c9c2347c0cd..85fe3fc82aaf 100644
 --- a/vllm/third_party/flash_linear_attention/ops/fused_recurrent.py
 +++ b/vllm/third_party/flash_linear_attention/ops/fused_recurrent.py
 @@ -8,6 +8,8 @@
@@ -62,10 +62,10 @@ index 2f3997e995fe..571ba3d8a77a 100644
      NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
      assert NK == 1, "NK > 1 is not supported yet"
      num_stages = 3
-@@ -451,6 +468,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
-             BV = 4
-         elif initial_state.dtype == torch.float32:
-             BV = 8
+@@ -478,6 +495,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
+         # Tuned on H200: with an FP32 state BV=4 is fastest at every measured shape.
+         # No BF16-state tile wins everywhere on SM90, so BF16 keeps 32.
+         BV = 4
 +    BV = sm70_recurrent_bv(BV, V, B * HV, dev)
      num_stages = 3
      num_warps = 1

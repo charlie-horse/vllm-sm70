@@ -5,7 +5,7 @@ a real engine at TP2.
 Needs two cc 7.0 GPUs with about ``INKLING2_STUB_KV_BYTES`` (default 4 GiB)
 free on each. Each case starts an engine in a fresh process: the Inkling 2
 Mini config.json, dummy weights, fp16, hybrid KV cache manager, prefix
-caching, block size 32, breakable CUDA graphs, on the V1 or the V2 runner.
+caching, block size 32, breakable CUDA graphs.
 The engine-config hook of the real model runs for the stub.
 
     pytest -m gpu sm70/tests/models/test_m12_inkling2_cache_plumbing_gpu.py -s
@@ -47,7 +47,7 @@ def sm70_pair():
         pytest.skip("requires two SM70 GPUs")
 
 
-def _run(tmp_path, runner, **options):
+def _run(tmp_path, **options):
     options = {
         "config": str(MINI),
         "work_dir": str(tmp_path),
@@ -62,7 +62,6 @@ def _run(tmp_path, runner, **options):
         VLLM_USE_BREAKABLE_CUDAGRAPH="1",
         # The stub syncs on the host; a FULL decode graph cannot capture it.
         VLLM_SM70_INKLING_DECODE_GRAPH="0",
-        VLLM_USE_V2_MODEL_RUNNER="1" if runner == "v2" else "0",
     )
     env["PYTHONPATH"] = os.pathsep.join(
         [str(HERE.parents[1]), *filter(None, [env.get("PYTHONPATH")])]
@@ -78,16 +77,13 @@ def _run(tmp_path, runner, **options):
     lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")]
     assert proc.returncode == 0 and lines, proc.stderr[-6000:]
     result = json.loads(lines[-1].removeprefix("RESULT "))
-    print(f"\n{runner} {json.dumps(result)}")
+    print(f"\n{json.dumps(result)}")
     return result
 
 
-@pytest.mark.parametrize("runner", ["v1", "v2"])
 @pytest.mark.parametrize("batched", [512, 2048])
-def test_chunked_prefill_concurrency_and_prefix_hits(
-    sm70_pair, tmp_path, runner, batched
-):
-    result = _run(tmp_path, runner, mode="main", batched_tokens=batched)
+def test_chunked_prefill_concurrency_and_prefix_hits(sm70_pair, tmp_path, batched):
+    result = _run(tmp_path, mode="main", batched_tokens=batched)
     cases = {row["case"]: row for row in result["cases"]}
     assert all(row["ok"] for row in cases.values()), cases
     assert cases["prefix_resume"]["cached_tokens"] > 0
@@ -109,8 +105,7 @@ def test_chunked_prefill_concurrency_and_prefix_hits(
         assert conv_bytes <= CONV_LIMIT
 
 
-@pytest.mark.parametrize("runner", ["v1", "v2"])
-def test_preempted_requests_recompute_their_caches(sm70_pair, tmp_path, runner):
-    result = _run(tmp_path, runner, mode="preempt", batched_tokens=512)
+def test_preempted_requests_recompute_their_caches(sm70_pair, tmp_path):
+    result = _run(tmp_path, mode="preempt", batched_tokens=512)
     assert result["preemptions"] > 0
     assert all(row["ok"] for row in result["cases"]), result["cases"]

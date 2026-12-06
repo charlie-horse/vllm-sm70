@@ -3,11 +3,11 @@
 
 * Identity: on a fake 2-rank vocab split (real ParallelLMHead shards, the
   real LogitsProcessor, a stand-in all-gather), every rank's token equals
-  ``argmax`` over the gathered, trimmed logits, as upstream's
-  ``Sampler.greedy_sample`` returns on CUDA: random logits, exact ties
+  ``argmax`` over the gathered, trimmed logits, as the V2 Sampler returns
+  at temperature 0 (first index on ties): random logits, exact ties
   across and inside ranks, a padded last shard whose padding would
   otherwise win, and the Flint TP2 vocabulary.
-* The hook: all-greedy batches take the greedy route; every case upstream's
+* The hook: all-greedy batches take the greedy route; every case the V2
   Sampler would do more than argmax for returns None; switch=0 (env or
   Sm70Config) restores the upstream path, and with VLLM_SM70_FLINT_SAMPLER=0
   too there is no hook at all.
@@ -27,8 +27,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from vllm_sm70 import sample, sample_greedy, sample_v1
-from vllm_sm70.sample_v1 import GREEDY, TOPK, Sm70HiddenStateSampler
+import _v2_sampler as v2
+from vllm_sm70 import sample, sample_greedy, sample_hook
+from vllm_sm70.sample_hook import TOPK, Sm70HiddenStateSampler
 
 GREEDY_SWITCH = "VLLM_SM70_GREEDY_TOKEN_FASTPATH"
 SAMPLER_SWITCH = "VLLM_SM70_FLINT_SAMPLER"
@@ -43,7 +44,8 @@ def _have(module: str) -> bool:
 
 
 requires_vllm = pytest.mark.skipif(
-    not _have("vllm.v1.outputs"), reason="vLLM Python source not importable"
+    not _have("vllm.v1.worker.gpu.sample.sampler"),
+    reason="vLLM Python source not importable",
 )
 
 
@@ -101,10 +103,10 @@ def _logits_processor(vocab):
 
 def _reference(lp, heads, hidden):
     """Upstream's full path: per-rank GEMM, all-gather along vocab, trim to
-    org_vocab_size, FP32, argmax (Sampler.greedy_sample on CUDA)."""
+    org_vocab_size, FP32, argmax (the V2 Sampler at temperature 0)."""
     parts = [lp._apply_head(h, hidden, None) for h in heads]
     logits = torch.cat(parts, dim=-1)[..., : lp.org_vocab_size]
-    return logits.to(torch.float32).argmax(dim=-1).to(torch.int32)
+    return logits.to(torch.float32).argmax(dim=-1)
 
 
 def _fast_path(monkeypatch, vllm_env, lp, heads, hidden):
@@ -133,7 +135,7 @@ def _fast_path(monkeypatch, vllm_env, lp, heads, hidden):
     for rank, head in enumerate(heads):
         vllm_env(tp_size, rank)
         tokens = sample_greedy.greedy_tokens(lp, head, hidden)
-        assert tokens.dtype == torch.int32
+        assert tokens.dtype == torch.int64
         out.append(tokens)
     return out
 
@@ -276,34 +278,9 @@ def test_device_reject_reason(monkeypatch):
 # ---------------------------------------------------------- the sampler hook
 
 
-def _metadata(rows=1, **overrides):
-    fields = dict(
-        all_random=False,
-        all_greedy=True,
-        max_num_logprobs=None,
-        logprob_token_ids=None,
-        no_penalties=True,
-        allowed_token_ids_mask=None,
-        bad_words_token_ids={},
-        temperature=None,
-        top_k=None,
-        top_p=None,
-        generators={},
-        logitsprocs=SimpleNamespace(argmax_invariant=[], non_argmax_invariant=[]),
-        thinking_budget_state_holder=None,
-        output_token_ids=[],
-    )
-    fields.update(overrides)
-    return SimpleNamespace(**fields)
-
-
 class _Runner:
-    def __init__(self, rows=1):
-        import numpy as np
-
+    def __init__(self):
         self.device = torch.device("cuda", 0)
-        top = np.full(64, 0, dtype=np.int32)
-        self.input_batch = SimpleNamespace(num_reqs=rows, top_k_cpu=top)
 
 
 def _model(opt_in=True):
@@ -313,8 +290,9 @@ def _model(opt_in=True):
     return m
 
 
-def _sched(structured=False):
-    return SimpleNamespace(has_structured_output_requests=structured)
+def _greedy(**kw):
+    """A V2 Sampler whose every slot is greedy (temperature 0)."""
+    return v2.sampler(temperature=0.0, **kw)
 
 
 @pytest.fixture
@@ -326,6 +304,8 @@ def fake_sm70(monkeypatch):
     monkeypatch.setattr(sample, "prepare", lambda device: None)
     monkeypatch.delenv(GREEDY_SWITCH, raising=False)
     monkeypatch.delenv(SAMPLER_SWITCH, raising=False)
+    if _have("vllm.v1.worker.gpu.input_batch"):
+        v2.stub_counts(monkeypatch)
     sample._is_sm70.cache_clear()
     yield
     sample._is_sm70.cache_clear()
@@ -333,11 +313,9 @@ def fake_sm70(monkeypatch):
 
 @pytest.fixture
 def hook(fake_sm70):
-    def make(rows=1, vllm_config=None, **kw):
+    def make(vllm_config=None, **kw):
         h = Sm70HiddenStateSampler(**kw)
-        runner = _Runner(rows)
-        h.prepare(runner, vllm_config)
-        h._test_runner = runner  # keep the weakref alive
+        h.prepare(_Runner(), vllm_config)
         return h
 
     return make
@@ -350,7 +328,7 @@ def greedy_calls(monkeypatch):
 
     def fake(logits_processor, lm_head, hidden):
         calls.append(hidden.shape[0])
-        return torch.arange(hidden.shape[0], dtype=torch.int32) + 7
+        return torch.arange(hidden.shape[0], dtype=torch.int64) + 7
 
     monkeypatch.setattr(sample_greedy, "greedy_tokens", fake)
     return calls
@@ -360,130 +338,96 @@ def greedy_calls(monkeypatch):
 def topk_calls(monkeypatch):
     calls = []
 
-    def fake(logits_processor, lm_head, hidden, metadata, *, vocab_size):
+    def fake(logits_processor, lm_head, hidden, sampler, input_batch, *, vocab_size):
         calls.append(hidden.shape[0])
-        return torch.zeros(hidden.shape[0], dtype=torch.int32)
+        return torch.zeros(hidden.shape[0], dtype=torch.int64)
 
     monkeypatch.setattr(sample, "sample_lm_head_candidates", fake)
     return calls
 
 
-def _try(h, rows=1, model=None, metadata=None, sched=None, spec=None):
+def _try(h, rows=1, model=None, sampler=None, hidden_rows=None):
     return h.try_sample(
         model or _model(),
-        torch.empty(rows, 8, dtype=torch.float16),
-        metadata or _metadata(rows),
-        sched or _sched(),
-        spec,
+        torch.empty(hidden_rows or rows, 8, dtype=torch.float16),
+        v2.input_batch(rows),
+        sampler if sampler is not None else _greedy(),
     )
 
 
 @requires_vllm
-@pytest.mark.parametrize("rows", [1, 2, 8, 20])
+@pytest.mark.parametrize("rows", [1, 2, 3])
 def test_all_greedy_batch_takes_the_fast_path(hook, greedy_calls, topk_calls, rows):
-    from vllm.v1.outputs import SamplerOutput
+    from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
-    out = _try(hook(rows=rows), rows=rows)
+    out = _try(hook(), rows=rows)
     assert isinstance(out, SamplerOutput)
-    assert out.logprobs_tensors is None
-    assert out.sampled_token_ids.dtype == torch.int32
+    assert out.logprobs_tensors is None and out.num_nans is None
+    assert out.sampled_token_ids.dtype == torch.int64
     assert out.sampled_token_ids.shape == (rows, 1)
     assert out.sampled_token_ids[:, 0].tolist() == [7 + i for i in range(rows)]
+    assert out.num_sampled.tolist() == [1] * rows
     assert greedy_calls == [rows] and topk_calls == []
 
 
 @requires_vllm
-def test_inactive_processors_and_argmax_invariant_ones_are_admitted(
-    hook, greedy_calls
-):
-    # min-p / top-k / top-p cannot change a greedy token; empty min-tokens
-    # and logit-bias processors do nothing.
-    procs = SimpleNamespace(
-        argmax_invariant=[object()],
-        non_argmax_invariant=[SimpleNamespace(min_toks={}), SimpleNamespace(biases={})],
-    )
-    assert _try(hook(), metadata=_metadata(logitsprocs=procs)) is not None
+def test_argmax_invariant_params_are_admitted(hook, greedy_calls):
+    # min-p / top-k / top-p cannot change a greedy token; idle built-in
+    # stages do nothing.
+    s = _greedy(top_k=5, top_p=0.5, min_p=0.3)
+    assert _try(hook(), sampler=s) is not None
     assert greedy_calls == [1]
 
 
 @requires_vllm
 def test_random_batches_still_go_to_k16(hook, greedy_calls, topk_calls):
-    meta = _metadata(
-        all_random=True,
-        all_greedy=False,
-        temperature=torch.ones(1),
-        top_k=torch.full((1,), 20, dtype=torch.int32),
-        top_p=torch.full((1,), 0.95),
-    )
     h = hook()
-    h._test_runner.input_batch.top_k_cpu[0] = 20
-    assert h.route(meta) == TOPK
-    assert _try(h, metadata=meta) is not None
+    s = v2.sampler()
+    assert h.route(s, v2.input_batch(1).idx_mapping_np) == TOPK
+    assert _try(h, sampler=s) is not None
     assert greedy_calls == [] and topk_calls == [1]
 
 
-def _thinking(active):
-    return SimpleNamespace(has_tracked_requests=lambda: active)
+@requires_vllm
+def test_one_random_row_sends_the_batch_to_k16(hook, greedy_calls):
+    s = _greedy()
+    s.sampling_states.temperature.np[v2.ROW_SLOTS[1]] = 1.0
+    assert hook().route(s, v2.input_batch(2).idx_mapping_np) == TOPK
+
+
+def _custom_processor():
+    return _greedy(procs=[*v2.processors(), object()], needs_processing=True)
 
 
 NONE_CASES = {
-    "model_not_opted_in": dict(model=_model(opt_in=False)),
-    "spec_decode": dict(spec=object()),
-    "structured_output": dict(sched=_sched(structured=True)),
-    "thinking_budget": dict(
-        metadata=_metadata(thinking_budget_state_holder=_thinking(True))
-    ),
-    "min_tokens_active": dict(
-        metadata=_metadata(
-            logitsprocs=SimpleNamespace(
-                argmax_invariant=[],
-                non_argmax_invariant=[
-                    SimpleNamespace(min_toks={0: (3, [], set(), False)})
-                ],
-            )
-        )
-    ),
-    "logit_bias_active": dict(
-        metadata=_metadata(
-            logitsprocs=SimpleNamespace(
-                argmax_invariant=[],
-                non_argmax_invariant=[SimpleNamespace(biases={0: {5: 1.0}})],
-            )
-        )
-    ),
-    "custom_logits_processor": dict(
-        metadata=_metadata(
-            logitsprocs=SimpleNamespace(
-                argmax_invariant=[], non_argmax_invariant=[object()]
-            )
-        )
-    ),
-    "logprobs": dict(metadata=_metadata(max_num_logprobs=1)),
-    "logprob_token_ids": dict(metadata=_metadata(logprob_token_ids={0: [1]})),
-    "penalties": dict(metadata=_metadata(no_penalties=False)),
-    "allowed_token_ids": dict(metadata=_metadata(allowed_token_ids_mask=object())),
-    "bad_words": dict(metadata=_metadata(bad_words_token_ids={0: [[1]]})),
-    "lm_head_added_vocab": dict(
+    "model_not_opted_in": lambda: dict(model=_model(opt_in=False)),
+    # Any logits processing (bias, penalties, bad words, min-tokens, custom
+    # processors, thinking budget) marks the slot in needs_logits_processing.
+    "logits_processing": lambda: dict(sampler=_greedy(needs_processing=True)),
+    "custom_logits_processor": lambda: dict(sampler=_custom_processor()),
+    "logprobs": lambda: dict(sampler=_greedy(logprobs=True)),
+    "nans": lambda: dict(sampler=_greedy(compute_nans=True)),
+    "sampling_mask": lambda: dict(sampler=_greedy(return_sampling_mask=True)),
+    "trace_replay": lambda: dict(sampler=_greedy(trace_replay_state=object())),
+    "lm_head_added_vocab": lambda: dict(
         model=SimpleNamespace(
             supports_sm70_topk_sampler=True,
             lm_head=_head(num_added_embeddings=8),
             logits_processor=_lp(),
         )
     ),
+    "hidden_rows_differ": lambda: dict(rows=1, hidden_rows=2),
 }
 
 
+@requires_vllm
 @pytest.mark.parametrize("case", sorted(NONE_CASES))
 def test_upstream_path_cases(hook, greedy_calls, topk_calls, case):
-    assert _try(hook(), **NONE_CASES[case]) is None
+    assert _try(hook(), **NONE_CASES[case]()) is None
     assert greedy_calls == [] and topk_calls == []
 
 
-def test_hidden_rows_must_match_batch(hook, greedy_calls):
-    assert _try(hook(rows=1), rows=2, metadata=_metadata(1)) is None
-    assert greedy_calls == []
-
-
+@requires_vllm
 def test_capture_returns_none(hook, greedy_calls, monkeypatch):
     h = hook()
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
@@ -491,6 +435,7 @@ def test_capture_returns_none(hook, greedy_calls, monkeypatch):
     assert greedy_calls == []
 
 
+@requires_vllm
 def test_non_sm70_returns_none(hook, greedy_calls, monkeypatch):
     h = hook()
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (7, 5))
@@ -499,11 +444,8 @@ def test_non_sm70_returns_none(hook, greedy_calls, monkeypatch):
 
 
 @requires_vllm
-def test_fp64_gumbel_does_not_matter_for_greedy(hook, greedy_calls):
-    h = hook(
-        vllm_config=SimpleNamespace(model_config=SimpleNamespace(use_fp64_gumbel=True))
-    )
-    assert _try(h) is not None
+def test_fused_sampler_does_not_matter_for_greedy(hook, greedy_calls):
+    assert _try(hook(), sampler=_greedy(use_flashinfer=True)) is not None
     assert greedy_calls == [1]
 
 
@@ -514,36 +456,36 @@ def test_missing_k16_ops_do_not_matter_for_greedy(hook, greedy_calls, monkeypatc
     assert _try(h) is not None
 
 
+@requires_vllm
 def test_rejections_are_logged_once_per_route(hook, monkeypatch):
     lines = []
     monkeypatch.setattr(
-        sample_v1.logger, "info", lambda msg, *args: lines.append(msg % args)
+        sample_hook.logger, "info", lambda msg, *args: lines.append(msg % args)
     )
     h = hook()
     for _ in range(3):
-        _try(h, metadata=_metadata(max_num_logprobs=1))
+        _try(h, sampler=_greedy(logprobs=True))
     assert lines == ["SM70 greedy top-1 fast path rejected: logprobs"]
 
 
+@requires_vllm
 @pytest.mark.parametrize(
     "want,kw",
     [
-        ("spec_decode", dict(spec_decode_metadata=object())),
-        ("logprobs", dict(sampling_metadata=_metadata(max_num_logprobs=0))),
-        ("penalties", dict(sampling_metadata=_metadata(no_penalties=False))),
-        ("model", dict(model=_model(opt_in=False))),
-        (None, {}),
+        ("logprobs", lambda: dict(sampler=_greedy(logprobs=True))),
+        ("logits_processor", lambda: dict(sampler=_greedy(needs_processing=True))),
+        ("model", lambda: dict(model=_model(opt_in=False))),
+        (None, lambda: {}),
     ],
 )
 def test_reject_reasons_name_each_case(hook, want, kw):
     args = dict(
         model=_model(),
         sample_hidden_states=torch.empty(1, 8, dtype=torch.float16),
-        sampling_metadata=_metadata(),
-        scheduler_output=_sched(),
-        spec_decode_metadata=None,
+        input_batch=v2.input_batch(1),
+        sampler=_greedy(),
     )
-    args.update(kw)
+    args.update(kw())
     assert hook().reject_reason(**args) == want
 
 
@@ -560,24 +502,25 @@ def test_hook_end_to_end_equals_compute_logits_argmax(fake_sm70, vllm_env):
     )
     hidden = torch.randn(3, 16, generator=g)
     h = Sm70HiddenStateSampler()
-    runner = _Runner(3)
-    h.prepare(runner, None)
-    out = h.try_sample(model, hidden, _metadata(3), _sched(), None)
-    want = lp(head, hidden).argmax(dim=-1).to(torch.int32)
+    h.prepare(_Runner(), None)
+    out = h.try_sample(model, hidden, v2.input_batch(3), _greedy())
+    want = lp(head, hidden).argmax(dim=-1)
     assert torch.equal(out.sampled_token_ids[:, 0], want)
 
 
 # --------------------------------------------------- switch = 0 / Sm70Config
 
 
+@requires_vllm
 def test_switch_zero_restores_the_upstream_path(hook, greedy_calls, monkeypatch):
     monkeypatch.setenv(GREEDY_SWITCH, "0")
     h = hook()
     assert not h.greedy_enabled
     # The all-greedy batch now goes to the top-k sampler route, which rejects
     # it (temperature 0) -> None: compute_logits + the upstream Sampler.
-    assert h.route(_metadata()) == TOPK
-    assert h.reject_reason(_model(), torch.empty(1, 8), _metadata(), _sched(), None)
+    batch = v2.input_batch(1)
+    assert h.route(_greedy(), batch.idx_mapping_np) == TOPK
+    assert h.reject_reason(_model(), torch.empty(1, 8), batch, _greedy())
     assert _try(h) is None
     assert greedy_calls == []
 
@@ -588,6 +531,7 @@ def test_non_zero_values_keep_it_on(hook, monkeypatch):
         assert hook().greedy_enabled
 
 
+@requires_vllm
 def test_sm70_config_can_turn_it_off(hook, greedy_calls):
     from vllm_sm70.config import clear_cache
 
@@ -598,25 +542,27 @@ def test_sm70_config_can_turn_it_off(hook, greedy_calls):
         model_config=None,
     )
     h = hook(vllm_config=vc)
-    assert not h.greedy_enabled and h.route(_metadata()) == TOPK
+    assert not h.greedy_enabled
+    assert h.route(_greedy(), v2.input_batch(1).idx_mapping_np) == TOPK
     assert _try(h) is None and greedy_calls == []
     clear_cache()
 
 
+@requires_vllm
 def test_constructor_flag_off_stays_off(hook, greedy_calls):
     h = hook(greedy=False)
     assert not h.greedy_enabled
     assert _try(h) is None and greedy_calls == []
 
 
+@requires_vllm
 def test_k16_off_greedy_on_has_no_topk_route(hook, greedy_calls, topk_calls):
     h = hook(topk=False)
-    random = _metadata(all_greedy=False, all_random=True)
-    assert h.route(random) is None
-    assert h.reject_reason(_model(), torch.empty(1, 8), random, _sched(), None) == (
-        "disabled"
-    )
-    assert _try(h, metadata=random) is None and topk_calls == []
+    random = v2.sampler()
+    batch = v2.input_batch(1)
+    assert h.route(random, batch.idx_mapping_np) is None
+    assert h.reject_reason(_model(), torch.empty(1, 8), batch, random) == "disabled"
+    assert _try(h, sampler=random) is None and topk_calls == []
 
 
 def test_registered_in_sampler_section_and_sm70_config():
@@ -679,7 +625,7 @@ def test_kernel_warmup_prepares_when_either_is_on(
             monkeypatch.setenv(name, value)
     seen = []
     monkeypatch.setattr(warmup, "run", lambda worker: None)
-    monkeypatch.setattr(sample_v1, "prepare_worker", seen.append)
+    monkeypatch.setattr(sample_hook, "prepare_worker", seen.append)
     worker = SimpleNamespace()
     assert platform_cls.kernel_warmup(worker) is None
     assert seen == ([worker] if prepared else [])

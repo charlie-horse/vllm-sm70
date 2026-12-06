@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 02:16:00 +0000
+Subject: [PATCH] platform: add a V2 hidden-state sampler hook before
+ compute_logits
+
+What: Adds Platform.get_hidden_state_sampler() (default None). Before
+  compute_sample_logits, the V2 GPUModelRunner.sample asks its
+  try_sample(model, sample_hidden_states, input_batch, sampler) for a
+  SamplerOutput; if one comes back, it is the step's output and logits
+  are never built. None keeps compute_logits and the upstream Sampler.
+  Spec decode, structured output, masked-token and batch-sharded batches
+  never reach the hook.
+Why: Out-of-tree platforms (the vllm-sm70 plugin) need to sample from TP-
+  local top-k candidates or a vocab-parallel argmax without a full-vocab
+  lm_head; logits are built at vllm/v1/worker/gpu/model_runner.py:1766
+  and consumed by the Sampler at :1790.
+Upstream-files: vllm/platforms/interface.py, vllm/v1/worker/gpu/model_runner.py
+Kill-switch: hook returns None -> upstream (no plugin, or VLLM_SM70_FLINT_SAMPLER=0
+  and VLLM_SM70_GREEDY_TOKEN_FASTPATH=0)
+Tests: sm70/tests/plugin/test_u4_sampler_hook.py
+Upstream-status: candidate
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_011nZrmUM9j4zhrTEedy83vA
+
+diff --git a/vllm/platforms/interface.py b/vllm/platforms/interface.py
+index d7ee9b471d6d..e73f4a7ef1d7 100644
+--- a/vllm/platforms/interface.py
++++ b/vllm/platforms/interface.py
+@@ -1330,6 +1330,16 @@ class Platform:
+         shared expert gates, or EP/sequence-parallel dispatch."""
+         return None
+ 
++    @classmethod
++    def get_hidden_state_sampler(cls) -> Any:
++        """Return a V2-runner sampler that can skip compute_logits, or None.
++
++        Its try_sample(model, sample_hidden_states, input_batch, sampler)
++        returns a SamplerOutput, or None for compute_logits + the upstream
++        Sampler. The runner never calls it for spec decode, structured output
++        or masked-token batches, nor under batch-sharded sampling."""
++        return None
++
+     @classmethod
+     def get_punica_wrapper(cls) -> str:
+         """Return the punica wrapper for current platform."""
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 8b3678ccf273..1570ec72018c 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -360,6 +360,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         # Samplers and decode_query_len created in load_model() after
+         # model_state exists (num_new_sampled_tokens_per_step from ModelState).
+         self.sampler: Sampler | None = None
++        self.hidden_state_sampler = current_platform.get_hidden_state_sampler()
+         self.rejection_sampler: RejectionSampler | None = None
+         self.batch_sharder: BatchSharder | None = None
+         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
+@@ -1763,6 +1764,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             logits = logits[:, : self.vocab_size]
+         else:
+             sample_hidden_states = hidden_states[input_batch.logits_indices]
++            if (
++                self.hidden_state_sampler is not None
++                and grammar_output is None
++                and self.masked_token_ids is None
++                and input_batch.num_draft_tokens == 0
++            ):
++                platform_output = self.hidden_state_sampler.try_sample(
++                    self.model, sample_hidden_states, input_batch, self.sampler
++                )
++                if platform_output is not None:
++                    return (
++                        platform_output,
++                        platform_output.num_sampled,
++                        platform_output.num_rejected,
++                    )
+             logits = self.model_state.compute_sample_logits(sample_hidden_states)
+ 
+         if self.masked_token_ids is not None:
