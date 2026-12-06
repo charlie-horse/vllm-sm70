@@ -652,6 +652,10 @@ def run_scenarios(options: dict[str, Any]) -> dict[str, Any]:
     model_dir.mkdir(parents=True, exist_ok=True)
     config = json.loads(pathlib.Path(options["config"]).read_text())
     (model_dir / "config.json").write_text(json.dumps(config))
+    # vLLM reads the "inkling2" quant config from hf_quant_config.json.
+    quant_file = pathlib.Path(options["config"]).with_name("hf_quant_config.json")
+    if quant_file.exists():
+        (model_dir / quant_file.name).write_text(quant_file.read_text())
     _add_import_path(str(pathlib.Path(__file__).resolve().parent))
     if options.get("cpu"):
         # The CPU runner shares the GPU runner's Triton input kernels.
