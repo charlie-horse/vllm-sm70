@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4 GGUF loading through vllm-gguf-plugin: adapter.py, mapping.py, ngram_q51.py."""
+"""Qwen4 GGUF loading through vllm-gguf-plugin: adapter.py, mapping.py,
+ngram_q51.py, plugin_compat.py."""
 
 from __future__ import annotations
 
@@ -7,8 +8,8 @@ import importlib.util
 
 
 def register() -> bool:
-    """Put Qwen4GGUFAdapter first in the plugin's adapter registry and make
-    Qwen4GGUFConfigParser the "gguf" config parser.
+    """Put Qwen4GGUFAdapter first in the plugin's adapter registry, make
+    Qwen4GGUFConfigParser the "gguf" config parser and apply plugin_compat.
 
     Returns False, changing nothing, when VLLM_SM70_QWEN4_GGUF=0 or the
     plugin is not installed. Idempotent.
@@ -25,11 +26,13 @@ def register() -> bool:
     )
     from vllm_gguf_plugin import weights_adapter
 
+    from vllm_sm70.models.qwen4_gguf import plugin_compat
     from vllm_sm70.models.qwen4_gguf.adapter import (
         Qwen4GGUFAdapter,
         Qwen4GGUFConfigParser,
     )
 
+    plugin_compat.patch()
     registry = weights_adapter._ADAPTER_REGISTRY
     if Qwen4GGUFAdapter not in registry:
         registry.insert(0, Qwen4GGUFAdapter)

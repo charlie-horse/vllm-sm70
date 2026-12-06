@@ -387,6 +387,58 @@ def test_out_proj_route(files):
     assert mapping.output_is_float(rule, Q.Q8_0, d) == (not out.quantized)
 
 
+def test_unquantized_modules_are_weight_owners(files):
+    """A parent of a float parameter (linear_attn for A_log) is not listed:
+    the plugin would then build every linear under it unquantized."""
+    pytest.importorskip("vllm_gguf_plugin")
+    from vllm_sm70.models.qwen4_gguf import adapter
+
+    d, _, _, paths = files
+    names = adapter.unquantized_modules(paths, d)
+    assert f"{LM}.layers.0.linear_attn.A_log" not in names
+    assert not [n for n in names if n.endswith(".linear_attn")], names
+    assert f"{LM}.layers.0.linear_attn.norm" in names
+
+
+def test_embed_tokens_comes_out_float(files):
+    """vLLM's Qwen4 embed_tokens has no quant method, so it takes floats."""
+    d, _, _, paths = files
+    got = dict(mapping.to_hf(mapping.read_gguf(paths), d))
+    assert not got[f"{LM}.embed_tokens.weight"].quantized
+
+
+def test_weight_type_loader_takes_tuple_shard_ids(monkeypatch):
+    """A tuple shard id stores the GGUF type once per shard and records the
+    shards on the layer; other ids go to the plugin's own loader."""
+    pytest.importorskip("vllm_gguf_plugin")
+    from vllm_gguf_plugin.quantization import linear, params
+
+    from vllm_sm70.models.qwen4_gguf import plugin_compat
+
+    calls = []
+    plain = lambda layer, fallback=None: lambda p, w, s=None: calls.append(("plain", s))
+    for module in (params, linear):
+        monkeypatch.setattr(module, "_resolve_gguf_weight_type_loader", plain)
+    plugin_compat.patch()
+    plugin_compat.patch()
+    layer = types.SimpleNamespace(
+        validate_shard_id=lambda s, p: calls.append(("ok", s))
+    )
+    param = types.SimpleNamespace(
+        _store=lambda w, shard_id: calls.append(("store", shard_id))
+    )
+    load = linear._resolve_gguf_weight_type_loader(layer)
+    load(param, torch.tensor(13), (0, 1, 2))
+    load(param, torch.tensor(13), 3)
+    assert calls == [
+        ("ok", (0, 1, 2)),
+        ("store", 0),
+        ("store", 1),
+        ("store", 2),
+        ("plain", 3),
+    ]
+
+
 def test_every_rule_names_vllm_params():
     for rule in mapping.RULES:
         assert len(rule.hf) == len(rule.vllm), rule

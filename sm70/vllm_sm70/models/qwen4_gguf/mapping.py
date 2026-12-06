@@ -155,8 +155,12 @@ _FFN = [
 ]
 
 RULES: tuple[Rule, ...] = (
-    _keep(
-        "token_embd.weight", f"{_LM}.embed_tokens.weight", f"{_VL}.embed_tokens.weight"
+    # vLLM builds embed_tokens without the quant config: hand it floats.
+    _r(
+        "token_embd.weight",
+        f"{_LM}.embed_tokens.weight",
+        "dequant",
+        f"{_VL}.embed_tokens.weight",
     ),
     _keep("output.weight", "lm_head.weight", "language_model.lm_head.weight"),
     _r(

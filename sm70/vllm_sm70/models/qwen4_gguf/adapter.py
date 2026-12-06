@@ -63,6 +63,28 @@ def plugin_format(
             yield name, t.data
 
 
+def unquantized_modules(files: list[str], dims: mapping.Dims) -> list[str]:
+    """HF module names that vLLM must build unquantized.
+
+    Only modules that own a float `.weight`. The plugin matches these names
+    as substrings of layer prefixes, so a parameter held directly by a
+    parent (linear_attn.A_log) must not put the parent on the list.
+    """
+    out: set[str] = set()
+    for path in files:
+        for t in gguf.GGUFReader(path, "c").tensors:
+            hit = mapping.find_rule(t.name)
+            if hit is None or not hit[0].hf:
+                continue
+            rule, _, bid = hit
+            if mapping.output_is_float(rule, t.tensor_type, dims):
+                for h in rule.hf:
+                    name = mapping.fill(h, bid, dims, 0)
+                    if name.endswith(".weight"):
+                        out.add(name.removesuffix(".weight"))
+    return sorted(out)
+
+
 class Qwen4GGUFAdapter(GGUFWeightsAdapter):
     """Adapter for Qwen4 GGUF files; see the module docstring."""
 
@@ -78,19 +100,7 @@ class Qwen4GGUFAdapter(GGUFWeightsAdapter):
         return files + ([mmproj] if mmproj else [])
 
     def unquantized_modules(self, files: list[str]) -> list[str]:
-        """HF module names that vLLM must build unquantized."""
-        dims = mapping.Dims.from_config(self.config)
-        out: set[str] = set()
-        for path in files:
-            for t in gguf.GGUFReader(path, "c").tensors:
-                hit = mapping.find_rule(t.name)
-                if hit is None or not hit[0].hf:
-                    continue
-                rule, _, bid = hit
-                if mapping.output_is_float(rule, t.tensor_type, dims):
-                    for h in rule.hf:
-                        out.add(mapping.fill(h, bid, dims, 0).rsplit(".", 1)[0])
-        return sorted(out)
+        return unquantized_modules(files, mapping.Dims.from_config(self.config))
 
     def prepare_loading(
         self, model_path: str, model_config: ModelConfig
