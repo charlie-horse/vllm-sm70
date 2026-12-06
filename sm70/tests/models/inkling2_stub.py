@@ -493,7 +493,8 @@ class _Probe:
                     "spec": type(spec).__name__,
                     "layers": len(group.layer_names),
                     "block_size": int(group.block_size),
-                    "page_bytes": int(group.page_size_bytes),
+                    # One layer's page; the group's page_size_bytes sums its layers.
+                    "page_bytes": int(spec.page_size_bytes),
                     "window": getattr(group.manager_config.params, "sliding_window", None),
                     "peak": 0,
                 }

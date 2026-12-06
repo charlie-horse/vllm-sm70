@@ -239,6 +239,32 @@ def test_per_request_caps(
     assert round(total[1024] / 1e9, 2) == sliding_gb
 
 
+def test_the_stub_probe_reports_conv_bytes_per_layer():
+    """The GPU cache-plumbing test's conv bound at B = 2048: its stub's probe
+    reports one layer's page, so peak x page x layers is per request."""
+    import pathlib
+
+    spec_path = pathlib.Path(__file__).parents[1] / "models" / "inkling2_stub.py"
+    spec = importlib.util.spec_from_file_location("_inkling2_stub_probe", spec_path)
+    stub = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stub)
+    batched = 2048
+    _, _, groups = _plan(32, LAYER_OUTER)
+    pool = SimpleNamespace(null_block=SimpleNamespace(block_id=0), num_gpu_blocks=1)
+    scheduler = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(block_pool=pool),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+        schedule=None,
+        _preempt_request=None,
+    )
+    report = stub._Probe(scheduler).report(batched)
+    conv = [g for g in report["groups"] if g["window"] == 4]
+    assert len(conv) == 6 and all(g["page_bytes"] == PAGE for g in conv)
+    conv_bytes = sum(g["cap"] * g["page_bytes"] * g["layers"] for g in conv)
+    assert round(conv_bytes / 1e9, 2) == 1.62
+    assert conv_bytes <= 2_000_000_000  # CONV_LIMIT of the GPU test
+
+
 @pytest.mark.parametrize(
     "tokens, gb", [(100_000, 1.64), (262_144, 4.29), (1_048_576, 17.18)]
 )
