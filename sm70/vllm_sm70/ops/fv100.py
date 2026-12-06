@@ -170,7 +170,7 @@ def check_kv_cache_views(
 def split_lbnhc_kv_cache(
     kv_cache: torch.Tensor, head_size: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """K and V views of an upstream v0.33.0 per-layer KV cache.
+    """K and V views of an upstream per-layer KV cache.
 
     `kv_cache` is the logical (num_blocks, H_kv, block_size, 2 * head_size)
     tensor upstream TritonAttention receives.

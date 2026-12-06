@@ -9,7 +9,7 @@
   2 x ``max_num_batched_tokens``; VLLM_SM70_INKLING_ASYNC_SCHED=0 turns it off.
 * Sets the DSpark batch-size schedule (spec_policy.py).
 * CUDA graphs: an unset mode becomes FULL_DECODE_ONLY; FULL mixed batches are
-  refused; capture sizes are capped at q x ``DECODE_GRAPH_MAX_BATCH``. With
+  refused; decode graphs hold at most ``DECODE_GRAPH_MAX_BATCH`` requests. With
   breakable graphs, an unset mode becomes FULL_AND_PIECEWISE instead and
   ``mixed_capture_sizes`` are added (VLLM_SM70_INKLING_MIXED_GRAPH=0: off).
 * Copies ``max_image_encoder_tokens`` onto ``hf_config``; sets the TurboMind
@@ -67,11 +67,10 @@ def _log_routes_once(
 
 
 def _schedule_capture_sizes(schedule: Any, query_len: int, max_reqs: int) -> list[int]:
-    """Capture sizes under a dynamic speculative-decoding `schedule`: q x n
-    for each q it gives and n up to the most requests (<= `max_reqs`) it
-    gives q, and the draft's `query_len` x n up to the most requests of a
-    drafting step (v0.33's managers round a size up to a multiple of q, UP
-    v1/worker/gpu/cudagraph_utils.py)."""
+    """Token capture sizes under a dynamic speculative-decoding `schedule`:
+    q x n for each q it gives and n up to the most requests (<= `max_reqs`)
+    it gives q, and the draft's `query_len` x n up to the most requests of a
+    drafting step."""
     from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
     lookup = build_dynamic_sd_schedule_lookup(schedule, max_reqs, query_len - 1)
@@ -82,18 +81,47 @@ def _schedule_capture_sizes(schedule: Any, query_len: int, max_reqs: int) -> lis
     return sorted(sizes)
 
 
+def _draft_wider_than_target(schedule: Any, query_len: int, max_reqs: int) -> bool:
+    """Whether a drafting step of `schedule` (a block of `query_len` tokens
+    per request) holds more tokens than its widest target decode step. vLLM
+    caps every decode graph, the draft's too, at the widest target one (UP
+    vllm/config/compilation.py decode_cudagraph_capture_max_tokens); only the
+    deprecated token sizes record the draft's sizes as well."""
+    from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+
+    lookup = build_dynamic_sd_schedule_lookup(schedule, max_reqs, query_len - 1)
+    target = max(((1 + n) * reqs for reqs, n in enumerate(lookup)), default=0)
+    drafting = max((reqs for reqs, n in enumerate(lookup) if reqs and n), default=0)
+    return query_len * drafting > target
+
+
 def _cap_decode_graph_batch(
     compilation_config: Any,
     scheduler_config: Any,
     query_len: int = 1,
     schedule: Any = None,
 ) -> None:
-    """max_cudagraph_capture_size = `query_len` tokens per request times
-    min(DECODE_GRAPH_MAX_BATCH, max_num_seqs) requests unless the capture
-    sizes or their maximum are set; set ones above `query_len` x
-    DECODE_GRAPH_MAX_BATCH raise ValueError. With a dynamic
-    speculative-decoding `schedule` the capture sizes are
-    ``_schedule_capture_sizes`` up to that many requests instead."""
+    """FULL decode graphs of 1 to min(DECODE_GRAPH_MAX_BATCH, max_num_seqs)
+    requests (decode_cudagraph_capture_request_sizes), unless decode request
+    sizes, their maximum or the deprecated token sizes are set; set ones
+    above DECODE_GRAPH_MAX_BATCH requests raise ValueError. vLLM caps each
+    query length of a dynamic speculative-decoding `schedule` at the most
+    requests it runs at. A schedule whose drafting steps outgrow its target
+    steps takes the deprecated ``_schedule_capture_sizes`` instead."""
+    requests = getattr(compilation_config, "decode_cudagraph_capture_request_sizes", None)
+    max_requests = getattr(
+        compilation_config, "max_decode_cudagraph_capture_requests", None
+    )
+    if requests is not None or max_requests is not None:
+        largest = max([*(requests or ()), max_requests or 0])
+        if largest > DECODE_GRAPH_MAX_BATCH:
+            raise ValueError(
+                f"{ARCH} captures FULL decode graphs of at most "
+                f"{DECODE_GRAPH_MAX_BATCH} requests, got {largest}; lower "
+                "-cc.decode_cudagraph_capture_request_sizes or "
+                "-cc.max_decode_cudagraph_capture_requests."
+            )
+        return
     sizes = getattr(compilation_config, "cudagraph_capture_sizes", None)
     largest = getattr(compilation_config, "max_cudagraph_capture_size", None)
     if sizes:
@@ -111,12 +139,14 @@ def _cap_decode_graph_batch(
     max_num_seqs = getattr(scheduler_config, "max_num_seqs", None)
     if isinstance(max_num_seqs, int) and max_num_seqs > 0:
         cap = min(cap, max_num_seqs)
-    if not schedule:
-        compilation_config.max_cudagraph_capture_size = cap * query_len
+    if schedule and _draft_wider_than_target(schedule, query_len, cap):
+        sizes = _schedule_capture_sizes(schedule, query_len, cap)
+        compilation_config.cudagraph_capture_sizes = sizes
+        compilation_config.max_cudagraph_capture_size = sizes[-1]
         return
-    sizes = _schedule_capture_sizes(schedule, query_len, cap)
-    compilation_config.cudagraph_capture_sizes = sizes
-    compilation_config.max_cudagraph_capture_size = sizes[-1]
+    compilation_config.decode_cudagraph_capture_request_sizes = list(
+        range(1, cap + 1)
+    )
 
 
 def decode_capture_cap(sizes: Any, query_len: int) -> int:
@@ -140,19 +170,38 @@ def mixed_capture_sizes(query_len: int, max_num_batched_tokens: int) -> list[int
 
 
 def _add_mixed_sizes(compilation_config: Any, scheduler_config: Any, q: int) -> None:
-    """Adds ``mixed_capture_sizes`` to the capture sizes (decode sizes kept)."""
+    """Adds ``mixed_capture_sizes`` for the PIECEWISE graphs of mixed batches:
+    to the deprecated token sizes when those are set, otherwise as
+    prefill_cudagraph_capture_token_sizes, with the small sizes up to the
+    widest decode graph, unless prefill sizes or their maximum are set."""
     tokens = getattr(scheduler_config, "max_num_batched_tokens", None)
     if not isinstance(tokens, int) or tokens <= 0:
         return
+    mixed = mixed_capture_sizes(q, tokens)
     decode = getattr(compilation_config, "cudagraph_capture_sizes", None) or []
     largest = getattr(compilation_config, "max_cudagraph_capture_size", None)
-    if not decode and largest:
-        # Upstream's default ladder below the decode cap.
-        decode = {1, 2, 4, largest, *range(8, largest + 1, 8)} - {0}
-        decode = {s for s in decode if s <= largest}
-    sizes = sorted({*decode, *mixed_capture_sizes(q, tokens)})
-    compilation_config.cudagraph_capture_sizes = sizes
-    compilation_config.max_cudagraph_capture_size = sizes[-1]
+    if decode or largest:
+        if not decode:
+            # Upstream's default ladder below the decode cap.
+            decode = {1, 2, 4, largest, *range(8, largest + 1, 8)}
+            decode = {s for s in decode if s <= largest}
+        sizes = sorted({*decode, *mixed})
+        compilation_config.cudagraph_capture_sizes = sizes
+        compilation_config.max_cudagraph_capture_size = sizes[-1]
+        return
+    if (
+        getattr(compilation_config, "prefill_cudagraph_capture_token_sizes", None)
+        is not None
+        or getattr(compilation_config, "max_prefill_cudagraph_capture_tokens", None)
+        is not None
+    ):
+        return
+    requests = getattr(compilation_config, "decode_cudagraph_capture_request_sizes", None)
+    bound = min(max(requests or [DECODE_GRAPH_MAX_BATCH]) * q, tokens)
+    small = {1, 2, 4, bound, *range(8, bound + 1, 8)}
+    compilation_config.prefill_cudagraph_capture_token_sizes = sorted(
+        {*(s for s in small if s <= bound), *mixed}
+    )
 
 
 def tm_tuning_env(
@@ -177,7 +226,10 @@ def tm_tuning_env(
         return {}
     sizes = getattr(compilation_config, "cudagraph_capture_sizes", None) or ()
     largest = getattr(compilation_config, "max_cudagraph_capture_size", None)
-    cap = max(largest or 0, *sizes, 0)
+    requests = getattr(
+        compilation_config, "decode_cudagraph_capture_request_sizes", None
+    )
+    cap = max(largest or 0, *sizes, max(requests or [0]) * query_len, 0)
     if cap <= 0 or moe_tm.turbomind() is None:
         return {}
     slots = min(cap, DECODE_GRAPH_MAX_BATCH * query_len) * top_k
@@ -233,7 +285,6 @@ class Inkling2Sm70ModelConfig(VerifyAndUpdateConfig):
         spec_reason = speculative_rejection(
             vllm_config.speculative_config,
             getattr(model_config, "hf_config", None),
-            v2_runner=bool(getattr(vllm_config, "use_v2_model_runner", False)),
         )
         if spec_reason is not None:
             raise ValueError(f"{ARCH} {spec_reason}.")

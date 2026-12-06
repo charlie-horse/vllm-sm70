@@ -42,6 +42,7 @@ LENGTH, PROMPT = 6, 4
 TOL = 1e-4
 
 
+@pytest.mark.integration
 def test_interpreted_suite():
     """Run this module again with TRITON_INTERPRET=1 (Triton reads it at
     import) and require the interpreted cases to pass, not skipped."""

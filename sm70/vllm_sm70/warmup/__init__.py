@@ -57,8 +57,8 @@ def _models(worker: Any) -> list[Any]:
     get_model = getattr(worker, "get_model", None)
     if callable(get_model):
         models.append(get_model())
-    drafter = getattr(getattr(worker, "model_runner", None), "drafter", None)
-    draft_model = getattr(drafter, "model", None)
+    get_draft_model = getattr(worker, "get_draft_model", None)
+    draft_model = get_draft_model() if callable(get_draft_model) else None
     if draft_model is not None and hasattr(draft_model, "modules"):
         models.append(draft_model)
     return models

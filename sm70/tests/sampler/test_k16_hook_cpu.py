@@ -3,10 +3,11 @@
 guards for Flint TP2, capture safety, and the op bindings (no GPU, no built
 _sm70_C).
 
-The hook tests drive Sm70HiddenStateSampler.try_sample with stand-in runner,
-model and metadata objects. A fake "cuda:0" device that reports sm_70 (the
-capability query is patched) lets every admission branch run on the CPU;
-the kernel call itself is replaced where a case is admitted.
+The hook tests drive Sm70HiddenStateSampler.try_sample with stand-ins for
+the V2 runner's model, InputBatch and Sampler (_v2_sampler.py). A fake
+"cuda:0" device that reports sm_70 (the capability query is patched) lets
+every admission branch run on the CPU; the kernel call itself is replaced
+where a case is admitted.
 """
 
 from __future__ import annotations
@@ -30,12 +31,13 @@ SM70 = HERE.parents[1]
 CSRC = SM70 / "csrc" / "sampler"
 OPS_PY = SM70 / "vllm_sm70" / "ops" / "sampler.py"
 sys.path.insert(0, str(HERE.parent / "ops"))
+import _v2_sampler as v2
 from _schemas import sm70_schemas
-from vllm_sm70 import sample, sample_v1
-from vllm_sm70.sample_v1 import Sm70HiddenStateSampler
+from vllm_sm70 import sample, sample_hook
+from vllm_sm70.sample_hook import Sm70HiddenStateSampler
 
-EXPECTED_OPS = {"sm70_local_top32_half", "sm70_sample_topk_candidates"}
-VOCAB = 150144  # Flint
+EXPECTED_OPS = {"sm70_local_top32_half"}
+VOCAB = v2.VOCAB
 
 
 def _have(module: str) -> bool:
@@ -46,56 +48,17 @@ def _have(module: str) -> bool:
 
 
 requires_vllm = pytest.mark.skipif(
-    not _have("vllm.v1.outputs"), reason="vLLM Python source not importable"
+    not _have("vllm.v1.worker.gpu.sample.sampler"),
+    reason="vLLM Python source not importable",
 )
 
 
 # ---------------------------------------------------------------- stand-ins
 
 
-def _metadata(rows=1, **overrides):
-    fields = dict(
-        all_random=True,
-        all_greedy=False,
-        max_num_logprobs=None,
-        logprob_token_ids=None,
-        no_penalties=True,
-        allowed_token_ids_mask=None,
-        bad_words_token_ids={},
-        temperature=torch.ones(rows),
-        top_k=torch.full((rows,), 20, dtype=torch.int32),
-        top_p=torch.full((rows,), 0.95),
-        generators={},
-        logitsprocs=SimpleNamespace(argmax_invariant=[], non_argmax_invariant=[]),
-        thinking_budget_state_holder=None,
-        output_token_ids=[],
-    )
-    fields.update(overrides)
-    return SimpleNamespace(**fields)
-
-
 class _Runner:
-    def __init__(self, rows=1, top_k=20):
-        import numpy as np
-
+    def __init__(self):
         self.device = torch.device("cuda", 0)
-        top = np.full(8, VOCAB, dtype=np.int32)
-        top[:rows] = top_k
-        self.input_batch = SimpleNamespace(num_reqs=rows, top_k_cpu=top)
-
-
-def _model(opt_in=True):
-    m = SimpleNamespace(
-        lm_head=SimpleNamespace(weight=torch.empty(0, dtype=torch.float16)),
-        logits_processor=SimpleNamespace(org_vocab_size=VOCAB),
-    )
-    if opt_in:
-        m.supports_sm70_topk_sampler = True
-    return m
-
-
-def _sched(structured=False):
-    return SimpleNamespace(has_structured_output_requests=structured)
 
 
 @pytest.fixture
@@ -114,18 +77,13 @@ def fake_sm70(monkeypatch):
 @pytest.fixture
 def hook(fake_sm70, monkeypatch):
     # The top-k sampler alone: the greedy fast path of the same hook is off
-    # here, so all-greedy batches still show this route's own rejection
-    # ("greedy" case). The fast path: test_f12_greedy_fastpath_cpu.py.
+    # here, so all-greedy batches still show this route's own rejection.
+    # The fast path: test_f12_greedy_fastpath_cpu.py.
     monkeypatch.setenv("VLLM_SM70_GREEDY_TOKEN_FASTPATH", "0")
 
-    def make(rows=1, top_k=20, fp64=False):
+    def make():
         h = Sm70HiddenStateSampler()
-        runner = _Runner(rows, top_k)
-        h.prepare(
-            runner,
-            SimpleNamespace(model_config=SimpleNamespace(use_fp64_gumbel=fp64)),
-        )
-        h._test_runner = runner  # keep the weakref alive
+        h.prepare(_Runner(), None)
         return h
 
     return make
@@ -133,24 +91,26 @@ def hook(fake_sm70, monkeypatch):
 
 @pytest.fixture
 def kernel(monkeypatch):
-    """Replace the device sampling with a recorder returning token ids."""
+    """Replace the device sampling with a recorder returning token ids, and
+    upstream's sampled/rejected counter with its one-token answer."""
     calls = []
 
-    def fake(logits_processor, lm_head, hidden, metadata, *, vocab_size):
+    def fake(logits_processor, lm_head, hidden, sampler, input_batch, *, vocab_size):
         calls.append((hidden.shape[0], vocab_size))
-        return torch.arange(hidden.shape[0], dtype=torch.int32)
+        return torch.arange(hidden.shape[0], dtype=torch.int64) + 7
 
     monkeypatch.setattr(sample, "sample_lm_head_candidates", fake)
+    if _have("vllm.v1.worker.gpu.input_batch"):
+        v2.stub_counts(monkeypatch)
     return calls
 
 
-def _try(h, rows=1, model=None, metadata=None, sched=None, spec=None):
+def _try(h, rows=1, model=None, sampler=None, hidden_rows=None):
     return h.try_sample(
-        model or _model(),
-        torch.empty(rows, 8, dtype=torch.float16),
-        metadata or _metadata(rows),
-        sched or _sched(),
-        spec,
+        model or v2.model(),
+        torch.empty(hidden_rows or rows, 8, dtype=torch.float16),
+        v2.input_batch(rows),
+        sampler if sampler is not None else v2.sampler(),
     )
 
 
@@ -159,35 +119,22 @@ def _try(h, rows=1, model=None, metadata=None, sched=None, spec=None):
 
 def test_try_sample_signature_matches_u4_call():
     """patches/0005 calls try_sample(model, sample_hidden_states,
-    sampling_metadata, scheduler_output, spec_decode_metadata)."""
+    input_batch, sampler)."""
     params = list(inspect.signature(Sm70HiddenStateSampler.try_sample).parameters)
-    assert params == [
-        "self",
-        "model",
-        "sample_hidden_states",
-        "sampling_metadata",
-        "scheduler_output",
-        "spec_decode_metadata",
-    ]
+    assert params == ["self", "model", "sample_hidden_states", "input_batch", "sampler"]
 
 
 def test_patched_runner_calls_in_that_order():
-    if not _have("vllm.v1.worker.gpu_model_runner"):
+    if not _have("vllm.v1.worker.gpu.model_runner"):
         pytest.skip("vLLM not importable")
-    spec = importlib.util.find_spec("vllm.v1.worker.gpu_model_runner")
+    spec = importlib.util.find_spec("vllm.v1.worker.gpu.model_runner")
     src = pathlib.Path(spec.origin).read_text()
-    if "_hidden_state_sampler.try_sample(" not in src:
+    if "hidden_state_sampler.try_sample(" not in src:
         pytest.skip("vLLM without patches/0005 (U4)")
-    call = src[src.index("_hidden_state_sampler.try_sample(") :]
+    call = src[src.index("hidden_state_sampler.try_sample(") :]
     call = call[: call.index(")")]
     args = [a.strip() for a in call.split("(", 1)[1].split(",") if a.strip()]
-    assert args == [
-        "self.model",
-        "sample_hidden_states",
-        "self.input_batch.sampling_metadata",
-        "scheduler_output",
-        "spec_decode_metadata",
-    ]
+    assert args == ["self.model", "sample_hidden_states", "input_batch", "self.sampler"]
 
 
 # ------------------------------------------------------------ admitted path
@@ -196,30 +143,37 @@ def test_patched_runner_calls_in_that_order():
 @requires_vllm
 @pytest.mark.parametrize("rows", [1, 2])
 def test_admitted_batch_returns_sampler_output(hook, kernel, rows):
-    from vllm.v1.outputs import SamplerOutput
+    from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
-    out = _try(hook(rows=rows), rows=rows)
+    out = _try(hook(), rows=rows)
     assert isinstance(out, SamplerOutput)
-    assert out.logprobs_tensors is None
-    assert out.sampled_token_ids.dtype == torch.int32
-    assert out.sampled_token_ids.shape == (rows, 1)
+    assert out.logprobs_tensors is None and out.num_nans is None
+    assert out.sampled_token_ids.dtype == torch.int64
+    assert out.sampled_token_ids.tolist() == [[7 + r] for r in range(rows)]
+    assert out.num_sampled.tolist() == [1] * rows
+    assert out.num_rejected.tolist() == [0] * rows
     assert kernel == [(rows, VOCAB)]
 
 
 @requires_vllm
-def test_inactive_processors_are_admitted(hook, kernel):
-    from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
+def test_idle_builtin_processors_are_admitted(hook, kernel):
+    # Penalties etc. present but unused by these rows; other slots may use them.
+    procs = v2.processors()
+    procs[1].use_penalty[0] = True  # slot 0 holds no row of this batch
+    assert _try(hook(), sampler=v2.sampler(procs=procs)) is not None
 
-    min_p = object.__new__(MinPLogitsProcessor)
-    min_p.min_p_count = 0
-    procs = SimpleNamespace(
-        argmax_invariant=[min_p],
-        non_argmax_invariant=[
-            SimpleNamespace(min_toks={}),
-            SimpleNamespace(biases={}),
-        ],
-    )
-    assert _try(hook(), metadata=_metadata(logitsprocs=procs)) is not None
+
+@requires_vllm
+def test_any_top_k_from_1_to_20_and_any_top_p_are_admitted(hook, kernel):
+    for top_k in (1, 5, 20):
+        for top_p in (0.1, 0.95, 1.0):
+            s = v2.sampler(top_k=top_k, top_p=top_p)
+            assert _try(hook(), sampler=s) is not None
+
+
+@requires_vllm
+def test_fp64_gumbel_is_admitted(hook, kernel):
+    assert _try(hook(), sampler=v2.sampler(use_fp64_gumbel=True)) is not None
 
 
 @requires_vllm
@@ -231,110 +185,98 @@ def test_kernel_refusal_falls_back(hook, monkeypatch):
 # ------------------------------------------------------- the None (upstream) cases
 
 
+@requires_vllm
 def test_not_prepared_returns_none(fake_sm70, kernel):
     assert _try(Sm70HiddenStateSampler()) is None
     assert kernel == []
 
 
-def test_dead_runner_returns_none(fake_sm70, kernel):
+def test_no_sampler_returns_none(fake_sm70, kernel):
     h = Sm70HiddenStateSampler()
-    h.prepare(_Runner(), None)  # the runner is collected right away
-    import gc
+    h.prepare(_Runner(), None)
+    out = h.try_sample(
+        v2.model(), torch.empty(1, 8), SimpleNamespace(idx_mapping_np=[0]), None
+    )
+    assert out is None and kernel == []
 
-    gc.collect()
-    assert _try(h) is None
-    assert kernel == []
+
+def _watermark_sampler():
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
+
+    class Watermark(Sampler):
+        pass
+
+    return v2.sampler(cls=Watermark)
 
 
-def _thinking(active):
-    return SimpleNamespace(has_tracked_requests=lambda: active)
+def _custom_processor():
+    return v2.sampler(procs=[*v2.processors(), object()])
 
 
 NONE_CASES = {
-    # runner/model state
-    "model_not_opted_in": dict(model=_model(opt_in=False)),
-    "model_without_lm_head": dict(
+    # model
+    "model_not_opted_in": lambda: dict(model=v2.model(opt_in=False)),
+    "model_without_lm_head": lambda: dict(
         model=SimpleNamespace(supports_sm70_topk_sampler=True, lm_head=None)
     ),
-    "spec_decode": dict(spec=object()),
-    "structured_output": dict(sched=_sched(structured=True)),
-    "thinking_budget": dict(
-        metadata=_metadata(thinking_budget_state_holder=_thinking(True))
+    # sampler features that need the full logits
+    "other_sampler_class": lambda: dict(sampler=_watermark_sampler()),
+    "nans": lambda: dict(sampler=v2.sampler(compute_nans=True)),
+    "sampling_mask": lambda: dict(sampler=v2.sampler(return_sampling_mask=True)),
+    "trace_replay": lambda: dict(sampler=v2.sampler(trace_replay_state=object())),
+    "logprobs": lambda: dict(sampler=v2.sampler(logprobs=True)),
+    # logits processing beyond temperature / top-k / top-p
+    "penalties": lambda: dict(
+        sampler=v2.sampler(procs=v2.processors(penalties=True))
     ),
-    "min_tokens_active": dict(
-        metadata=_metadata(
-            logitsprocs=SimpleNamespace(
-                argmax_invariant=[],
-                non_argmax_invariant=[
-                    SimpleNamespace(min_toks={0: (3, [], set(), False)})
-                ],
-            )
-        )
+    "logit_bias": lambda: dict(
+        sampler=v2.sampler(procs=v2.processors(logit_bias=True))
     ),
-    "logit_bias_active": dict(
-        metadata=_metadata(
-            logitsprocs=SimpleNamespace(
-                argmax_invariant=[],
-                non_argmax_invariant=[SimpleNamespace(biases={0: {5: 1.0}})],
-            )
-        )
-    ),
-    "custom_logits_processor": dict(
-        metadata=_metadata(
-            logitsprocs=SimpleNamespace(
-                argmax_invariant=[], non_argmax_invariant=[object()]
-            )
-        )
-    ),
-    # Penalties need output_token_ids, which async scheduling refreshes only
-    # in _sample (update_async_output_token_ids), after try_sample.
-    "penalties_async": dict(metadata=_metadata(no_penalties=False)),
-    # sampling params the kernel does not reproduce exactly
-    "greedy": dict(metadata=_metadata(all_random=False, all_greedy=True)),
-    "mixed_greedy_random": dict(metadata=_metadata(all_random=False)),
-    "logprobs": dict(metadata=_metadata(max_num_logprobs=5)),
-    "logprob_token_ids": dict(metadata=_metadata(logprob_token_ids={0: [1]})),
-    "allowed_token_ids": dict(metadata=_metadata(allowed_token_ids_mask=object())),
-    "bad_words": dict(metadata=_metadata(bad_words_token_ids={0: [[1]]})),
-    "no_top_k": dict(metadata=_metadata(top_k=None)),
-    "no_temperature": dict(metadata=_metadata(temperature=None)),
+    "bad_words": lambda: dict(sampler=v2.sampler(procs=v2.processors(bad_words=True))),
+    "custom_logits_processor": lambda: dict(sampler=_custom_processor()),
+    "thinking_budget": lambda: dict(sampler=v2.sampler(thinking=True)),
+    # sampling params the kernel does not take
+    "greedy": lambda: dict(sampler=v2.sampler(temperature=0.0)),
+    "min_p": lambda: dict(sampler=v2.sampler(min_p=0.1)),
+    "fused_sampler": lambda: dict(sampler=v2.sampler(use_flashinfer=True)),
+    "xpu_sampler": lambda: dict(sampler=v2.sampler(use_xpu_sampler=True)),
+    # batch shape
+    "three_rows": lambda: dict(rows=3),
+    "hidden_rows_differ": lambda: dict(rows=1, hidden_rows=2),
 }
 
 
+@requires_vllm
 @pytest.mark.parametrize("case", sorted(NONE_CASES))
 def test_upstream_path_cases(hook, kernel, case):
-    assert _try(hook(), **NONE_CASES[case]) is None
+    assert _try(hook(), **NONE_CASES[case]()) is None
     assert kernel == []
 
 
+@requires_vllm
 @pytest.mark.parametrize("top_k", [0, 21, 50, VOCAB])
 def test_top_k_outside_1_to_20_returns_none(hook, kernel, top_k):
-    assert _try(hook(top_k=top_k)) is None
+    assert _try(hook(), sampler=v2.sampler(top_k=top_k)) is None
     assert kernel == []
 
 
-def test_three_rows_return_none(hook, kernel):
-    assert _try(hook(rows=3), rows=3) is None
+@requires_vllm
+def test_one_mixed_greedy_row_returns_none(hook, kernel):
+    s = v2.sampler()
+    s.sampling_states.temperature.np[v2.ROW_SLOTS[1]] = 0.0
+    assert _try(hook(), rows=2, sampler=s) is None
     assert kernel == []
 
 
-def test_hidden_rows_must_match_batch(hook, kernel):
-    # e.g. a spec-decode-shaped hidden batch without spec metadata
-    assert _try(hook(rows=1), rows=2, metadata=_metadata(1)) is None
+@requires_vllm
+def test_processor_active_on_one_row_returns_none(hook, kernel):
+    procs = v2.processors()
+    procs[0].use_logit_bias[v2.ROW_SLOTS[1]] = True
+    assert _try(hook(), rows=2, sampler=v2.sampler(procs=procs)) is None
     assert kernel == []
 
 
-def test_two_seeded_rows_return_none(hook, kernel):
-    meta = _metadata(2, generators={0: object()})
-    assert _try(hook(rows=2), rows=2, metadata=meta) is None
-    assert kernel == []
-
-
-def test_fp64_gumbel_returns_none(hook, kernel):
-    assert _try(hook(fp64=True)) is None
-    assert kernel == []
-
-
+@requires_vllm
 def test_capture_returns_none(hook, kernel, monkeypatch):
     h = hook()
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
@@ -343,16 +285,6 @@ def test_capture_returns_none(hook, kernel, monkeypatch):
 
 
 @requires_vllm
-def test_active_min_p_returns_none(hook, kernel):
-    from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
-
-    min_p = object.__new__(MinPLogitsProcessor)
-    min_p.min_p_count = 1
-    procs = SimpleNamespace(argmax_invariant=[min_p], non_argmax_invariant=[])
-    assert _try(hook(), metadata=_metadata(logitsprocs=procs)) is None
-    assert kernel == []
-
-
 def test_non_sm70_returns_none(hook, kernel, monkeypatch):
     h = hook()
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (7, 5))
@@ -368,36 +300,41 @@ def test_missing_ops_returns_none(hook, kernel, monkeypatch):
     assert kernel == []
 
 
+@requires_vllm
 def test_rejections_are_logged_once(hook, kernel, monkeypatch):
     lines = []
     monkeypatch.setattr(
-        sample_v1.logger, "info", lambda msg, *args: lines.append(msg % args)
+        sample_hook.logger, "info", lambda msg, *args: lines.append(msg % args)
     )
     h = hook()
     for _ in range(3):
-        _try(h, spec=object())
-    assert lines == ["SM70 top-k candidate sampler rejected: spec_decode"]
+        _try(h, sampler=v2.sampler(logprobs=True))
+    assert lines == ["SM70 top-k candidate sampler rejected: logprobs"]
 
 
+@requires_vllm
 @pytest.mark.parametrize(
     "want,kw",
     [
-        ("spec_decode", dict(spec_decode_metadata=object())),
-        ("structured_output", dict(scheduler_output=_sched(True))),
-        ("penalties", dict(sampling_metadata=_metadata(no_penalties=False))),
-        ("model", dict(model=_model(opt_in=False))),
-        ("top_k", dict(sampling_metadata=_metadata(top_k=None))),
+        ("logprobs", lambda: dict(sampler=v2.sampler(logprobs=True))),
+        ("logits_processor", lambda: dict(sampler=_custom_processor())),
+        ("thinking_budget", lambda: dict(sampler=v2.sampler(thinking=True))),
+        ("sampling_mode", lambda: dict(sampler=v2.sampler(temperature=0.0))),
+        ("min_p", lambda: dict(sampler=v2.sampler(min_p=0.5))),
+        ("top_k", lambda: dict(sampler=v2.sampler(top_k=40))),
+        ("fused_sampler", lambda: dict(sampler=v2.sampler(use_flashinfer=True))),
+        ("sampler", lambda: dict(sampler=_watermark_sampler())),
+        ("model", lambda: dict(model=v2.model(opt_in=False))),
     ],
 )
 def test_reject_reasons_name_each_case(hook, want, kw):
     args = dict(
-        model=_model(),
+        model=v2.model(),
         sample_hidden_states=torch.empty(1, 8, dtype=torch.float16),
-        sampling_metadata=_metadata(),
-        scheduler_output=_sched(),
-        spec_decode_metadata=None,
+        input_batch=v2.input_batch(1),
+        sampler=v2.sampler(),
     )
-    args.update(kw)
+    args.update(kw())
     assert hook().reject_reason(**args) == want
 
 
@@ -460,16 +397,13 @@ def test_sampler_does_not_create_device_state_in_hot_path(hook, kernel, monkeypa
 def test_prepare_worker_binds_only_our_hook(fake_sm70):
     ours = Sm70HiddenStateSampler()
     runner = _Runner()
-    runner._hidden_state_sampler = ours
-    worker = SimpleNamespace(
-        model_runner=runner,
-        vllm_config=SimpleNamespace(model_config=SimpleNamespace(use_fp64_gumbel=True)),
-    )
-    sample_v1.prepare_worker(worker)
-    assert ours.prepared and ours._fp64_gumbel
-    runner._hidden_state_sampler = None
-    sample_v1.prepare_worker(worker)  # no hook: nothing to do
-    sample_v1.prepare_worker(SimpleNamespace())  # V2 worker shape: no-op
+    runner.hidden_state_sampler = ours
+    worker = SimpleNamespace(model_runner=runner, vllm_config=None)
+    sample_hook.prepare_worker(worker)
+    assert ours.prepared
+    runner.hidden_state_sampler = None
+    sample_hook.prepare_worker(worker)  # no hook: nothing to do
+    sample_hook.prepare_worker(SimpleNamespace())  # no runner: no-op
 
 
 # ------------------------------------------------- platform wiring / kill switch
@@ -513,7 +447,7 @@ def test_kill_switch(platform_cls, k16_alone, monkeypatch, value, on):
 
 def test_kernel_warmup_prepares_the_runner_hook(platform_cls, k16_alone, monkeypatch):
     seen = []
-    monkeypatch.setattr(sample_v1, "prepare_worker", lambda w: seen.append(w))
+    monkeypatch.setattr(sample_hook, "prepare_worker", lambda w: seen.append(w))
     monkeypatch.delenv("VLLM_SM70_FLINT_SAMPLER", raising=False)
     worker = object()
     assert platform_cls.kernel_warmup(worker) is None
@@ -531,7 +465,7 @@ def test_kernel_warmup_raises_on_prepare_failure(
     def boom(worker):
         raise ValueError("test")
 
-    monkeypatch.setattr(sample_v1, "prepare_worker", boom)
+    monkeypatch.setattr(sample_hook, "prepare_worker", boom)
     monkeypatch.delenv("VLLM_SM70_FLINT_SAMPLER", raising=False)
     with pytest.raises(RuntimeError, match="VLLM_SM70_FLINT_SAMPLER=0") as ei:
         platform_cls.kernel_warmup(object())
@@ -589,13 +523,13 @@ def test_flint_vocab_admitted_at_every_tp(tp_size):
 
 def test_flint_tp2_shard_geometry():
     """TP2: two 75072-logit shards, 37 selection tiles each (<= 128), 64
-    gathered candidates (<= 128), k=20 leaves 12 spare per rank."""
+    gathered candidates (TP <= 4), k=20 leaves 12 spare per rank."""
     from vllm_sm70.ops import sampler as ops
 
     head = _lm_head(VOCAB, 2)
     assert head.num_embeddings_per_partition == 75072
     assert -(-75072 // ops.TILE) == 37 <= ops.MAX_TILES
-    assert 2 * ops.LOCAL_K <= ops.MAX_CANDIDATES
+    assert 2 <= ops.MAX_TP
     assert sample.MAX_TOP_K == 20 and ops.LOCAL_K - sample.MAX_TOP_K == 12
     assert 1 <= sample.MAX_ROWS <= ops.MAX_KERNEL_ROWS
 
@@ -643,30 +577,28 @@ def test_lm_head_rejections(lp, head, tp, reason):
 
 
 def test_wire_guards():
-    meta = _metadata(2)
+    states = v2.sampler().sampling_states
+    idx2 = torch.tensor([0, 1])
+    pos2 = torch.tensor([5, 6])
     wire = torch.zeros(4, 64)
+
+    def call(w, idx=idx2, pos=pos2, tp=2, vocab=VOCAB):
+        return sample.sample_topk_candidates(
+            w, states, idx, pos, tp_size=tp, vocab_size=vocab
+        )
+
     for bad in (
         torch.zeros(4, 64, dtype=torch.float16),
         torch.zeros(4, 63),
         torch.zeros(3, 64),
         torch.zeros(64, 4).t(),
     ):
-        assert (
-            sample.sample_topk_candidates(bad, meta, tp_size=2, vocab_size=VOCAB)
-            is None
-        )
-    assert (
-        sample.sample_topk_candidates(wire, meta, tp_size=8, vocab_size=VOCAB) is None
-    )
-    assert sample.sample_topk_candidates(wire, meta, tp_size=2, vocab_size=16) is None
-    assert (
-        sample.sample_topk_candidates(wire, _metadata(1), tp_size=2, vocab_size=VOCAB)
-        is None
-    )
-    meta64 = _metadata(2, top_k=torch.full((2,), 20, dtype=torch.int64))
-    assert (
-        sample.sample_topk_candidates(wire, meta64, tp_size=2, vocab_size=VOCAB) is None
-    )
+        assert call(bad) is None
+    assert call(wire, tp=8) is None
+    assert call(wire, vocab=16) is None
+    assert call(wire, idx=torch.tensor([0])) is None
+    assert call(wire, pos=torch.tensor([5, 6, 7])) is None
+    assert call(torch.zeros(18 * 2, 64)) is None  # 18 rows > kernel rows
 
 
 def test_shard_supported_rejects_cpu_and_layout():
@@ -677,19 +609,14 @@ def test_shard_supported_rejects_cpu_and_layout():
 # ----------------------------------------------------------- op bindings
 
 
-def test_exactly_the_two_ops_are_defined():
+def test_exactly_the_one_op_is_defined():
     assert set(sm70_schemas(area="sampler")) == EXPECTED_OPS
 
 
-def test_schemas_are_the_fork_schemas():
+def test_sampler_op_schemas():
     schemas = sm70_schemas(area="sampler")
     assert schemas["sm70_local_top32_half"] == (
         "sm70_local_top32_half(Tensor logits, int vocab_start, int num_valid) -> Tensor"
-    )
-    assert schemas["sm70_sample_topk_candidates"] == (
-        "sm70_sample_topk_candidates(Tensor wire, Tensor temperature, "
-        "Tensor top_k, Tensor? top_p, Generator? generator, int vocab_size, "
-        "int tp_size, Tensor(a!)? overflow) -> Tensor"
     )
 
 
@@ -731,11 +658,10 @@ def test_kernel_constants_match_python():
     assert const("kLocalK") == ops.LOCAL_K
     assert const("kSelectThreads") * const("kTileItems") == ops.TILE
     assert const("kMaxTiles") == ops.MAX_TILES
-    assert const("kMaxCandidates") == ops.MAX_CANDIDATES
     assert const("kMaxRows") == ops.MAX_KERNEL_ROWS
 
 
-def test_no_fork_namespace_or_sidecar_left():
+def test_no_legacy_namespace_or_sidecar_left():
     bad = []
     for path in sorted(CSRC.iterdir()):
         if path.suffix not in (".cu", ".cpp", ".cmake"):
@@ -756,7 +682,6 @@ def test_sources_cmake_and_hook():
     text = (CSRC / "sources.cmake").read_text()
     listed = set(re.findall(r'CMAKE_CURRENT_LIST_DIR\}/([\w.]+)"', text))
     assert listed == {"topk_candidates_sampler.cu", "sampler_ops.cpp"}
-    assert "use_fast_math" not in re.sub(r"#[^\n]*", "", text)
     top = (SM70 / "CMakeLists.txt").read_text()
     assert 'include("${CMAKE_CURRENT_SOURCE_DIR}/csrc/sampler/sources.cmake")' in top
 
@@ -786,38 +711,4 @@ def test_fakes_on_meta(ops_with_fakes):
     logits = torch.empty(2, 75072, dtype=torch.float16, device="meta")
     wire = ops.local_top32_half(logits, 0, 75072)
     assert wire.shape == (2, 64) and wire.dtype == torch.float32
-    gathered = torch.empty(4, 64, dtype=torch.float32, device="meta")
-    out = ops.sample_topk_candidates(
-        gathered,
-        torch.empty(2, device="meta"),
-        torch.empty(2, dtype=torch.int32, device="meta"),
-        None,
-        None,
-        VOCAB,
-        2,
-        None,
-    )
-    assert out.shape == (2,) and out.dtype == torch.int32
 
-
-def test_provenance_lists_every_kept_function():
-    text = (CSRC / "PROVENANCE.md").read_text()
-    for name in (
-        "half_order",
-        "local_top32_tile_kernel",
-        "local_top32_merge_kernel",
-        "native_exponential_for_index",
-        "sample_topk_candidates_kernel",
-        "sm70_local_top32_half",
-        "sm70_sample_topk_candidates",
-        "metadata_reject_reason",
-        "argmax_invariant_reject_reason",
-        "admission_reject_reason",
-        "lm_head_topk_candidates",
-        "sample_lm_head_candidates",
-        "local_topk_candidates",
-        "shard_supported",
-        "sample_topk_candidates",
-        "_OverflowMonitor",
-    ):
-        assert f"`{name}`" in text, name

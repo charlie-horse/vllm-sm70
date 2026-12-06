@@ -1,10 +1,10 @@
-// EXCERPT, verbatim, from charlie-horse/vLLM commit cf9492a01 (Apache-2.0,
-// Copyright contributors to the vLLM project): how the fork declared,
+// EXCERPT, verbatim, from 1CatAI/1Cat-vLLM commit 4d57473db67e (Apache-2.0,
+// Copyright contributors to the vLLM project): how the source declared,
 // registered and built the ops in csrc/sm70_turbomind/ops/ here
 // (gdn_verify_sm70.cu has no TORCH_LIBRARY block of its own).
 // Reference only; not compiled. See ../README.md.
 
-// ---- csrc/ops.h lines 1175-1185 ----
+// ---- csrc/ops.h lines 1143-1153 ----
 void sm70_gdn_verify_out(torch::Tensor qkv, torch::Tensor a, torch::Tensor b,
                          torch::Tensor A_log, torch::Tensor dt_bias,
                          torch::Tensor state, torch::Tensor o, torch::Tensor cu,
@@ -26,13 +26,13 @@ void sm70_gdn_verify_out(torch::Tensor qkv, torch::Tensor a, torch::Tensor b,
       "Tensor? ckt=None, Tensor? cks=None) -> ()");
   ops.impl("sm70_gdn_verify_out", torch::kCUDA, &sm70_gdn_verify_out);
 
-// ---- CMakeLists.txt lines 406, 413, 417 and 444 (sources of _C) ----
+// ---- CMakeLists.txt lines 406, 412, 416 and 442 (sources of _C) ----
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/fp8_qpn8_sm70.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/qwen38_gdn_input_batch_sm70.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/rmsnorm_gated_exact_sm70.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/gdn_verify_sm70.cu"
 
-// ---- CMakeLists.txt lines 863-869 (_sm70_exact_reduce_C) ----
+// ---- CMakeLists.txt lines 860-866 (_sm70_exact_reduce_C) ----
   define_extension_target(
     _sm70_exact_reduce_C DESTINATION vllm LANGUAGE CUDA
     SOURCES "csrc/sm70_turbomind/ops/exact_row_reduce.cu"

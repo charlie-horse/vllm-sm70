@@ -3,7 +3,7 @@
 
 (1) TurboMind pre-capture warmup  (vllm_sm70.warmup.run)
 (2) fused router admission        (vllm_sm70.router.prepare_model)
-(3) top-k sampler prepare         (vllm_sm70.sample_v1.prepare_worker)
+(3) top-k sampler prepare         (vllm_sm70.sample_hook.prepare_worker)
 
 No step returns early past a later one; a worker without get_model skips
 only (2). A failure in (2) or (3) raises and stops startup (no later step
@@ -21,7 +21,7 @@ pytestmark = requires_vllm
 STEPS = (
     ("warmup", "vllm_sm70.warmup", "run"),
     ("router", "vllm_sm70.router", "prepare_model"),
-    ("sampler", "vllm_sm70.sample_v1", "prepare_worker"),
+    ("sampler", "vllm_sm70.sample_hook", "prepare_worker"),
 )
 
 

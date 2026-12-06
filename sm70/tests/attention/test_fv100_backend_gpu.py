@@ -76,7 +76,11 @@ def _builders(monkeypatch, case, block_size, device, max_model_len=8192):
         lambda *a: case["heads"][0],
     )
     cfg = _vllm_config(case["heads"], case["head_size"], max_model_len)
-    spec = SimpleNamespace(block_size=block_size)
+    spec = SimpleNamespace(
+        block_size=block_size,
+        num_kv_heads=case["heads"][1],
+        head_size=case["head_size"],
+    )
     return (
         FlashAttnV100MetadataBuilder(spec, ["l0"], cfg, device),
         triton_attn.TritonAttentionMetadataBuilder(spec, ["l0"], cfg, device),

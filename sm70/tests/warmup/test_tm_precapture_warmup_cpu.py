@@ -197,7 +197,7 @@ FLINT_CAPTURE = [1, 2, 4, 8, 16, 24, 32, 40]
 FLINT_CALLS = 6 * 8 + 19
 
 
-def test_flint_tp2_m_values_cover_capture_verify_and_fork_set():
+def test_flint_tp2_m_values_cover_capture_verify_and_pow2_set():
     mv = P.decode_m_values(vcfg(FLINT_CAPTURE, max_seqs=8, spec=4))
     assert mv.verify_m == 5
     assert mv.max_decode_m == 40
@@ -416,6 +416,18 @@ def _worker(model, cfg):
     return SimpleNamespace(
         vllm_config=cfg, device=torch.device("cpu"), get_model=lambda: model
     )
+
+
+def test_models_include_the_workers_draft_model():
+    """The V2 worker names its draft model through get_draft_model(); the
+    warmup plans the target and the draft model with the same M values."""
+    import torch.nn as nn
+
+    target, draft = nn.Linear(2, 2), nn.Linear(2, 2)
+    worker = SimpleNamespace(get_model=lambda: target, get_draft_model=lambda: draft)
+    assert warmup._models(worker) == [target, draft]
+    worker.get_draft_model = lambda: None  # no speculator, or not a draft model
+    assert warmup._models(worker) == [target]
 
 
 def _run_ranks(models, fakes, cfg=None, groups=None):

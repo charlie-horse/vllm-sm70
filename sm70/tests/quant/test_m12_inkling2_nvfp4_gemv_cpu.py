@@ -347,6 +347,7 @@ def test_interpreted_switch_off_takes_the_stages(monkeypatch):
 # --- interpreted child run ------------------------------------------------------------
 
 
+@pytest.mark.integration
 def test_interpreted_suite():
     """Run this module again with TRITON_INTERPRET=1 (Triton reads it at
     import) and require the interpreted cases to pass, none skipped."""

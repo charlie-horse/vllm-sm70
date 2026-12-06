@@ -87,7 +87,7 @@ def test_every_op_has_a_matching_fake():
         assert defs[name] == names, name  # the wrapper keeps the schema order
 
 
-def test_no_fork_namespace_policy_or_single_launch_left():
+def test_no_legacy_namespace_policy_or_single_launch_left():
     code = _code_only(CU.read_text())
     bad = [
         pat

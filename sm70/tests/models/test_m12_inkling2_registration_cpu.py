@@ -2,16 +2,14 @@
 """Tests for inkling2-sm70 model registration (vllm_sm70/models/inkling2_sm70/).
 
 CPU only: registry wiring at faked cc 7.0 vs 8.0, the config classes in
-vLLM's _CONFIG_REGISTRY on both, the vendored configs.py against the sha256
-in PROVENANCE.md, and the Inkling 2 Mini config.json (data/inkling2_mini/)
-parsed through the registered classes.
+vLLM's _CONFIG_REGISTRY on both (in place of vLLM's own Inkling 2 entries),
+and the Inkling 2 Mini config.json (data/inkling2_mini/) parsed through the
+registered classes.
 """
 
-import hashlib
 import json
 import os
 import pathlib
-import re
 import subprocess
 import sys
 
@@ -20,9 +18,9 @@ import pytest
 pytest.importorskip("torch")
 pytest.importorskip("vllm")
 import torch
-
 import vllm.platforms
 from vllm.platforms.interface import DeviceCapability, Platform, PlatformEnum
+
 from vllm_sm70 import _ext
 from vllm_sm70 import platform as sm70_platform
 from vllm_sm70.models import flint_sm70, inkling2_sm70
@@ -89,7 +87,9 @@ def registry(monkeypatch):
 
 
 def _assert_configs_registered(cfg_reg):
-    from vllm_sm70.models.inkling2_sm70 import configs, sm70_configs
+    from vllm.models.inkling2 import configs
+
+    from vllm_sm70.models.inkling2_sm70 import sm70_configs
 
     assert cfg_reg["inkling2"] is sm70_configs.Inkling2Sm70MMConfig
     assert cfg_reg["inkling2_loop"] is sm70_configs.Inkling2LoopSm70MMConfig
@@ -202,18 +202,50 @@ def test_model_class_is_the_lazy_target():
         inkling2_sm70.NoSuchName  # noqa: B018
 
 
-def test_vendored_configs_match_recorded_sha256():
-    text = (PKG / "PROVENANCE.md").read_text(encoding="utf-8")
-    recorded = re.findall(r"\b[0-9a-f]{64}\b", text)
-    assert len(recorded) == 1, recorded
-    assert "c32251b5d192f0f72f9ca8c5595d1d43f1dd37b8" in text
-    got = hashlib.sha256((PKG / "configs.py").read_bytes()).hexdigest()
-    assert got == recorded[0]
+def test_register_configs_replaces_vllms_own_entries(registry):
+    """vLLM names its Inkling 2 classes by string (or holds the classes);
+    the SM70 subclasses take their place, so the head stays in the model
+    dtype."""
+    from vllm.models.inkling2 import configs
+
+    from vllm_sm70.models.inkling2_sm70 import sm70_configs
+
+    _, cfg_reg = registry
+    cfg_reg["inkling2"] = "Inkling2MMConfig"
+    cfg_reg["inkling2_loop"] = configs.Inkling2LoopMMConfig
+    cfg_reg["inkling2_model"] = "Inkling2ModelConfig"
+    inkling2_sm70.register_configs()
+    _assert_configs_registered(cfg_reg)
+    assert issubclass(sm70_configs.Inkling2Sm70MMConfig, configs.Inkling2MMConfig)
+    assert issubclass(
+        sm70_configs.Inkling2LoopSm70MMConfig, configs.Inkling2LoopMMConfig
+    )
+    raw = json.loads((DATA / "config.json").read_text(encoding="utf-8"))
+    assert configs.Inkling2LoopMMConfig(**raw).head_dtype == "float32"
+    assert cfg_reg["inkling2_loop"](**raw).head_dtype == "model"
+
+
+def test_released_vllm_registers_its_own_inkling2_configs():
+    """The entries register_configs replaces: vLLM's own, by class name (or
+    already ours, when the plugin registered in this process)."""
+    from vllm.transformers_utils.config import _CONFIG_REGISTRY
+
+    from vllm_sm70.models.inkling2_sm70 import sm70_configs
+
+    vllm_own = {
+        "inkling2": "Inkling2MMConfig",
+        "inkling2_loop": "Inkling2LoopMMConfig",
+        "inkling2_model": "Inkling2ModelConfig",
+    }
+    for model_type, name in vllm_own.items():
+        current = dict.get(_CONFIG_REGISTRY, model_type)
+        assert current in (name, sm70_configs.CONFIG_CLASSES[model_type]), current
 
 
 def test_mini_config_parses(registry):
     from vllm.config.model import _get_head_dtype
     from vllm.transformers_utils.config import get_config
+
     from vllm_sm70.models.inkling2_sm70 import sm70_configs
 
     inkling2_sm70.register_configs()
@@ -276,7 +308,9 @@ def test_registration_imports_no_model_triton_or_cuda():
         "added = set(sys.modules) - before\n"
         "heavy = ('triton', 'vllm.model_executor', 'vllm.models', 'vllm.v1',\n"
         "         'vllm_sm70.ops', 'vllm_sm70.attention', 'vllm_sm70._sm70_C')\n"
-        "bad = sorted(m for m in added if m.startswith(heavy))\n"
+        "configs = {'vllm.models', 'vllm.models.inkling2',\n"
+        "           'vllm.models.inkling2.configs'}\n"
+        "bad = sorted(m for m in added - configs if m.startswith(heavy))\n"
         "assert not bad, bad\n"
         "assert 'vllm_sm70.models.inkling2_sm70.model' not in sys.modules\n"
         "assert 'vllm_sm70.models.inkling2_sm70.renderer' not in sys.modules\n"

@@ -26,7 +26,7 @@ SM70 = Path(__file__).resolve().parents[2]
 REPO = SM70.parent
 AREA = SM70 / "csrc" / "custom_ar"
 PINS = AREA / "UPSTREAM_HEADERS.sha256"
-PINNED_BASE = "v0.33.0"
+PINNED_BASE = "v0.35.0rc1"
 HEADERS = {"custom_all_reduce.cuh", "custom_collective_common.cuh", "type_convert.cuh"}
 
 

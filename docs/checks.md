@@ -2,7 +2,8 @@
 
 These checks show that a build of this repo runs correctly and fast enough
 on Volta GPUs (V100, `sm_70`).
-- **Unit tests** (pytest) check single kernels and code paths.
+- **Unit and integration tests** (pytest) check code paths and single
+  kernels; see [Test tiers](#test-tiers).
 - **Numeric gates** check that the model's numbers stay within a known
   tolerance of a reference.
 - **Server checks** start a real vLLM server and test its speed and answers.
@@ -10,6 +11,32 @@ on Volta GPUs (V100, `sm_70`).
   prompt data (KV cache) so vLLM can reuse it.
 
 Run everything from a checkout of this repo at the commit under test.
+
+## Test tiers
+
+pytest **markers** (tags on a test, listed in `sm70/pyproject.toml`) sort
+the tests into tiers. Pick a tier with `-m`.
+
+| tier | marker | what it is | where it runs |
+|---|---|---|---|
+| unit | none of the below | one function or code path on the CPU, in seconds | CI, every PR |
+| integration | `integration` | kernels or several parts together, e.g. a Triton kernel run in Triton's CPU interpreter; minutes per test | CI in its own job when it needs no GPU |
+| GPU | `gpu` | needs a Volta GPU | never in CI; on a Volta host, see [GPU pytest](#gpu-pytest) |
+| benchmark | `slow` | timing runs | by hand |
+
+Rules:
+- A test that takes more than a few seconds on the CPU, or that starts a
+  child pytest, is marked `integration`.
+- A test that needs a GPU is marked `gpu`, whatever its tier. CI never runs
+  it, because CI has no Volta GPU.
+
+Run a tier on the CPU from the repo root (CI does the same, with
+`-n auto --dist loadfile` from pytest-xdist):
+
+```sh
+python -m pytest -q sm70/tests tests -m "not integration and not gpu"   # unit
+python -m pytest -q sm70/tests -m "integration and not gpu"             # CPU integration
+```
 
 ## Build
 
@@ -164,8 +191,8 @@ export FLINT_SM70_CHECKPOINT=<Flint checkpoint dir>
 export FLINT_SM70_GOLDEN=<reference greedy outputs, JSON>
 export FLINT_SM70_T4_SEQS_DIR=<token sequences: setK.json, at least 3>
 export FLINT_SM70_T4_ENVELOPE=<envelope JSON>
-export FLINT_SM70_FORK_SCORES_DIR=<reference scores: setK/{eager,eager2,graphs,unfused,graphsonly}.json>
-export FLINT_SM70_T5_FORK_GOLDEN_SCORES=<reference scores of the golden sequences>
+export FLINT_SM70_REF_SCORES_DIR=<reference scores: setK/{eager,eager2,graphs,unfused,graphsonly}.json>
+export FLINT_SM70_T5_REF_GOLDEN_SCORES=<reference scores of the golden sequences>
 OUT=$W/m5 bash sm70/scripts/m5_window.sh
 ```
 
@@ -179,7 +206,7 @@ scores (CPU only). An envelope that lacks a field the gates need fails
 closed; rebuild it from the same scores:
 
 ```sh
-$VLLM_PY $TF envelope --scores-dir $FLINT_SM70_FORK_SCORES_DIR --out $FLINT_SM70_T4_ENVELOPE
+$VLLM_PY $TF envelope --scores-dir $FLINT_SM70_REF_SCORES_DIR --out $FLINT_SM70_T4_ENVELOPE
 ```
 
 ### Mutation check
@@ -333,8 +360,8 @@ scripts/check-lmcache-cpu.sh $OUT        # exit 0 = all PASS
 | 1 | import `lmcache.cuda_ops`, `lmcache_native`, `lmcache_redis`, `lmcache_fs` | a missing extension |
 | 2 | `cuda_ops*.so` links `libcudart.so.12`, not `.so.13` | a CUDA 13 build |
 | 3 | `$OUT/bin/lmcache server --help` | a broken entry point |
-| 4 | import the MP connector from LMCache and from vLLM | a missing dependency |
-| 5 | patch 0001's markers in the installed adapter | a dropped patch |
+| 4 | import the MP connector from LMCache and from vLLM, and the server config | a missing dependency or gRPC stub |
+| 5 | the worker adapter has `start_heartbeat` | a worker reaped while idle |
 | 6 | `importlib.metadata.version("lmcache")` is the pinned version | wrong metadata |
 | 7 | dashboard files and app import | missing package data |
 | 8 | cupy's CUDA runtime and NVRTC are 12.x | a CUDA 13 cupy |
@@ -348,7 +375,7 @@ $OUT/bin/python -c "import cupy,torch; s=torch.cuda.Stream(); cupy.cuda.External
 
 ## Check 6: LMCache after 1 h idle
 
-Tests `nix/patches/lmcache/0001-mp-worker-heartbeat-from-registration.patch`:
+Tests that the LMCache worker heartbeat starts at readiness:
 after a vLLM worker has had no long prompt for over an hour, LMCache must
 still store and serve for it.
 

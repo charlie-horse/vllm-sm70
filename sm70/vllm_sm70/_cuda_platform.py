@@ -135,11 +135,9 @@ class Sm70CudaPlatform(CudaPlatform):
 
     @classmethod
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
-        # SM70 CUDA graph capture sizes and graph-memory profiling
-        # (vllm_sm70/graph_policy.py). Runs before upstream's
-        # _set_cudagraph_sizes; explicit user sizes win. Off with
-        # VLLM_SM70_GRAPH_CAPTURE_SIZES=0 /
-        # VLLM_SM70_GRAPH_MEMORY_POLICY=0.
+        # SM70 CUDA graph capture sizes (vllm_sm70/graph_policy.py). Runs
+        # before upstream's _set_cudagraph_sizes; explicit user sizes win.
+        # Off with VLLM_SM70_GRAPH_CAPTURE_SIZES=0.
         super().apply_config_platform_defaults(vllm_config)
         from vllm_sm70 import graph_policy
 
@@ -215,7 +213,7 @@ class Sm70CudaPlatform(CudaPlatform):
                     "VLLM_SM70_FLINT_FUSED_ROUTER=0 to use the upstream gate "
                     "and select_experts"
                 ) from e
-        # (3) Bind the V1 hidden-state sampler and create its device
+        # (3) Prepare the V2 hidden-state sampler and create its device
         #     counter here, never lazily during capture.
         #     A failure raises: if one TP rank silently fell back to upstream
         #     sampling while the other did not, their collectives would no
@@ -223,10 +221,10 @@ class Sm70CudaPlatform(CudaPlatform):
         #     VLLM_SM70_FLINT_SAMPLER=0 VLLM_SM70_GREEDY_TOKEN_FASTPATH=0 is
         #     the way to run without it.
         if _hidden_state_sampler_enabled():
-            from vllm_sm70 import sample_v1
+            from vllm_sm70 import sample_hook
 
             try:
-                sample_v1.prepare_worker(worker)
+                sample_hook.prepare_worker(worker)
             except Exception as e:
                 raise RuntimeError(
                     "vllm_sm70: preparing the K16 top-k sampler failed; set "
@@ -235,32 +233,23 @@ class Sm70CudaPlatform(CudaPlatform):
                 ) from e
         return None
 
-    # Hook from patches/0005, read once in the V1 GPUModelRunner.__init__.
+    # Hook from patches/0005, read once in the V2 GPUModelRunner.__init__.
     @classmethod
     def get_hidden_state_sampler(cls) -> Any:
         # TP-local exact top-k (k <= 20) sampling and vocab-parallel top-1
-        # for all-greedy batches, for models that opt in (sample_v1.py).
+        # for all-greedy batches, for models that opt in (sample_hook.py).
         # VLLM_SM70_FLINT_SAMPLER=0 turns top-k off,
         # VLLM_SM70_GREEDY_TOKEN_FASTPATH=0 (or Sm70Config, read in prepare)
         # turns top-1 off; with both off there is no hook (upstream).
         if not _hidden_state_sampler_enabled():
             return None
         from vllm_sm70 import envs
-        from vllm_sm70.sample_v1 import Sm70HiddenStateSampler
+        from vllm_sm70.sample_hook import Sm70HiddenStateSampler
 
         return Sm70HiddenStateSampler(
             topk=_flint_sampler_enabled(),
             greedy=bool(envs.VLLM_SM70_GREEDY_TOKEN_FASTPATH),
         )
-
-    # Hook from patches/0006, asked once by the V2 runner's init_speculator:
-    # the Inkling 2 DSpark draft's speculator, None for every other config
-    # or with VLLM_SM70_INKLING_DSPARK=0 (models/inkling2_sm70/draft.py).
-    @classmethod
-    def get_speculator_cls(cls, vllm_config: VllmConfig) -> Any:
-        from vllm_sm70.models.inkling2_sm70 import draft
-
-        return draft.speculator_cls(vllm_config)
 
     # Hook from patches/0004: asked on every MoE forward that holds
     # the gate; the provider caches its route per layer (vllm_sm70/router.py).

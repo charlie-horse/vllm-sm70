@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Teacher-forced logprob comparison for Flint, on this repo's build or the
-fork (cf9492a); imports only vllm, torch and stdlib, so one code path builds
-the fork envelope and gates ours. Flint's greedy output flips on last-bit
+"""Teacher-forced logprob comparison for Flint, on this repo's build or a
+reference build; imports only vllm, torch and stdlib, so one code path builds
+the reference envelope and gates ours. Flint's greedy output flips on last-bit
 differences (MoE top-6/256 routing), so fixed sequences are scored: decode
 (forced via ForceRefLogitsProcessor; raw_logprobs) and prefill (one pass).
 Subcommands (TP workers spawn, so all work runs under __main__):
@@ -12,7 +12,7 @@ Subcommands (TP workers spawn, so all work runs under __main__):
   envelope --scores-dir O --out env.json [--pairs P ...]
   greedy, compare-greedy, seqs-from-golden: free-run evidence (T4b, T5)
 Each score file comes from its own engine instance; gate rules: GATE_*,
-effective_anchor(). --hf-overrides selects FlintSm70ForCausalLM (not on fork).
+effective_anchor(). --hf-overrides selects FlintSm70ForCausalLM (this repo's build only).
 """
 import argparse
 import hashlib
@@ -23,14 +23,23 @@ import pathlib
 import re
 import sys
 
-try:  # vllm is only needed by gen/score; envelope/compare run anywhere
+# vllm is only needed by gen/score; envelope/compare run anywhere. This
+# repo's build has the V2 logits-processor API; the fork has the V1 API.
+try:
     import torch
-    from vllm.v1.sample.logits_processor import BatchUpdate, LogitsProcessor
-    from vllm.v1.sample.logits_processor.builtin import process_dict_updates
 except ImportError:  # pragma: no cover - plain-python envelope/compare
     torch = None
-    BatchUpdate = None
-    LogitsProcessor = object
+try:
+    from vllm.v1.worker.gpu.sample.logits_processor import (
+        LogitsProcessor as V2LogitsProcessor,
+    )
+except ImportError:
+    V2LogitsProcessor = None
+try:
+    from vllm.v1.sample.logits_processor import LogitsProcessor as V1LogitsProcessor
+    from vllm.v1.sample.logits_processor.builtin import process_dict_updates
+except ImportError:
+    V1LogitsProcessor = None
     process_dict_updates = None
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
@@ -94,7 +103,7 @@ GATE_MAX_FACTOR = 1.5  # ours max <= GATE_MAX_FACTOR x anchor max (both metrics)
 # ours count > OVER_1_0 <= max(1, ceil(GATE_COUNT_FACTOR x anchor count))
 GATE_COUNT_FACTOR = 1.5
 # Pooled-mean gate (T4a/T4d/T7, on top of the per-set gates): ours
-# n-weighted mean over all sets <= POOLED_FACTOR x the fork's pooled mean for
+# n-weighted mean over all sets <= POOLED_FACTOR x the reference pooled mean for
 # the pair and metric. It catches a 1% MoE decode bias that the per-set gates
 # miss. Never raise it: a build that trips it below POOLED_INVESTIGATE is a
 # real numeric change to investigate.
@@ -102,8 +111,8 @@ POOLED_FACTOR = 1.25
 POOLED_INVESTIGATE = 1.30
 FACTOR = GATE_MEAN_FACTOR  # the T4_ENVELOPE_FACTOR the tests assert on
 ANCHOR_REDUCE = max  # anchor = ANCHOR_REDUCE over the per-set mean / max
-# Which fork pair anchors each gate (T4d: ours graphs vs fork graphs; T5's
-# near-tie rule reuses T4d's).
+# Which reference pair anchors each gate (T4d: ours graphs vs reference
+# graphs; T5's near-tie rule reuses T4d's).
 GATE_ANCHOR_PAIR = {"T4a": "eager_vs_graphs", "T4d": "eager_vs_graphs",
                     "T4e": "eager_vs_graphsonly", "T7": "fused_vs_unfused"}
 NOISE_PAIR = "eager_vs_eager"  # engine-instance noise, printed on every line
@@ -124,34 +133,93 @@ class EnvelopeError(ValueError):
 # --------------------------------------------------------------------------
 # Forced decoding
 # --------------------------------------------------------------------------
-class ForceRefLogitsProcessor(LogitsProcessor):
-    """V1 batch-level logits processor that forces a fixed continuation.
+def validate_force_params(sampling_params) -> None:
+    """Reject a malformed forced reference at request admission."""
+    ref = (sampling_params.extra_args or {}).get(FORCE_KEY)
+    if ref is None:
+        return
+    if not isinstance(ref, (list, tuple)) or not ref or not all(
+        isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in ref
+    ):
+        raise ValueError(f"extra_args[{FORCE_KEY!r}] must be a non-empty list of token ids")
+    if sampling_params.max_tokens is not None and sampling_params.max_tokens > len(ref):
+        raise ValueError(
+            f"max_tokens {sampling_params.max_tokens} > forced reference length {len(ref)}"
+        )
+
+
+def force_rows(logits, rows: list[int], toks: list[int]):
+    """Set each row in ``rows`` to -inf except its token in ``toks`` (0)."""
+    if not rows:
+        return logits
+    r = torch.tensor(rows, dtype=torch.long).to(logits.device)
+    t = torch.tensor(toks, dtype=torch.long).to(logits.device)
+    logits[r] = float("-inf")
+    logits[r, t] = 0.0
+    return logits
+
+
+class ForceRefV2LogitsProcessor(V2LogitsProcessor or object):
+    """V2 logits processor that forces a fixed continuation.
 
     A request opts in with ``SamplingParams(extra_args={"m5_force": ids})``.
-    At each sampling step the request's step index is the length of its
-    running output-token list (the list vLLM hands over in
-    BatchUpdate.added; with async scheduling the runner replaces the -1
-    placeholders before the processors run). Its logits row is set to -inf
-    except the reference token for that step (set to 0), so greedy sampling
-    picks exactly the reference. The processor is not argmax-invariant, so
-    the sampler applies it for greedy requests too (after the raw logprobs
-    were taken). Rows without the key, or past the end of their reference,
-    are left untouched.
+    A logits row samples output token number
+    ``total_len - prompt_len + local_pos`` of its request slot. Its row is
+    set to -inf except the reference token for that step (0), so greedy
+    sampling picks exactly the reference. The sampler applies custom
+    processors after the raw logprobs are taken. Rows without the key, or
+    past the end of their reference, are left untouched.
     """
 
     @classmethod
     def validate_params(cls, sampling_params):
-        ref = (sampling_params.extra_args or {}).get(FORCE_KEY)
+        validate_force_params(sampling_params)
+
+    def __init__(self, vllm_config, req_states):
+        self.req_states = req_states
+        # request slot -> reference ids
+        self.forced: dict[int, list[int]] = {}
+
+    def add_request(self, req_idx: int, sampling_params) -> bool:
+        ref = (getattr(sampling_params, "extra_args", None) or {}).get(FORCE_KEY)
         if ref is None:
-            return
-        if not isinstance(ref, (list, tuple)) or not ref or not all(
-            isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in ref
-        ):
-            raise ValueError(f"extra_args[{FORCE_KEY!r}] must be a non-empty list of token ids")
-        if sampling_params.max_tokens is not None and sampling_params.max_tokens > len(ref):
-            raise ValueError(
-                f"max_tokens {sampling_params.max_tokens} > forced reference length {len(ref)}"
-            )
+            self.forced.pop(req_idx, None)  # the slot may be reused
+            return False
+        self.forced[req_idx] = list(ref)
+        return True
+
+    def targets(self, ctx) -> tuple[list[int], list[int]]:
+        """(rows, tokens) to force at this step."""
+        slots = ctx.expanded_idx_mapping.long()
+        rs = self.req_states
+        steps = rs.total_len.gpu[slots] - rs.prompt_len.gpu[slots]
+        steps = (steps + ctx.expanded_local_pos).tolist()
+        rows, toks = [], []
+        for row, (slot, step) in enumerate(zip(slots.tolist(), steps)):
+            ref = self.forced.get(slot)
+            if ref is not None and step < len(ref):
+                rows.append(row)
+                toks.append(ref[step])
+        return rows, toks
+
+    def apply(self, logits, ctx):
+        if not self.forced:
+            return logits
+        return force_rows(logits, *self.targets(ctx))
+
+
+class ForceRefV1LogitsProcessor(V1LogitsProcessor or object):
+    """V1 (fork) batch-level version of ForceRefV2LogitsProcessor.
+
+    The step index is the length of the request's running output-token list
+    (the list vLLM hands over in BatchUpdate.added; with async scheduling
+    the runner replaces the -1 placeholders before the processors run).
+    Not argmax-invariant, so the sampler applies it for greedy requests too.
+    """
+
+    @classmethod
+    def validate_params(cls, sampling_params):
+        validate_force_params(sampling_params)
 
     def __init__(self, vllm_config, device, is_pin_memory):
         self.device = device
@@ -183,14 +251,15 @@ class ForceRefLogitsProcessor(LogitsProcessor):
     def apply(self, logits):
         if not self.forced:
             return logits
-        rows, toks = self.targets()
-        if not rows:
-            return logits
-        r = torch.tensor(rows, dtype=torch.long).to(logits.device)
-        t = torch.tensor(toks, dtype=torch.long).to(logits.device)
-        logits[r] = float("-inf")
-        logits[r, t] = 0.0
-        return logits
+        return force_rows(logits, *self.targets())
+
+
+# The processor FORCE_FQCN names: the API this vllm has.
+ForceRefLogitsProcessor = (
+    ForceRefV2LogitsProcessor
+    if V2LogitsProcessor is not None or V1LogitsProcessor is None
+    else ForceRefV1LogitsProcessor
+)
 
 
 def ensure_importable() -> None:
@@ -392,15 +461,15 @@ def pooled_gate(ours_by_set: dict, anchor: dict, factor=None) -> tuple[str, list
                + REBUILD_HINT)
         return msg + " -> FAIL", [msg]
     ours = pooled_mean(ours_by_set.values())
-    fork = anchor["pooled_mean"]
-    ratio = ours / fork if fork > 0 else (0.0 if ours == 0 else math.inf)
-    limit = f * fork + EPS
+    ref = anchor["pooled_mean"]
+    ratio = ours / ref if ref > 0 else (0.0 if ours == 0 else math.inf)
+    limit = f * ref + EPS
     ok = ours <= limit
-    text = (f"pooled over {len(ours_by_set)} sets: ours mean={ours:.4g} | fork pooled "
-            f"mean={fork:.4g} | ratio {ratio:.3f} | limit {f}x = {limit:.4g}")
+    text = (f"pooled over {len(ours_by_set)} sets: ours mean={ours:.4g} | reference pooled "
+            f"mean={ref:.4g} | ratio {ratio:.3f} | limit {f}x = {limit:.4g}")
     if ok:
         return text + " -> PASS", []
-    bad = f"pooled mean {ours:.4g} > {f} x fork pooled {fork:.4g} (ratio {ratio:.3f})"
+    bad = f"pooled mean {ours:.4g} > {f} x reference pooled {ref:.4g} (ratio {ratio:.3f})"
     if ratio < POOLED_INVESTIGATE:
         bad += (f"; under {POOLED_INVESTIGATE}x: investigate as a real numeric change, "
                 "never raise POOLED_FACTOR")
@@ -466,8 +535,8 @@ def build_envelope(scores_dir, min_sets: int = MIN_SETS, pairs=None) -> dict:
                                 pairs, min_sets)
 
 
-REBUILD_HINT = ("rebuild it from the fork scores (CPU only, seconds): "
-                "`m5_teacher_forced.py envelope --scores-dir <fork scores> --out <envelope>`")
+REBUILD_HINT = ("rebuild it from the reference scores (CPU only, seconds): "
+                "`m5_teacher_forced.py envelope --scores-dir <reference scores> --out <envelope>`")
 
 
 def effective_anchor(env: dict, pair: str, metric: str, scores_dir=None) -> dict:
@@ -477,12 +546,12 @@ def effective_anchor(env: dict, pair: str, metric: str, scores_dir=None) -> dict
     fragile MoE routing position lands in whichever metric it happens to hit.
 
     Fails closed (EnvelopeError) when the envelope lacks the pair or metric,
-    or predates the over_1_0 counts. scores_dir (the fork scores) only makes
+    or predates the over_1_0 counts. scores_dir (the reference scores) only makes
     the missing-pair message name the missing files."""
     by_metric = (env.get("pairs") or {}).get(pair)
     if not by_metric:
         a, b = PAIRS.get(pair, ("?", "?"))
-        msg = (f"the envelope has no {pair!r} pair; it needs the fork scores "
+        msg = (f"the envelope has no {pair!r} pair; it needs the reference scores "
                f"setK/{a}.json and setK/{b}.json for every set")
         if scores_dir is not None:
             root = pathlib.Path(scores_dir)
@@ -515,7 +584,7 @@ def effective_anchor(env: dict, pair: str, metric: str, scores_dir=None) -> dict
 
 def sequence_anchor(env: dict, pair: str, metric: str) -> dict:
     """The gate anchor for a check over ONE sequence (T5 rule (b)):
-    mean = the fork's largest per-sequence mean for (pair, metric)
+    mean = the reference's largest per-sequence mean for (pair, metric)
     (a 64-token mean is noisier than a 512-token set mean); max and the count
     above OVER_1_0 as effective_anchor (union over the pair's metrics).
     Fails closed on an envelope without seq_mean_max."""
@@ -586,7 +655,7 @@ def limits_text(anchor: dict) -> str:
     by = anchor.get("max_by_metric") or {}
     over = (", ".join(f"{m} {v:.4g}" for m, v in by.items())
             if by else "+".join(anchor["max_over"]))
-    basis = (" fork per-sequence max mean" if anchor.get("mean_basis") == "per-sequence"
+    basis = (" reference per-sequence max mean" if anchor.get("mean_basis") == "per-sequence"
              else "")
     return (f"limits mean<={lim['mean']:.4g} ({GATE_MEAN_FACTOR}x{basis}), "
             f"max<={lim['max']:.4g} ({GATE_MAX_FACTOR}x max over {over}), "
@@ -595,17 +664,17 @@ def limits_text(anchor: dict) -> str:
 
 
 def gate_line(tag: str, label: str, m: str, k, ours: dict, anchor: dict,
-              ours_noise: dict | None = None, fork_noise: dict | None = None,
+              ours_noise: dict | None = None, ref_noise: dict | None = None,
               ) -> tuple[str, list[str]]:
     """One verdict line: ours, ours-instance-noise (ours_eager_vs_eager, this
-    set), the fork's instance noise (fork_eager_vs_eager anchor), the gate
+    set), the reference's instance noise (ref_eager_vs_eager anchor), the gate
     anchor and the effective limits, with the counts above OVER and OVER_1_0
     nats."""
     bad = gate_failures(ours, anchor)
     line = (
         f"{tag} {label} {m} set{k}: {_brief('ours', ours)} | "
         f"{_brief('ours_eager_vs_eager', ours_noise)} | "
-        f"{_brief('fork_eager_vs_eager', fork_noise)} | {_brief('anchor', anchor)} | "
+        f"{_brief('ref_eager_vs_eager', ref_noise)} | {_brief('anchor', anchor)} | "
         f"{limits_text(anchor)} -> "
         + ("PASS" if not bad else "FAIL: " + "; ".join(bad))
     )

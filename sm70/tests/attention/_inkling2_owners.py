@@ -18,7 +18,7 @@ CONFIG = (
 
 
 def text_config():
-    from vllm_sm70.models.inkling2_sm70.configs import Inkling2ModelConfig
+    from vllm.models.inkling2.configs import Inkling2ModelConfig
 
     return Inkling2ModelConfig(**json.loads(CONFIG.read_text())["text_config"])
 

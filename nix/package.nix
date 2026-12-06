@@ -56,7 +56,7 @@ let
     vllmSrc = src;
   };
 
-  # LMCache 0.5.6 from the sdist for sm_70 (./lmcache-build.nix).
+  # LMCache 0.5.9 from the sdist for sm_70 (./lmcache-build.nix).
   lmcacheBuild = import ./lmcache-build.nix {
     inherit pkgs lib cuda buildVenv site;
   };
@@ -197,9 +197,6 @@ let
         # flashinfer_sampler_supported() imports flashinfer before checking
         # the GPU (v1/sample/ops/topk_topp_sampler.py:117-124); flashinfer is
         # not in the env (sm80+), so default it off.
-        # VLLM_USE_V2_MODEL_RUNNER defaults to 0 (V1): the sm70 sampler hook
-        # targets V1. Unset, vLLM picks V2 whenever no unsupported feature is
-        # on (config/vllm.py:748-765). Set it to 1 to run V2.
         for exe in python vllm lmcache; do
           args=(--argv0 ${venv}/bin/python)
           [ $exe = vllm ] && args+=(--add-flags "-m vllm.entrypoints.cli.main")
@@ -210,7 +207,6 @@ let
             --set CUDA_PATH ${cuda.cudatoolkit} \
             --set-default TRITON_PTXAS_PATH ${cuda.cudatoolkit}/bin/ptxas \
             --set-default VLLM_USE_FLASHINFER_SAMPLER 0 \
-            --set-default VLLM_USE_V2_MODEL_RUNNER 0 \
             --set TRITON_LIBCUDA_PATH /run/opengl-driver/lib \
             --set CC ${cuda.backendStdenv.cc}/bin/cc \
             --set CXX ${cuda.backendStdenv.cc}/bin/c++ \

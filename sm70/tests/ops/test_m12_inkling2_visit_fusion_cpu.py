@@ -111,6 +111,7 @@ def test_kill_switch_only_zero_turns_the_route_off(monkeypatch, value, enabled):
         assert fusion.on_decode(torch.zeros(1, 4), True) is False
 
 
+@pytest.mark.integration
 def test_interpreted_suite():
     """Run this module again with TRITON_INTERPRET=1 (Triton reads it at
     import) and require the interpreted cases to pass, none skipped."""

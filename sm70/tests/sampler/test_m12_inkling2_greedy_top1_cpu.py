@@ -135,7 +135,7 @@ def _tokens(env, values: torch.Tensor, tp: int, soft_cap=CAP) -> list[torch.Tens
 
 def test_switch_and_opt_in(env, monkeypatch):
     from vllm_sm70.models.inkling2_sm70 import greedy
-    from vllm_sm70.sample_v1 import MODEL_OPT_IN
+    from vllm_sm70.sample_hook import MODEL_OPT_IN
 
     cls = _model().Inkling2LoopSm70ForConditionalGeneration
     model = object.__new__(cls)
@@ -245,6 +245,7 @@ def test_interpreted_pick_order():
 # --- interpreted child run ------------------------------------------------------------
 
 
+@pytest.mark.integration
 def test_interpreted_suite():
     """Run this module again with TRITON_INTERPRET=1 (Triton reads it at
     import) and require the interpreted cases to pass, none skipped."""

@@ -114,7 +114,7 @@ def test_schema_matches_m3_call():
     )
 
 
-def test_cu_has_no_fork_only_paths():
+def test_cu_has_no_standalone_or_policy_paths():
     text = CU.read_text()
     code = re.sub(r"//[^\n]*", "", text)
     for gone in ("VLLM_NVFP4_TM_GEMV_STANDALONE", "_tm_gemv_dev", "native_policy"):

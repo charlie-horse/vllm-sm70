@@ -20,6 +20,7 @@ import pytest
 pytest.importorskip("torch")
 pytest.importorskip("vllm")
 import torch
+import vllm.config.vllm as vllm_config_module
 import vllm.model_executor.layers.quantization as me_quant
 import vllm.platforms
 from vllm.model_executor.layers.quantization import modelopt as up_modelopt
@@ -143,7 +144,10 @@ def device(monkeypatch):
     def _set(major: int, minor: int, ops: bool = True):
         cls = type("Dev", (_FakeCuda,), {})
         cls.capability = DeviceCapability(major, minor)
-        monkeypatch.setattr(vllm.platforms, "_current_platform", cls())
+        dev = cls()
+        monkeypatch.setattr(vllm.platforms, "_current_platform", dev)
+        # vllm/config/vllm.py binds current_platform when it is imported.
+        monkeypatch.setattr(vllm_config_module, "current_platform", dev)
         sm70 = (major, minor) == (7, 0)
         monkeypatch.setattr(sm70_platform, "all_visible_gpus_are_sm70", lambda: sm70)
         monkeypatch.setattr(_ext, "is_loaded", lambda: ops)
@@ -272,7 +276,10 @@ def test_process_weights_calls_prepare(nvl, mock_tm):
     assert int(qweight[1, 3]) == int(packed[3, 0] >> 4)
     assert int(qweight[0, 3]) == int(packed[3, 0] & 15)
     assert torch.equal(scales, (block.float().t() * g).half())
-    assert not hasattr(layer, "input_scale") and not hasattr(layer, "weight_scale_2")
+    # Upstream retires input_scale and weight_scale_2: they stay registered,
+    # but no kernel reads them.
+    assert layer.input_scale.retired is True
+    assert layer.weight_scale_2.retired is True
     assert layer.weight.numel() == 0 and layer.weight_scale.numel() == 0
     st = getattr(layer, nvl.STATE_ATTR)
     assert (st.k_ld, st.q_ld, st.output_size) == (32 * 512, 2048, 2048)

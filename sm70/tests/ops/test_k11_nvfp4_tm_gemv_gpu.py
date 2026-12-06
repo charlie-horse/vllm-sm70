@@ -105,7 +105,8 @@ def test_prepare_meta_matches_the_gemv_gate(layers, tm):
 @torch.inference_mode()
 def test_gemv_matches_fp32_reference_and_turbomind(layers, name, m):
     p = layers[name]
-    x = torch.randn(m, p.k, device="cuda").half()
+    gen = torch.Generator(device="cuda").manual_seed(1000 + m)
+    x = torch.randn(m, p.k, device="cuda", generator=gen).half()
     out = p.gemv(x)
     reference = x.float() @ p.reference
     turbomind = p.turbomind(x)

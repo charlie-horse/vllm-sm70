@@ -1,4 +1,4 @@
-# Python env for UNPATCHED vLLM v0.33.0 built from source for Tesla V100 (sm_70).
+# Python env for UNPATCHED vLLM v0.35.0rc1 built from source for Tesla V100 (sm_70).
 # vLLM itself is NOT a dependency: it is built from source and put on PYTHONPATH.
 # Runtime deps = requirements/common.txt + requirements/cuda.txt, minus the
 # sm80+/cu13-only/optional packages (see "Dropped" below).
@@ -9,7 +9,7 @@ requires-python = "==3.13.*"
 dependencies = [
   # --- torch stack (cu126 index; torch 2.14 is the last release with sm_70) ---
   "torch==2.14.0",            # pulls cuda-toolkit[...]==12.6.3, cuda-bindings<13, nvidia-*-cu12, triton~=3.8.0
-  "torchvision==0.29.0",      # Requires-Dist torch==2.14.0
+  "torchvision==0.29.1",      # Requires-Dist torch==2.14.0; newest cu126 build
   "triton==3.8.0",
   # --- requirements/cuda.txt (kept) ---
   "numba==0.65.0",            # n-gram spec decode
@@ -25,9 +25,9 @@ dependencies = [
   "tqdm",
   "blake3",
   "py-cpuinfo",
-  "transformers>=5.16.1,<5.21.0",
-  "huggingface_hub>=1.31.0",
-  "tokenizers>=0.23.2",
+  "transformers>=5.16.1,<5.26.0",
+  "huggingface_hub>=2.0.0",
+  "tokenizers>=0.23.3",
   "safetensors>=0.6.2",
   "protobuf>=5.29.6,!=6.30.*,!=6.31.*,!=6.32.*,!=6.33.0.*,!=6.33.1.*,!=6.33.2.*,!=6.33.3.*,!=6.33.4.*",
   "fastapi[standard]>=0.133.0,<0.137.0",
@@ -41,24 +41,23 @@ dependencies = [
   "pillow>=13.0.0",
   "prometheus-fastapi-instrumentator>=8.0.0",
   "tiktoken>=0.6.0",
-  "lm-format-enforcer==0.11.3",
   "llguidance>=1.7.0,<1.8.0",
   "outlines_core==0.2.14",
   "lark==1.2.2",
-  "xgrammar==0.2.8",          # eager import (vllm/parser/harmony.py:13)
+  "xgrammar==0.2.9",          # eager import (vllm/parser/harmony.py:13)
   "typing_extensions>=4.10",
-  "filelock>=3.20.3",
+  "filelock>=4.2.4",
   "partial-json-parser",
   "jsonschema>=4.23.0",
   "pyzmq>=25.0.0",
   "msgspec",
-  "mistral_common[image]>=1.11.6",
+  "mistral_common[image]>=1.13.0",
   "opencv-python-headless>=4.13.0",
   "pyyaml",
   "six>=1.16.0",
   "setuptools>=78.1.1,<81.0.0",  # used by triton at runtime
   "einops",
-  "compressed-tensors==0.17.0",  # eager import (quantization/compressed_tensors/utils.py:7)
+  "compressed-tensors==0.20.1",  # eager import (quantization/compressed_tensors/utils.py:7)
   "depyf==0.20.0",
   "cloudpickle",
   "watchfiles",
@@ -72,21 +71,21 @@ dependencies = [
   "anthropic>=0.71.0",
   "model-hosting-container-standards>=0.1.14,<1.0.0",
   "mcp>=2.2.0,<3.0.0",
-  "opentelemetry-sdk>=1.27.0",
-  "opentelemetry-api>=1.27.0",
-  "opentelemetry-exporter-otlp>=1.27.0",
+  "opentelemetry-sdk>=1.45.1",
+  "opentelemetry-api>=1.45.1",
+  "opentelemetry-exporter-otlp>=1.45.1",
   "opentelemetry-semantic-conventions-ai>=0.4.1",
 ]
 # Dropped from requirements/cuda.txt (sm80+ / cu13-only / optional, all lazily imported):
 #   flashinfer-python, tilelang, nvidia-cudnn-frontend, fastsafetensors,
 #   instanttensor, nvidia-cutlass-dsl[cu13], quack-kernels, tokenspeed-mla,
-#   humming-kernels[cu13], PyNvVideoCodec, torchcodec, torchaudio (2.11.0 is built
+#   humming-kernels[cu13], PyNvVideoCodec, torchcodec, torchaudio (2.11.x is built
 #   against torch 2.11; only audio models import it).
 # apache-tvm-ffi is not a direct dependency (cuda.txt pins 0.1.11), but xgrammar
 # pulls it in, so uv.lock has 0.1.15.post2.
 
 [dependency-groups]
-# Runtime deps of LMCache 0.5.6 (built from the sdist, ../lmcache-build.nix) on
+# Runtime deps of LMCache 0.5.9 (built from the sdist, ../lmcache-build.nix) on
 # our paths (`lmcache server`, the MP connector, the UI) that vLLM's set lacks.
 # A group, not [project] dependencies, so buildVenv (and with it the vLLM tree
 # and sm70-ext) is unchanged; only the runtime venv adds them.

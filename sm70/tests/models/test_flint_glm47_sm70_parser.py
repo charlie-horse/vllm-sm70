@@ -5,12 +5,11 @@ What: the parser registers as "glm47_sm70" (on import, and from
   vllm_sm70.models.register()). On a Flint-style template (the generation
   prompt stops at <|assistant|>) it sees that the model opens <think> and
   keeps extraction on even with enable_thinking=False / thinking=False, full
-  and streaming. The fork cf9492a cases (tests/reasoning/
-  test_glm47_reasoning_parser.py MODEL_OPENS_CASES) give the same
+  and streaming. The MODEL_OPENS_CASES give the expected
   reasoning/content. A GLM-4.7 template (prompt opens <think>) still honours
-  the switch. adjust_request keeps special tokens. Upstream v0.33.0 "glm47"
+  the switch. adjust_request keeps special tokens. Upstream "glm47"
   leaks "<think>" into content for the same Flint request.
-The tokenizer is a byte-level BPE built in memory (fork test helper).
+The tokenizer is a byte-level BPE built in memory.
 """
 
 from __future__ import annotations
@@ -208,7 +207,7 @@ def test_flint_template_keeps_reasoning_whatever_the_switch(kwargs, streaming):
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full", "stream"])
 def test_upstream_glm47_leaks_think_into_content(streaming):
-    """The bug this module fixes (upstream v0.33.0 behaviour, pinned)."""
+    """The bug this module fixes (upstream behaviour, pinned)."""
     kw = {"chat_template_kwargs": {"enable_thinking": False}}
     up = _parser(name="glm47", **kw)
     ours = _parser(**kw)
@@ -227,7 +226,7 @@ def test_prompt_opens_template_still_honours_the_switch():
     assert off.extract_reasoning("Answer.", request=None) == (None, "Answer.")
 
 
-# ------------------------------------------------- fork cf9492a cases
+# ------------------------------------------------- model-opens-think cases
 
 # The model opens <think> itself, so output without it is the answer.
 # Each case: output, reasoning, content, is_reasoning_end(output).
@@ -295,7 +294,7 @@ MODEL_OPENS_CASES = {
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full", "stream"])
 @pytest.mark.parametrize("case", MODEL_OPENS_CASES.keys())
-def test_model_opens_think_matches_fork(case, streaming):
+def test_model_opens_think_cases(case, streaming):
     output, reasoning, content, is_end = MODEL_OPENS_CASES[case]
     parser = _parser()
     assert _extract(parser, output, streaming) == (reasoning, content)

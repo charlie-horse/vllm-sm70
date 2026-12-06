@@ -32,7 +32,7 @@ TINY = (
 
 
 def tiny_text_config():
-    from vllm_sm70.models.inkling2_sm70.configs import Inkling2ModelConfig
+    from vllm.models.inkling2.configs import Inkling2ModelConfig
 
     return Inkling2ModelConfig(**json.loads(TINY.read_text())["text_config"])
 
@@ -61,7 +61,7 @@ class _Pages:
     """One paged cache: its tensor, the builder and each request's blocks."""
 
     def __init__(self, owner, owner_config, builder_config, width, blocks, gen):
-        spec = owner.get_kv_cache_spec(owner_config)
+        spec = owner.get_kv_cache_config(owner_config).spec
         self.owner = owner
         self.block_size = spec.block_size
         owner.kv_cache = torch.full(

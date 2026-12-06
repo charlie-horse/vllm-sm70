@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Flint (RecursiveSI/flint, ModelOpt W4A16 NVFP4) on SM70.
 
-``FlintSm70ForCausalLM`` (model.py) runs on upstream v0.33.0 layers, with FP16
+``FlintSm70ForCausalLM`` (model.py) runs on upstream vLLM layers, with FP16
 rescaling (fp16_rescale.py), the engine-config hook (config.py) and the fused
 q/k norm + RoPE + KV write of vllm_sm70/flint/qk_norm_rope_kv.py. It reuses
 upstream's ``vllm.models.flint.configs.FlintConfig``.

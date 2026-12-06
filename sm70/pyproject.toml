@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "vllm-sm70"
 version = "0.1.0"
-description = "Volta (SM70) kernels and plugins for vLLM v0.33.0"
+description = "Volta (SM70) kernels and plugins for vLLM"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 # Entry points come from nix-entry_points.txt (single source of truth),
@@ -26,6 +26,7 @@ norecursedirs = [".*", "build", "dist", "*.egg", "venv", "reference"]
 markers = [
   "gpu: needs an SM70 GPU (deselect with -m 'not gpu')",
   "slow: long-running benchmark (deselect with -m 'not slow')",
+  "integration: runs kernels or several parts together, too slow for the unit run (deselect with -m 'not integration')",
 ]
 
 [tool.ruff]

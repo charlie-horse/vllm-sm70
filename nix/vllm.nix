@@ -13,7 +13,7 @@
 #   vllmGguf   `vllm` with vllm-gguf-plugin and gguf-py on PYTHONPATH
 #              (./gguf-build.nix), so it can serve GGUF models.
 
-# vllm/python/lmcache/tree come from ./package.nix. LMCache 0.5.6 is built
+# vllm/python/lmcache/tree come from ./package.nix. LMCache 0.5.9 is built
 # from the sdist for sm_70 (./lmcache-build.nix, with ./patches/lmcache) and
 # sits on the wrapper's PYTHONPATH, so bin/lmcache and lmcacheUi's bin/python
 # are the same wrapper as bin/vllm.

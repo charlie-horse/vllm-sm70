@@ -126,25 +126,31 @@ def test_visit_to_cache_mapping(built):
 
 
 def test_attention_specs(built):
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        SlidingWindowManager,
+    )
 
     owners, vllm_config = built
     local = set(text_config().local_layer_ids)
-    kinds = {SlidingWindowSpec: 0, FullAttentionSpec: 0}
+    kinds = {SlidingWindowManager: 0, FullAttentionManager: 0}
     for (layer, _), owner in owners.attn.items():
-        spec = owner.get_kv_cache_spec(vllm_config)
-        kinds[type(spec)] += 1
-        assert (layer in local) == isinstance(spec, SlidingWindowSpec)
+        layer_config = owner.get_kv_cache_config(vllm_config)
+        spec = layer_config.spec
+        kinds[layer_config.manager_cls] += 1
+        assert (layer in local) == (layer_config.manager_cls is SlidingWindowManager)
         if layer in local:
-            assert spec.sliding_window == 1024
+            assert layer_config.manager_config.params.sliding_window == 1024
+        # The builders read the window from the spec.
+        assert spec.sliding_window == (1024 if layer in local else None)
         assert (spec.block_size, spec.num_kv_heads, spec.head_size) == (BLOCK, 4, 128)
         assert spec.dtype == torch.float16
         assert spec.page_size_bytes == PAGE
-    assert kinds == {SlidingWindowSpec: 40, FullAttentionSpec: 8}
+    assert kinds == {SlidingWindowManager: 40, FullAttentionManager: 8}
 
 
 def test_conv_specs_and_stream_layout(built):
-    from vllm.v1.kv_cache_interface import SlidingWindowSpec
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
     from vllm_sm70.models.inkling2_sm70.cache import (
         STREAM_ATTN,
@@ -155,9 +161,11 @@ def test_conv_specs_and_stream_layout(built):
 
     owners, vllm_config = built
     for owner in owners.conv.values():
-        spec = owner.get_kv_cache_spec(vllm_config)
-        assert type(spec) is SlidingWindowSpec
-        assert (spec.sliding_window, spec.block_size) == (4, 4)
+        layer_config = owner.get_kv_cache_config(vllm_config)
+        spec = layer_config.spec
+        assert layer_config.manager_cls is SlidingWindowManager
+        window = layer_config.manager_config.params.sliding_window
+        assert (window, spec.sliding_window, spec.block_size) == (4, 4, 4)
         assert (spec.num_kv_heads, spec.head_size, spec.head_size_v) == (4, 2048, 0)
         assert spec.dtype == torch.float16
         assert spec.page_size_bytes == PAGE
@@ -185,9 +193,9 @@ def test_planner_gives_12_groups_of_8_with_equal_pages(built, layout):
     from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
     owners, owner_config = built
-    specs = owners.kv_cache_specs(owner_config)
+    specs = owners.kv_cache_configs(owner_config)
     assert len(specs) == 96
-    assert {spec.page_size_bytes for spec in specs.values()} == {PAGE}
+    assert {c.spec.page_size_bytes for c in specs.values()} == {PAGE}
 
     cache_config = CacheConfig(block_size=BLOCK, enable_prefix_caching=True)
     cache_config.kv_cache_layout = layout
@@ -208,8 +216,9 @@ def test_planner_gives_12_groups_of_8_with_equal_pages(built, layout):
     assert len(groups) == 12
     assert all(len(group.layer_names) == 8 for group in groups)
     assert sorted(n for g in groups for n in g.layer_names) == sorted(specs)
-    assert {g.kv_cache_spec.page_size_bytes for g in groups} == {PAGE}
-    assert {g.kv_cache_spec.page_size_padded for g in groups} == {None}
+    group_specs = [s for g in groups for s in g.kv_cache_specs.values()]
+    assert {s.page_size_bytes for s in group_specs} == {PAGE}
+    assert {s.page_size_padded for s in group_specs} == {None}
     # A group holds one kind of owner.
     for group in groups:
         assert len({".conv_state" in name for name in group.layer_names}) == 1
@@ -239,4 +248,4 @@ def test_tp1_keeps_all_heads_and_halves_the_conv_width():
     conv = owners.conv[0, 0]
     assert (conv.num_kv_heads, conv.head_size) == (8, 1024)
     assert conv.stream_ranges[2:] == ((256, 288), (544, 288))
-    assert owners.attn[0, 0].get_kv_cache_spec(vllm_config).num_kv_heads == 8
+    assert owners.attn[0, 0].get_kv_cache_config(vllm_config).spec.num_kv_heads == 8

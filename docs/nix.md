@@ -36,8 +36,7 @@ inputs.vllm-sm70.inputs.nixpkgs.follows = "nixpkgs";
   `builtinModels` there.
 - A host `env` replaces the built-in `env` as a whole. Repeat
   `CUDA_DEVICE_ORDER` and `VLLM_SKIP_P2P_CHECK` from the built-in entry when
-  you set one (e.g. a kill switch). `v2ModelRunner` is a separate field and
-  survives an `env` override.
+  you set one (e.g. a kill switch).
 
 ## GGUF models
 
@@ -96,9 +95,8 @@ Serve rules:
 Client rules:
 
 - With `--tokenizer-mode inkling2_sm70`, a client that wants one tool call
-  per response sends `chat_template_kwargs: {"parallel_tool_calls": false}`.
-  The top-level `parallel_tool_calls: false` only trims the response to the
-  first call.
+  per response sends `parallel_tool_calls: false`, at the top level or in
+  `chat_template_kwargs`.
 - Without `--tokenizer-mode inkling2_sm70`, request text must not contain
   `<|unused_200054|>` when the request has images.
 - An image larger than `max_image_encoder_tokens` allows is scaled down,
@@ -122,8 +120,7 @@ serve one without DSpark (or with
    python -m vllm_sm70.models.inkling2_sm70.draft <target dir> <draft dir>
    ```
 
-2. Serve on the V2 runner (`v2ModelRunner = true`, i.e.
-   `VLLM_USE_V2_MODEL_RUNNER=1`) with
+2. Serve with
    `--speculative-config '{"method":"dspark","model":"<draft dir>","num_speculative_tokens":<draft block - 1>}'`.
    Any other speculative config is refused.
 3. Restage whenever the target checkpoint changes.

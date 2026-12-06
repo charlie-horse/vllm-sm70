@@ -675,8 +675,7 @@ def _inkling_tm_prefill_tile_off(name):
 
 
 def _inkling_dspark_off(name):
-    """The Inkling 2 hook refuses a staged DSpark draft and the speculator
-    hook has none; the accepted case is in
+    """The Inkling 2 hook refuses a staged DSpark draft; the accepted case is in
     tests/models/test_m12_inkling2_draft_cpu.py."""
     pytest.importorskip("vllm")
     from vllm_sm70.models.inkling2_sm70 import draft
@@ -686,7 +685,6 @@ def _inkling_dspark_off(name):
         method="dspark", draft_model_config=SimpleNamespace(hf_config=hf_config)
     )
     assert name in draft.speculative_rejection(spec, None)
-    assert draft.speculator_cls(SimpleNamespace(speculative_config=spec)) is None
 
 
 def _inkling_dspark_auto_off(name):
@@ -856,7 +854,8 @@ def _inkling_mixed_graph_off(name):
     comp = cfg.compilation_config
     assert comp.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
     assert comp.cudagraph_capture_sizes is None
-    assert comp.max_cudagraph_capture_size == 4
+    assert comp.max_cudagraph_capture_size is None
+    assert comp.decode_cudagraph_capture_request_sizes == [1, 2, 3, 4]
 
 
 def _inkling_merged_proj(name, on):
@@ -1175,16 +1174,16 @@ def test_auto_resolution_rules():
     )
 
 
-def test_fp8_moe_stage_constants_match_fork_resolution():
-    """Fork cf9492a Sm70MoEFormatConfig.resolve (vllm/config/sm70_moe.py
-    :319-452) with the unit's env (nothing set)."""
+def test_fp8_moe_stage_constants_default_resolution():
+    """The FP8 MoE stage constants as the MoE format resolves them with no
+    environment overrides set."""
     from vllm_sm70.config import CONSTANTS
 
-    assert CONSTANTS["MOE_SINGLE_TOKEN_REDUCE"] == "weighted"  # :393-397
-    assert CONSTANTS["MOE_SINGLE_TOKEN_W2"] == "indexed"  # :381-391
-    assert CONSTANTS["MOE_SINGLE_TOKEN_W13"] == ("dense",)  # :371-379
+    assert CONSTANTS["MOE_SINGLE_TOKEN_REDUCE"] == "weighted"
+    assert CONSTANTS["MOE_SINGLE_TOKEN_W2"] == "indexed"
+    assert CONSTANTS["MOE_SINGLE_TOKEN_W13"] == ("dense",)
     assert CONSTANTS["FP8_MOE_LEGACY_COMPACT"] is True
-    assert CONSTANTS["FP8_MOE_COMPACT_EXACT_LAYOUT"] is True  # :344-349
+    assert CONSTANTS["FP8_MOE_COMPACT_EXACT_LAYOUT"] is True
     assert CONSTANTS["FP8_MOE_COMPACT_NATIVE_UNPERMUTE"] is False
     assert CONSTANTS["FP8_MOE_COMPACT_DECOMPOSED"] is False
     assert CONSTANTS["FP8_MOE_BATCHED_GEMM"] is True

@@ -2,7 +2,7 @@
 """Inkling 2: when a DSpark engine speculates (inkling2_sm70/spec_policy.py).
 
 CPU only, no model. The batch-size schedule the engine-config hook sets
-from ``sm70.inkling2``, as v0.33's scheduler reads it (its dense lookup);
+from ``sm70.inkling2``, as vLLM's scheduler reads it (its dense lookup);
 the decode steps the cache builders treat as decode-only under it; the
 draft's graph manager built without it; and the inherited propose, which
 for a step that verifies no drafts stores the draft's context K/V and runs
@@ -84,7 +84,6 @@ def _engine(schedule=None, max_num_seqs=4):
     return SimpleNamespace(
         speculative_config=spec,
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
-        use_v2_model_runner=True,
     )
 
 
@@ -176,32 +175,35 @@ def test_steps_of_each_tier_are_decode_only(schedule, query_lens, pad_reqs, want
 # --- the speculator -----------------------------------------------------------
 
 
-def test_the_draft_graph_manager_is_built_without_the_schedule():
-    """Every draft step runs the whole block: v0.33's graph manager would
-    otherwise capture the schedule's tiers as draft query lengths."""
-    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+def test_the_draft_graph_manager_ignores_the_schedule():
+    """Every draft step runs the whole block: the draft's graph manager
+    captures one query length, the block, whatever the schedule."""
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.attention.backend import AttentionCGSupport
+    from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash
 
     from vllm_sm70.models.inkling2_sm70.speculator import Inkling2DSparkSm70Speculator
 
-    schedule = [(1, 1, K), (2, 4, 0)]
     spec = Inkling2DSparkSm70Speculator.__new__(Inkling2DSparkSm70Speculator)
-    spec.vllm_config = _engine(schedule)
-    seen = []
+    spec.vllm_config = _engine([(1, 1, K), (2, 4, 0)])
+    spec.device = "cpu"
+    spec.context_kv_only = False
+    spec.num_query_per_req = Q
+    spec.max_num_reqs = 16
+    spec.attn_cg_support = SimpleNamespace(
+        min_cg_support=AttentionCGSupport.UNIFORM_BATCH, min_cg_attn_backend=None
+    )
+    built = []
 
-    def init(self, mode):
-        seen.append(
-            self.vllm_config.speculative_config.num_speculative_tokens_per_batch_size
-        )
-        if mode == "boom":
-            raise RuntimeError(mode)
+    def manager(vllm_config, device, mode, decode_query_lens):
+        built.append((mode, decode_query_lens))
 
-    with mock.patch.object(DFlashSpeculator, "init_cudagraph_manager", init):
-        spec.init_cudagraph_manager("full")
-        with pytest.raises(RuntimeError):
-            spec.init_cudagraph_manager("boom")
-    assert seen == [None, None]
-    held = spec.vllm_config.speculative_config.num_speculative_tokens_per_batch_size
-    assert held is schedule
+    spec.vllm_config.scheduler_config = SimpleNamespace(max_num_seqs=16)
+    with mock.patch.object(dflash, "DFlashCudaGraphManager", manager):
+        spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+    ((mode, query_lens),) = built
+    assert mode == CUDAGraphMode.FULL_DECODE_ONLY
+    assert list(query_lens) == [Q]
 
 
 def test_a_step_without_drafts_stores_the_context_only(monkeypatch):
@@ -256,42 +258,73 @@ def test_a_step_without_drafts_stores_the_context_only(monkeypatch):
     fake.query_cudagraph_manager.run_fullgraph.assert_not_called()
 
 
-# --- the graphs v0.33's managers capture under the hook's sizes ---------------
+# --- the graphs vLLM's managers capture under the hook's sizes ---------------
 
 
-def _manager(sizes, schedule, max_num_seqs):
-    """v0.33's CudaGraphManager of a query length of Q, as the target's (with
-    the schedule) or the draft's (the speculator hides it) is built."""
+def _graphs(schedule, max_num_seqs):
+    """The (q, requests) decode graphs vLLM's CudaGraphManagers capture under
+    the hook's sizes, resolved by vLLM: the target's and the draft's."""
+    from vllm.config import VllmConfig
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.worker.gpu import cudagraph_utils as cu
 
-    spec = SimpleNamespace(num_speculative_tokens_per_batch_size=schedule)
-    spec.uses_dynamic_speculative_decoding = lambda: bool(
-        spec.num_speculative_tokens_per_batch_size
+    from vllm_sm70.models.inkling2_sm70.config import _cap_decode_graph_batch
+
+    spec = SimpleNamespace(
+        num_speculative_tokens_per_batch_size=schedule,
+        enable_adaptive_verification=False,
     )
+    spec.uses_dynamic_speculative_decoding = lambda: bool(schedule)
+    compilation = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        cudagraph_capture_sizes=None,
+        max_cudagraph_capture_size=None,
+        prefill_cudagraph_capture_token_sizes=None,
+        max_prefill_cudagraph_capture_tokens=None,
+        decode_cudagraph_capture_request_sizes=None,
+        max_decode_cudagraph_capture_requests=None,
+        max_decode_cudagraph_capture_tokens=None,
+        use_breakable_cudagraph=False,
+    )
+    scheduler = SimpleNamespace(max_num_seqs=max_num_seqs, max_num_batched_tokens=8192)
+    _cap_decode_graph_batch(compilation, scheduler, Q, schedule)
+    legacy = compilation.cudagraph_capture_sizes is not None
+    if not legacy:
+        # Upstream's shared default grid; FULL_DECODE_ONLY drops it.
+        compilation.cudagraph_capture_sizes = []
+        compilation.prefill_cudagraph_capture_token_sizes = []
     config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
-        compilation_config=SimpleNamespace(
-            cudagraph_capture_sizes=sizes, max_cudagraph_capture_size=sizes[-1]
-        ),
+        scheduler_config=scheduler,
+        compilation_config=compilation,
+        model_config=SimpleNamespace(max_model_len=4096),
         parallel_config=SimpleNamespace(tensor_parallel_size=1, data_parallel_size=1),
         speculative_config=spec,
         num_speculative_tokens=K,
+        uniform_decode_query_len=Q,
+        performance_mode="balanced",
         cache_config=SimpleNamespace(use_kda_recoverssm=False),
+        get_draft_decode_cudagraph_request_sizes=lambda: [],
     )
+    target_lens = VllmConfig.get_decode_cudagraph_query_lens(config, Q)
+    VllmConfig._split_cudagraph_capture_sizes(config, legacy, target_lens)
     pp = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    graphs = []
     with (
         mock.patch.object(cu, "get_pp_group", lambda: pp),
         mock.patch.object(cu.current_platform, "get_global_graph_pool", lambda: None),
     ):
-        manager = cu.CudaGraphManager(
-            config, torch.device("cpu"), CUDAGraphMode.FULL_DECODE_ONLY, Q
-        )
-    return {
-        (d.uniform_token_count, d.num_reqs)
-        for descs in manager._capture_descs.values()
-        for d in descs
-    }
+        for query_lens in (target_lens, {Q: max_num_seqs}):
+            manager = cu.CudaGraphManager(
+                config, torch.device("cpu"), CUDAGraphMode.FULL_DECODE_ONLY, query_lens
+            )
+            graphs.append(
+                {
+                    (d.uniform_token_count, d.num_reqs)
+                    for descs in manager._capture_descs.values()
+                    for d in descs
+                }
+            )
+    return graphs
 
 
 @pytest.mark.parametrize(
@@ -304,16 +337,11 @@ def test_every_decode_step_has_a_graph(max_num_seqs, max_reqs, tokens):
     draft has no graph of another query length."""
     from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
-    from vllm_sm70.models.inkling2_sm70.config import (
-        DECODE_GRAPH_MAX_BATCH,
-        _schedule_capture_sizes,
-    )
+    from vllm_sm70.models.inkling2_sm70.config import DECODE_GRAPH_MAX_BATCH
 
     schedule = spec_policy.schedule(K, max_num_seqs, max_reqs, tokens)
     reqs = min(max_num_seqs, DECODE_GRAPH_MAX_BATCH)
-    sizes = _schedule_capture_sizes(schedule, Q, reqs)
-    target = _manager(sizes, schedule, max_num_seqs)
-    draft = _manager(sizes, None, max_num_seqs)
+    target, draft = _graphs(schedule, max_num_seqs)
     lookup = build_dynamic_sd_schedule_lookup(schedule, max_num_seqs, K)
     for n in range(1, reqs + 1):
         q = 1 + lookup[n]

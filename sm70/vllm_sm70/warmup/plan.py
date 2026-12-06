@@ -34,7 +34,7 @@ KINDS = (NVFP4_DENSE, FP8_DENSE, FP8_QPN8_TM, NVFP4_MOE, FP8_MOE)
 MOE_KINDS = frozenset({NVFP4_MOE, FP8_MOE})
 
 # Powers of two up to kAwqWarmupMaxMDefault (csrc/turbomind/ops/tm_config.h).
-FORK_M_VALUES = (1, 2, 4, 8, 16, 32, 64)
+POW2_M_VALUES = (1, 2, 4, 8, 16, 32, 64)
 NVFP4_GROUP_SIZE = 16
 FP8_BLOCK = 128
 K12_MAX_TOKENS = 2  # vllm_sm70.ops.flint_moe.MAX_TOKENS
@@ -152,7 +152,7 @@ def decode_m_values(vllm_config: Any) -> MValues:
       max_num_seqs * (num_speculative_tokens + 1), since those batches run
       without a graph. With graphs off (enforce_eager, cudagraph_mode NONE)
       or a NONE mixed mode (mixed batches run eagerly), every M from 1 up;
-    - FORK_M_VALUES.
+    - POW2_M_VALUES.
     Everything is capped at max_num_batched_tokens. Each kind then drops the
     M values above its own tuning limit (``limits``).
     """
@@ -182,7 +182,7 @@ def decode_m_values(vllm_config: Any) -> MValues:
     eager_lo = 0 if (not capture or mixed_eager) else capture[-1]
     eager = list(range(eager_lo + 1, max_decode_m + 1))
 
-    values = {*capture, verify_m, *eager, *FORK_M_VALUES}
+    values = {*capture, verify_m, *eager, *POW2_M_VALUES}
     if max_tokens:
         values = {m for m in values if m <= max_tokens}
     return MValues(

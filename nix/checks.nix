@@ -83,7 +83,7 @@ let
     ) "the default flint unit sets a VLLM_SM70_* variable";
     unitsOf "flint" tmOptions;
 
-  # An Inkling 2 entry: the serve flags, the V2 runner, the draft staging and
+  # An Inkling 2 entry: the serve flags, the draft staging and
   # the LMCache settings reach the rendered units.
   inklingUnit =
     name: dir:
@@ -136,9 +136,6 @@ let
     assert lib.assertMsg (
       (svc.environment.VLLM_USE_BREAKABLE_CUDAGRAPH or null) == "1"
     ) "${name} does not set VLLM_USE_BREAKABLE_CUDAGRAPH";
-    assert lib.assertMsg (
-      (svc.environment.VLLM_USE_V2_MODEL_RUNNER or null) == "1"
-    ) "${name} does not run the V2 model runner";
     assert lib.assertMsg (lib.hasInfix "vllm_sm70.models.inkling2_sm70.draft" svc.preStart)
       "${name} does not stage its DSpark draft";
     assert lib.assertMsg (lib.hasInfix "/var/lib/vllm/models/${dir} " exec)
@@ -168,7 +165,7 @@ in
 {
   lmcache-patches-apply = pkgs.runCommand "lmcache-patches-apply" { } ''
     tar xzf ${lmcacheSdist}
-    cd lmcache-0.5.6
+    cd lmcache-${self.packages.${pkgs.stdenv.hostPlatform.system}.lmcache.version}
     for p in ${lib.concatMapStringsSep " " (p: "${p}") (import ./patches/lmcache)}; do
       echo "applying $p"
       patch -p1 --fuzz=0 --no-backup-if-mismatch --batch --forward < "$p"

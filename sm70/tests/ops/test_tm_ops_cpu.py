@@ -85,7 +85,7 @@ def _code_only(path: pathlib.Path) -> str:
     return re.sub(r"//[^\n]*", " ", text)
 
 
-def test_no_fork_namespace_or_policy_left():
+def test_no_legacy_namespace_or_policy_left():
     bad = []
     for path in [TM_PY, *registration_sources()]:
         text = _code_only(path)
