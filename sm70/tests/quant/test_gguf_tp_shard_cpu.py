@@ -43,6 +43,8 @@ import json, sys, torch
 import vllm.platforms
 from vllm.platforms.cpu import CpuPlatform
 vllm.platforms._current_platform = CpuPlatform()
+# Only the layers are built here: skip the CPU runner's Triton check.
+CpuPlatform.check_and_update_config = classmethod(lambda cls, vc: None)
 from vllm.plugins import load_general_plugins
 load_general_plugins()
 from vllm.config import (DeviceConfig, LoadConfig, ModelConfig, VllmConfig,
@@ -97,9 +99,13 @@ class _Stored(gguf_params._GGUFParamLoadMixin):
 
 @pytest.fixture
 def restore_loaders(monkeypatch):
+    # Start from the plugin's own loaders, even if a plugin load wrapped them.
     mixin = gguf_params._GGUFParamLoadMixin
     for name in sm70_gguf._METHODS:
-        monkeypatch.setattr(mixin, name, getattr(mixin, name))
+        fn = getattr(mixin, name)
+        if getattr(fn, sm70_gguf._MARK, False):
+            fn = fn.__wrapped__
+        monkeypatch.setattr(mixin, name, fn)
 
 
 @pytest.mark.parametrize("switch, want_rank", [(None, 1), ("0", 0)])

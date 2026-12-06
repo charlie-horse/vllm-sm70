@@ -430,7 +430,9 @@ def test_register_and_kill_switch(monkeypatch):
     from vllm_sm70.models.qwen4_gguf.adapter import Qwen4GGUFAdapter
 
     registry = weights_adapter._ADAPTER_REGISTRY
-    monkeypatch.setattr(weights_adapter, "_ADAPTER_REGISTRY", list(registry))
+    # Start without our adapter, even if a plugin load already added it.
+    plain = [a for a in registry if a is not Qwen4GGUFAdapter]
+    monkeypatch.setattr(weights_adapter, "_ADAPTER_REGISTRY", plain)
     monkeypatch.setenv("VLLM_SM70_QWEN4_GGUF", "0")
     assert not qwen4_gguf.register()
     assert Qwen4GGUFAdapter not in weights_adapter._ADAPTER_REGISTRY
