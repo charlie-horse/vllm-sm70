@@ -110,6 +110,13 @@ def check_gguf_table() -> None:
     tables = [m for m in model.modules() if isinstance(m, Qwen4Sm70NGramTable)]
     assert len(tables) == 1 and tables[0].table is None
     assert tables[0].embedding_dim * 16 == 64  # 2 orders x 8 heads
+    # Upstream's owner loads its hash buffers around the stand-in.
+    owner = next(
+        m for m in model.modules() if getattr(m, "ngram_embedding", None) is tables[0]
+    )
+    buffers = ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes")
+    weights = [(n, getattr(owner, n).clone()) for n in buffers]
+    assert owner.load_weights(weights) == set(buffers)
 
 
 def _oracle(layer, positions, hidden, budget, picked):

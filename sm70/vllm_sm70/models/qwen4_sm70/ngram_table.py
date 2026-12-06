@@ -27,6 +27,8 @@ class Qwen4Sm70NGramTable(nn.Module):
     def __init__(self, num_embeddings: int, embedding_dim: int, **kwargs) -> None:
         super().__init__()
         self.num_embeddings = int(num_embeddings)
+        # Read by upstream's Qwen4ExpNGramEmbedding.load_weights.
+        self.org_vocab_size = self.num_embeddings
         self.embedding_dim = int(embedding_dim)
         self.table: torch.Tensor | None = None
         # Read by upstream's start-up log line only.
