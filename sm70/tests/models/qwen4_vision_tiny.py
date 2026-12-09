@@ -185,6 +185,11 @@ def check_forward(dtype_name: str) -> None:
     qwen3_vl.PIN_MEMORY = torch_utils.PIN_MEMORY = False
     hf_config = config.model_config.hf_config
     model.load_weights(adapter_weights(files, hf_config, dtype))
+    # CPUs with AMX would take a packed-weight path that needs vLLM's
+    # compiled ops; the plain torch matmul path works on every CPU.
+    from vllm.model_executor.layers import utils as layer_utils
+
+    layer_utils.check_cpu_sgl_kernel = lambda *args: False
     with set_current_vllm_config(config):
         process_weights_after_loading(
             model.visual, config.model_config, torch.device("cpu")
