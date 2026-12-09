@@ -523,6 +523,10 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # Qwen4MoeForConditionalGeneration are not registered
         # (models/qwen4_sm70/__init__.py). Read once at plugin load.
         "VLLM_SM70_QWEN4_ALIAS": kill_switch("VLLM_SM70_QWEN4_ALIAS"),
+        # "0": qwen4_moe is not added to transformers' AutoConfig and
+        # AutoVideoProcessor (models/qwen4_sm70/processing.py), so a model
+        # folder needs video_preprocessor_config.json. Read once at plugin load.
+        "VLLM_SM70_QWEN4_PROCESSOR": kill_switch("VLLM_SM70_QWEN4_PROCESSOR"),
         # "0": the Qwen4 QSA, indexer and PLE ops take their torch reference
         # even when a kernel is registered (models/qwen4_sm70/reference.py). Read
         # per call.
