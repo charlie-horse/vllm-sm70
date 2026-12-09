@@ -46,7 +46,7 @@ def _case(rot: int, seed: int = 0):
     """Request 0: prefill of positions 0-299; requests 1-3: decode at
     positions 63, 100, 4095; then a padding row."""
     g = torch.Generator().manual_seed(seed)
-    pages = 300
+    pages = 4 * 256 + 1
     table = torch.randperm(pages - 1, generator=g)[: 4 * 256].reshape(4, -1) + 1
     table = table.int()
     dec = [(1, 63), (2, 100), (3, 4095)]
