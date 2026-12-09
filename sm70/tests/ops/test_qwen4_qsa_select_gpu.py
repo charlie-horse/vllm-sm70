@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The Qwen4 one-launch QSA select (qwen4_sm70/qsa_select_triton.py) on an
+"""The Qwen4 Triton QSA select (qwen4_sm70/qsa_select_triton.py) on an
 SM70 GPU, at Qwen4 sizes (budget 2048 tokens in blocks of 4):
 
 - decode rows and a prefill chunk below and above the budget, against
   ``qsa_torch.qsa_select_ref``: rows within the budget match exactly, the
   others differ only among blocks of equal score;
+- rows of 128K and 1M-token contexts, exactly as a (score desc, block asc)
+  oracle;
 - captured in a CUDA graph and replayed on new inputs;
 - timed against the batched torch select; the time is printed.
 
@@ -48,15 +50,15 @@ def mods(monkeypatch):
     return ref, tri, sel
 
 
-def _rows(positions, seed, levels=None):
+def _rows(positions, seed, levels=None, width=WIDTH):
     g = torch.Generator().manual_seed(seed)
     pos = torch.tensor(positions, dtype=torch.int64)
     vis = ((pos + 1) // R).to(torch.int32)
-    s = torch.rand(len(positions), WIDTH, generator=g) * 4
+    s = torch.rand(len(positions), width, generator=g) * 4
     if levels:
         s = (s * levels / 4).floor()
     s = torch.where(
-        torch.arange(WIDTH)[None, :] < vis[:, None].long(), s, float("-inf")
+        torch.arange(width)[None, :] < vis[:, None].long(), s, float("-inf")
     )
     return s.cuda(), vis.cuda(), pos.cuda()
 
@@ -77,6 +79,35 @@ def test_matches_reference(mods, positions, levels):
     for t in range(len(positions)):
         if int(vis[t]) <= TOPK // R:
             assert torch.equal(got[t], want[t])
+
+
+def _oracle(scores, vis, pos):
+    """Top blocks by (score desc, block asc), in block order, then the tail."""
+    K = TOPK // R
+    order = torch.sort(-scores, dim=1, stable=True).indices
+    out = torch.full((len(pos), TOPK + R), -1, dtype=torch.int32)
+    for t in range(len(pos)):
+        n = min(int(vis[t]), K)
+        blocks = order[t, :n].sort().values.cpu()
+        p = int(pos[t])
+        row = (blocks[:, None] * R + torch.arange(R)).flatten().tolist()
+        row += list(range((p + 1) // R * R, p + 1))
+        out[t, : len(row)] = torch.tensor(row, dtype=torch.int32)
+        out[t, -1] = len(row)
+    return out
+
+
+# 128K and 1M-token rows over 1088-token pages.
+@pytest.mark.parametrize("pages", [121, 964])
+@pytest.mark.parametrize("levels", [None, 5])
+def test_wide_rows_match_oracle(mods, pages, levels):
+    _, _, sel = mods
+    width = pages * 1088 // R
+    top = width * R - 1
+    positions = [top, top - 5000, 131071, 40000, 2047, 3]
+    scores, vis, pos = _rows(positions, 4, levels, width)
+    got = sel.qsa_select(scores, vis, pos, TOPK, R)
+    assert torch.equal(got.cpu(), _oracle(scores, vis, pos))
 
 
 def test_cuda_graph_replay(mods):
@@ -115,11 +146,16 @@ def _time_us(fn, reps=200):
     return start.elapsed_time(end) * 1000 / reps
 
 
+@pytest.mark.parametrize("pages", [16, 121, 964])
 @pytest.mark.parametrize("rows", [1, 4])
-def test_time_against_torch_select(mods, rows):
+def test_time_against_torch_select(mods, rows, pages):
     _, tri, sel = mods
-    scores, vis, pos = _rows([8191] * rows, 3)
+    width = pages * 1088 // R
+    scores, vis, pos = _rows([width * R - 1] * rows, 3, width=width)
     fused = _time_us(lambda: sel.qsa_select(scores, vis, pos, TOPK, R))
     torch_us = _time_us(lambda: tri.qsa_select(scores, vis, pos, TOPK, R))
-    print(f"\nqsa_select rows={rows}: triton {fused:.1f} us, torch {torch_us:.1f} us")
+    print(
+        f"\nqsa_select rows={rows} width={width}: triton {fused:.1f} us, "
+        f"torch {torch_us:.1f} us"
+    )
     assert fused < torch_us

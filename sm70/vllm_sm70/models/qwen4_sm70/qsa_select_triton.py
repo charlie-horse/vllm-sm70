@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4 QSA block select for sm_70 in one launch per step.
+"""Qwen4 QSA block select for sm_70, for score rows of any width.
 
-One program per row. While a row sees at most the budget of blocks, it keeps
-them all. Otherwise a 31-step bisection over the bits of the fp32 scores
-(all >= 0) finds the budget-th largest score; ties at it go to the lowest
-blocks. Kept blocks are written in block order, then the tail tokens, then
--1, then the count: the layout of qsa_torch.qsa_select_ref. Rows wider than
-MAX_WIDTH blocks fall back to qsa_triton.qsa_select. Nothing reads the device
-back to the host, so the call can be captured in a CUDA graph. Kill switch:
-VLLM_SM70_QWEN4_QSA_SELECT=0 keeps qsa_triton.qsa_select;
-VLLM_SM70_QWEN4_QSA_INDEXER=0 also turns this kernel off.
+Blocks are ranked by score, then by lower block index; a row keeps its top
+min(visible, budget) blocks. A row of at most ROW_BLOCKS blocks takes one
+program. A wider row is cut into CHUNK-block pieces; each piece keeps its
+own top budget blocks (a superset of the row's top blocks there), and the
+pieces' picks are selected again, until one program holds them. A program
+over budget finds its budget-th key by a 31-step bisection over the bits of
+the fp32 scores (all >= 0). Kept blocks are written in block order, then the
+tail tokens, then -1, then the count: the layout of qsa_torch.qsa_select_ref.
+The launches depend on tensor shapes alone, so they can be captured in a
+CUDA graph. Kill switch: VLLM_SM70_QWEN4_QSA_SELECT=0 keeps
+qsa_triton.qsa_select; VLLM_SM70_QWEN4_QSA_INDEXER=0 also turns this off.
 """
 
 from __future__ import annotations
@@ -23,57 +25,144 @@ from vllm_sm70.models.inkling2_sm70.ops._compat import tl, triton
 
 from . import qsa_triton
 
-__all__ = ["MAX_WIDTH", "SWITCH", "qsa_select", "register"]
+__all__ = ["CHUNK", "ROW_BLOCKS", "SWITCH", "qsa_select", "register"]
 
 SWITCH = "VLLM_SM70_QWEN4_QSA_SELECT"
-# Widest score row one program holds in registers.
-MAX_WIDTH = 16384
+# Most candidates the final program holds; candidates per piece of a wider row.
+ROW_BLOCKS = 8192
+CHUNK = 4096
+
+
+@triton.jit
+def _load_keys(
+    scores_ptr,
+    key_ptr,
+    idx_ptr,
+    row,
+    stride,
+    lo,
+    vis,
+    n,
+    FIRST: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Keys (fp32 score bits, -1 for none) and block indices of candidates
+    [lo, lo + BLOCK) of a row: scores of visible blocks, or earlier picks."""
+    c = lo + tl.arange(0, BLOCK)
+    if FIRST:
+        live = c < vis
+        s = tl.load(scores_ptr + row * stride + c, mask=live, other=0.0)
+        key = tl.where(live, tl.maximum(s.to(tl.int32, bitcast=True), 0), -1)
+        idx = c
+    else:
+        inside = c < n
+        key = tl.load(key_ptr + row * stride + c, mask=inside, other=-1)
+        idx = tl.load(idx_ptr + row * stride + c, mask=inside, other=0)
+    return key, idx
+
+
+@triton.jit
+def _top(key, K):
+    """Mask of the top K valid keys (key >= 0), ties to the earliest ones;
+    every valid key while there are at most K."""
+    live = key >= 0
+    count = tl.sum(live.to(tl.int32), axis=0)
+    sel = live
+    if count > K:
+        thr = count * 0
+        for i in tl.static_range(31):
+            cand = thr | (1 << (30 - i))
+            above = tl.sum((key >= cand).to(tl.int32), axis=0)
+            thr = tl.where(above >= K, cand, thr)
+        ties = (key == thr).to(tl.int32)
+        need = K - tl.sum((key > thr).to(tl.int32), axis=0)
+        tie_rank = tl.cumsum(ties, axis=0) - ties
+        sel = (key > thr) | ((ties > 0) & (tie_rank < need))
+    return sel
+
+
+@triton.jit
+def _piece_kernel(
+    scores_ptr,
+    key_ptr,
+    idx_ptr,
+    vis_ptr,
+    key_out,
+    idx_out,
+    stride_in,
+    stride_out,
+    width,
+    n_in,
+    K,
+    FIRST: tl.constexpr,
+    BLOCK: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Row program_id(0), piece program_id(1): writes the piece's top K
+    candidates in order, then key -1, to K slots of the output."""
+    row = tl.program_id(0).to(tl.int64)
+    piece = tl.program_id(1)
+    vis = tl.minimum(tl.load(vis_ptr + row).to(tl.int32), width)
+    key, idx = _load_keys(
+        scores_ptr,
+        key_ptr,
+        idx_ptr,
+        row,
+        stride_in,
+        piece * BLOCK,
+        vis,
+        n_in,
+        FIRST,
+        BLOCK,
+    )
+    sel = _top(key, K)
+    keep = sel.to(tl.int32)
+    rank = tl.cumsum(keep, axis=0) - keep
+    base = row * stride_out + piece * K
+    tl.store(key_out + base + rank, key, mask=sel)
+    tl.store(idx_out + base + rank, idx, mask=sel)
+    slot = tl.arange(0, BLOCK_K)
+    kept = tl.sum(keep, axis=0)
+    tl.store(
+        key_out + base + slot,
+        tl.full([BLOCK_K], -1, tl.int32),
+        mask=(slot >= kept) & (slot < K),
+    )
 
 
 @triton.jit
 def _select_kernel(
     scores_ptr,
+    key_ptr,
+    idx_ptr,
     vis_ptr,
     pos_ptr,
     out_ptr,
-    stride_s,
+    stride_in,
     stride_o,
     width,
+    n_in,
     K,
     S,
     R: tl.constexpr,
-    BLOCK_W: tl.constexpr,
+    FIRST: tl.constexpr,
+    BLOCK: tl.constexpr,
     BLOCK_S: tl.constexpr,
 ):
-    """Row ``program_id``: keeps min(visible, K) blocks, writes S + 1 entries."""
+    """Row program_id(0): keeps the top K candidates, writes S + 1 entries."""
     row = tl.program_id(0).to(tl.int64)
     vis = tl.minimum(tl.load(vis_ptr + row).to(tl.int32), width)
     pos = tl.load(pos_ptr + row).to(tl.int32)
-    b = tl.arange(0, BLOCK_W)
-    live = b < vis
-    sel = live
-    n = vis
-    if vis > K:
-        s = tl.load(scores_ptr + row * stride_s + b, mask=live, other=0.0)
-        bits = tl.maximum(s.to(tl.int32, bitcast=True), 0)
-        key = tl.where(live, bits, -1)
-        thr = vis * 0
-        for i in tl.static_range(31):
-            cand = thr | (1 << (30 - i))
-            count = tl.sum((key >= cand).to(tl.int32), axis=0)
-            thr = tl.where(count >= K, cand, thr)
-        above = key > thr
-        ties = (key == thr).to(tl.int32)
-        need = K - tl.sum(above.to(tl.int32), axis=0)
-        tie_rank = tl.cumsum(ties, axis=0) - ties
-        sel = above | ((ties > 0) & (tie_rank < need))
-        n = vis * 0 + K
+    key, idx = _load_keys(
+        scores_ptr, key_ptr, idx_ptr, row, stride_in, 0, vis, n_in, FIRST, BLOCK
+    )
+    sel = _top(key, K)
     keep = sel.to(tl.int32)
     rank = tl.cumsum(keep, axis=0) - keep
     out = out_ptr + row * stride_o
     for r in tl.static_range(R):
-        tl.store(out + rank * R + r, b * R + r, mask=sel)
-    start = n * R
+        tl.store(out + rank * R + r, idx * R + r, mask=sel)
+    start = tl.sum(keep, axis=0) * R
     tail_count = (pos + 1) % R
     e = tl.arange(0, BLOCK_S)
     j = e - start
@@ -86,21 +175,30 @@ def qsa_select(scores, visible_blocks, positions, token_topk, compress_ratio):
     """Triton form of qsa_torch.qsa_select_ref; same signature."""
     T, width = scores.shape
     R = compress_ratio
-    if width > MAX_WIDTH:
-        return qsa_triton.qsa_select(
-            scores, visible_blocks, positions, token_topk, compress_ratio
-        )
-    packed = torch.empty((T, token_topk + R), dtype=torch.int32, device=scores.device)
+    K = token_topk // R
+    dev = scores.device
+    packed = torch.empty((T, token_topk + R), dtype=torch.int32, device=dev)
     if T == 0:
         return packed
     assert scores.dtype == torch.float32 and scores.stride(-1) == 1
+    chunk = max(CHUNK, triton.next_power_of_2(4 * K))
+    src = (scores, scores, scores)
+    n, first, stride = width, True, scores.stride(0)
+    while n > max(ROW_BLOCKS, chunk):
+        pieces = triton.cdiv(n, chunk)
+        keys = torch.empty((T, pieces * K), dtype=torch.int32, device=dev)
+        idx = torch.empty_like(keys)
+        _piece_kernel[(T, pieces)](
+            *src, visible_blocks, keys, idx, stride, keys.stride(0), width, n, K,
+            FIRST=first, BLOCK=chunk, BLOCK_K=triton.next_power_of_2(K), num_warps=8,
+        )  # fmt: skip
+        src, n, first, stride = (scores, keys, idx), pieces * K, False, keys.stride(0)
     S = token_topk + R - 1
-    block_w = triton.next_power_of_2(max(width, 16))
+    block = triton.next_power_of_2(max(n, 16))
     _select_kernel[(T,)](
-        scores, visible_blocks, positions, packed,
-        scores.stride(0), packed.stride(0), width, token_topk // R, S,
-        R=R, BLOCK_W=block_w, BLOCK_S=triton.next_power_of_2(S),
-        num_warps=8 if block_w >= 4096 else 4,
+        *src, visible_blocks, positions, packed, stride, packed.stride(0), width, n, K, S,
+        R=R, FIRST=first, BLOCK=block, BLOCK_S=triton.next_power_of_2(S),
+        num_warps=8 if block >= 4096 else 4,
     )  # fmt: skip
     return packed
 

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The Qwen4 one-launch QSA select (qwen4_sm70/qsa_select_triton.py) on CPU:
+"""The Qwen4 Triton QSA select (qwen4_sm70/qsa_select_triton.py) on CPU:
 
 - through Triton's interpreter against ``qsa_torch.qsa_select_ref``, in a
   child pytest with TRITON_INTERPRET=1 (test_interpreted_suite): rows below
   and above the budget, ties, padding rows; while a row fits the budget the
   output equals the reference exactly;
-- rows wider than MAX_WIDTH take the batched torch select;
+- rows wider than ROW_BLOCKS go through piece passes and match a
+  (score desc, block asc) oracle exactly, as one-program rows do;
 - compiled for sm_70 (no mma, no bf16);
 - registered for the op dispatcher unless VLLM_SM70_QWEN4_QSA_SELECT=0 or
   VLLM_SM70_QWEN4_QSA_INDEXER=0.
@@ -95,7 +96,7 @@ def test_interpreted_suite():
     assert proc.returncode == 0, tail
     summary = proc.stdout.strip().splitlines()[-1]
     passed = re.search(r"(\d+) passed", summary)
-    assert passed and int(passed.group(1)) >= 6, summary
+    assert passed and int(passed.group(1)) >= 12, summary
     assert "skipped" not in summary, summary
 
 
@@ -141,28 +142,67 @@ def test_interp_qsa_case_pipeline():
     cases.assert_same_selection(got, want, scores, c.positions, c.dims.R)
 
 
-def test_wide_rows_take_torch_select(monkeypatch):
+def _oracle(scores, vis, pos, token_topk, R):
+    """Packed rows with the top blocks by (score desc, block asc), in block
+    order, then the tail, then -1, then the count."""
+    K = token_topk // R
+    out = torch.full((len(pos), token_topk + R), -1, dtype=torch.int32)
+    for t in range(len(pos)):
+        v, p = int(vis[t]), int(pos[t])
+        order = sorted(range(v), key=lambda b: (-float(scores[t, b]), b))
+        row = [b * R + r for b in sorted(order[:K]) for r in range(R)]
+        row += list(range((p + 1) // R * R, p + 1))
+        out[t, : len(row)] = torch.tensor(row, dtype=torch.int32)
+        out[t, -1] = len(row)
+    return out
+
+
+@interpreted
+@pytest.mark.parametrize("levels", [None, 2])
+@pytest.mark.parametrize("pieces", [16, 32])
+def test_interp_wide_rows_match_oracle(monkeypatch, levels, pieces):
+    """Rows wider than ROW_BLOCKS go through several piece passes (16 blocks
+    a piece, budget 4 blocks); the result is exactly the oracle's."""
     sel = _sel()
-    monkeypatch.setattr(sel, "MAX_WIDTH", 8)
-    pos, vis = _rows([40, 3])
-    scores = _scores(2, 10, vis, 0)
+    monkeypatch.setattr(sel, "ROW_BLOCKS", pieces)
+    monkeypatch.setattr(sel, "CHUNK", 16)
+    pos, vis = _rows([1199, 1203, 70, 9, 0, 640])
+    scores = _scores(len(pos), 301, vis, pieces, levels)
     got = sel.qsa_select(scores, vis, pos, 16, 4)
-    want = _ref().qsa_select_ref(scores, vis, pos, 16, 4)
-    cases.assert_same_selection(got, want, scores, pos, 4)
+    assert torch.equal(got, _oracle(scores, vis, pos, 16, 4))
 
 
-def test_kernel_compiles_for_sm70():
+@interpreted
+@pytest.mark.parametrize("seed", [0, 1])
+def test_interp_one_program_rows_match_oracle(seed):
+    pos, vis = _rows([0, 5, 31, 34, 130, 258])
+    scores = _scores(len(pos), 70, vis, seed, levels=3)
+    got = _sel().qsa_select(scores, vis, pos, 32, 4)
+    assert torch.equal(got, _oracle(scores, vis, pos, 32, 4))
+
+
+def test_kernels_compile_for_sm70():
     reason = aot.skip_reason()
     if reason is not None:
         pytest.skip(reason)
-    args = {
-        "scores_ptr": "*fp32", "vis_ptr": "*i32", "pos_ptr": "*i64", "out_ptr": "*i32",
-        **dict.fromkeys(("stride_s", "stride_o", "width", "K", "S"), "i32"),
-        "R": 4, "BLOCK_W": 8192, "BLOCK_S": 4096,
+    sel = _sel()
+    common = {
+        "scores_ptr": "*fp32", "key_ptr": "*i32", "idx_ptr": "*i32", "vis_ptr": "*i32",
+        **dict.fromkeys(("stride_in", "width", "n_in", "K"), "i32"),
     }  # fmt: skip
-    ptx = aot.compile_ptx(_sel()._select_kernel, args, num_warps=8)
-    assert ".target sm_70" in ptx
-    assert aot.banned_in(ptx) == []
+    piece = {
+        **common, "key_out": "*i32", "idx_out": "*i32", "stride_out": "i32",
+        "BLOCK": 4096, "BLOCK_K": 512,
+    }  # fmt: skip
+    final = {
+        **common, "pos_ptr": "*i64", "out_ptr": "*i32", "stride_o": "i32", "S": "i32",
+        "R": 4, "BLOCK": 8192, "BLOCK_S": 4096,
+    }  # fmt: skip
+    for kernel, args in ((sel._piece_kernel, piece), (sel._select_kernel, final)):
+        for first in (True, False):
+            ptx = aot.compile_ptx(kernel, {**args, "FIRST": first}, num_warps=8)
+            assert ".target sm_70" in ptx
+            assert aot.banned_in(ptx) == []
 
 
 @pytest.mark.parametrize(
