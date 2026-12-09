@@ -238,39 +238,40 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         ).to(q.dtype)
         q_idx = apply_rope_1d(self.rotary_emb, pos, q_idx)
 
-        # Write K/V and the raw indexer keys at slot_mapping (-1: padding).
-        # The cache views are strided, so they are indexed by (page, row).
+        # Write K/V and the raw indexer keys at slot_mapping. A padding row
+        # (slot -1) writes into page 0, vLLM's null block, which no request
+        # owns: no mask or host sync, so a CUDA graph can capture this.
         slots = md.slot_mapping[:n].long()
         live = slots >= 0
-        pg, row = slots[live] // page, slots[live] % page
-        key_cache[pg, row, :hkv] = k[:n][live].to(key_cache.dtype)
-        value_cache[pg, row, :hkv] = v[:n][live].to(value_cache.dtype)
-        key_cache[pg, row, hkv, :di] = raw_k[live].to(key_cache.dtype)
+        slots = torch.where(live, slots, 0)
+        pg, row = slots // page, slots % page
+        key_cache[pg, row, :hkv] = k[:n].to(key_cache.dtype)
+        value_cache[pg, row, :hkv] = v[:n].to(value_cache.dtype)
+        key_cache[pg, row, hkv, :di] = raw_k.to(key_cache.dtype)
 
-        # Pool each block that a token of this batch completes.
+        # Pool the block each token completes; tokens that complete none
+        # write their result into the null block too.
+        block_table = md.block_table
         token_to_req = torch.searchsorted(
             md.query_start_loc[1:].long(),
             torch.arange(n, device=pos.device),
             right=True,
-        )
-        block_table = md.block_table
+        ).clamp_(max=block_table.shape[0] - 1)
         done = live & ((pos + 1) % ratio == 0)
-        if bool(done.any()):
-            req = token_to_req[done]
-            first = pos[done] - (ratio - 1)
-            members = first[:, None] + torch.arange(ratio, device=pos.device)
-            m_pg = block_table[req[:, None], members // page].long()
-            raw = key_cache[m_pg, members % page, hkv, :di]
-            pooled = ops.pool_block_keys(
-                raw,
-                ix.k_layernorm.weight,
-                ix.k_layernorm.variance_epsilon,
-                lambda x, p: apply_rope_1d(self.rotary_emb, p, x[:, None])[:, 0],
-                first,
-            )
-            value_cache[m_pg[:, 0], first % page, hkv, :di] = pooled.to(
-                value_cache.dtype
-            )
+        first = (pos - (ratio - 1)).clamp(min=0)
+        members = first[:, None] + torch.arange(ratio, device=pos.device)
+        m_pg = block_table[token_to_req[:, None], members // page].long()
+        raw = key_cache[m_pg, members % page, hkv, :di]
+        pooled = ops.pool_block_keys(
+            raw,
+            ix.k_layernorm.weight,
+            ix.k_layernorm.variance_epsilon,
+            lambda x, p: apply_rope_1d(self.rotary_emb, p, x[:, None])[:, 0],
+            first,
+        )
+        dst_pg = torch.where(done, m_pg[:, 0], 0)
+        dst_row = torch.where(done, first % page, 0)
+        value_cache[dst_pg, dst_row, hkv, :di] = pooled.to(value_cache.dtype)
 
         visible = ((pos + 1) // ratio).to(torch.int32)
         width = block_table.shape[1] * page // ratio

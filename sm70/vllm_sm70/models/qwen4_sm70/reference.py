@@ -75,7 +75,8 @@ def _pick(name: str, ref: Callable[..., Any], args: tuple) -> Callable[..., Any]
 
 
 def _load_kernels() -> None:
-    """Once, on the first CUDA call: add qsa_triton's kernels.
+    """Once, on the first CUDA call: add the kernels of qsa_triton and
+    ple_triton.
 
     A name that already has a kernel keeps it. Without Triton the ops stay
     on their references.
@@ -85,7 +86,7 @@ def _load_kernels() -> None:
         return
     _kernels_loaded = True
     try:
-        from . import qsa_triton
+        from . import ple_triton, qsa_triton
     except ImportError:
         logger.warning(
             "vllm_sm70: Qwen4 QSA kernels unavailable; torch references run."
@@ -95,7 +96,7 @@ def _load_kernels() -> None:
     def add(name: str, fn: Callable[..., Any]) -> None:
         _KERNELS.setdefault(name, fn)
 
-    names = qsa_triton.register(add)
+    names = qsa_triton.register(add) + ple_triton.register(add)
     logger.info("vllm_sm70: Qwen4 kernels registered: %s", ", ".join(names) or "none")
 
 

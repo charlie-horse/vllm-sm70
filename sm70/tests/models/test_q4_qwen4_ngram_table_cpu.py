@@ -67,3 +67,37 @@ def test_missing_table_raises(tmp_path):
 
 def test_no_stand_in_needs_no_files():
     assert attach_ngram_tables(torch.nn.Module(), "/nonexistent") == 0
+
+
+@pytest.mark.parametrize("switch", [None, "0"])
+def test_table_is_pinned_with_a_gpu_unless_switched_off(tmp_path, monkeypatch, switch):
+    from vllm_sm70.models.qwen4_sm70 import ngram_table
+
+    table = np.random.default_rng(1).standard_normal((ROWS, DIM)).astype(np.float32)
+    _write(tmp_path / "m.gguf", table)
+    if switch is None:
+        monkeypatch.delenv("VLLM_SM70_QWEN4_NGRAM_PIN", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_SM70_QWEN4_NGRAM_PIN", switch)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    calls = []
+
+    def fake_pin(data):
+        calls.append(data.shape)
+        copy = data.clone()
+        return copy, copy
+
+    monkeypatch.setattr(ngram_table, "pin_shared", fake_pin)
+    model = _model()
+    attach_ngram_tables(model, str(tmp_path / "m.gguf"))
+    if switch == "0":
+        assert calls == []
+    else:
+        assert calls == [model.ple.table.shape]
+    assert model.ple.host_table is not None
+    ids = torch.tensor([3, 5])
+    raw = gguf.quants.quantize(table, Q51)
+    want = gguf.quants.dequantize(raw, Q51)[[3, 5]]
+    torch.testing.assert_close(
+        model.ple(ids).float(), torch.from_numpy(want).half().float()
+    )

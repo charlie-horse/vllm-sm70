@@ -42,8 +42,11 @@ def tiny_config(budget: int, ple: bool = False) -> dict:
     return cfg
 
 
-def build(dtype: torch.dtype, budget: int = 8, ple: bool = False):
-    """(vllm_config, model) for the tiny config, on CPU, TP 1."""
+def build(
+    dtype: torch.dtype, budget: int = 8, ple: bool = False, tokenizer: str | None = None
+):
+    """(vllm_config, model) for the tiny config, on CPU, TP 1. With a
+    `tokenizer` folder the vision tower is built too."""
     import vllm.platforms
     from vllm.platforms.cpu import CpuPlatform
 
@@ -76,9 +79,10 @@ def build(dtype: torch.dtype, budget: int = 8, ple: bool = False):
     (path / "config.json").write_text(json.dumps(tiny_config(budget, ple)))
     config = EngineArgs(
         model=str(path), dtype=str(dtype).removeprefix("torch."),
-        skip_tokenizer_init=True, max_model_len=256, enforce_eager=True,
+        tokenizer=tokenizer, skip_tokenizer_init=tokenizer is None,
+        max_model_len=256, enforce_eager=True,
         block_size=BLOCK, max_num_batched_tokens=256, max_num_seqs=4,
-        limit_mm_per_prompt={"image": 0, "video": 0},
+        limit_mm_per_prompt={"image": int(tokenizer is not None), "video": 0},
     ).create_engine_config()  # fmt: skip
     cls, _ = ModelRegistry.resolve_model_cls(
         config.model_config.architectures, config.model_config
@@ -221,18 +225,29 @@ def check_layer_forward(dtype_name: str, budget: str) -> None:
 
     ops.qsa_select_ref = recording_select
     outs = []
+    # Decode steps carry one padding row (slot -1), as a CUDA graph batch
+    # does; it may only write into page 0, vLLM's null block.
     for start, end in [(0, 15), (15, 16), (16, 17), (17, 18), (18, 19)]:
+        pad = int(end - start == 1)
         md = SimpleNamespace(
-            num_actual_tokens=end - start,
-            slot_mapping=torch.tensor([slot(p) for p in range(start, end)]),
+            num_actual_tokens=end - start + pad,
+            slot_mapping=torch.tensor(
+                [slot(p) for p in range(start, end)] + [-1] * pad
+            ),
             query_start_loc=torch.tensor([0, end - start], dtype=torch.int32),
             block_table=table,
         )
         ctx = SimpleNamespace(attn_metadata={layer.layer_name: md})
         qsa_layer.get_forward_context = lambda c=ctx: c
+        pos = torch.cat([positions[start:end], positions[:pad]])
         with torch.no_grad():
-            outs.append(layer(positions[start:end], hidden[start:end]))
+            outs.append(
+                layer(pos, torch.cat([hidden[start:end], hidden[:pad]]))[: end - start]
+            )
+        del picked[len(picked) - pad :]  # the padding row's selection
     got = torch.cat(outs).float()
+    untouched = [p for p in range(layer.kv_cache.shape[0]) if p not in (0, 7, 2, 9)]
+    assert not layer.kv_cache[untouched].any()
     with torch.no_grad():
         want = _oracle(layer, positions, hidden, int(budget), picked).float()
     tol = 1e-4 if dtype == torch.float32 else 2e-2

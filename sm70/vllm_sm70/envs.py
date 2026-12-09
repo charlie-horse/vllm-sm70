@@ -531,6 +531,11 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # parser, without the Qwen4 GGUF adapter and parser
         # (models/qwen4_gguf/__init__.py). Read once at plugin load.
         "VLLM_SM70_QWEN4_GGUF": kill_switch("VLLM_SM70_QWEN4_GGUF"),
+        # "0": the GGUF n-gram table stays memory-mapped and its rows are
+        # gathered on the CPU, which blocks CUDA graphs. Otherwise it is
+        # copied once into pinned shared host memory and read by the GPU
+        # (models/qwen4_sm70/ngram_table.py). Read once at load.
+        "VLLM_SM70_QWEN4_NGRAM_PIN": kill_switch("VLLM_SM70_QWEN4_NGRAM_PIN"),
     },
     # Flint top-k candidate sampler.
     "sampler": {
