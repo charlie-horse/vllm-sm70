@@ -58,6 +58,10 @@ def test_mtp_draft_config_and_pickled_override():
     _run("mtp_config")
 
 
+def test_mtp_draft_of_a_gguf_target_reads_its_config_folder_and_file():
+    _run("mtp_gguf_paths")
+
+
 def test_mtp_draft_loads_its_layer_and_runs_a_step():
     _run("mtp_load_and_step")
 

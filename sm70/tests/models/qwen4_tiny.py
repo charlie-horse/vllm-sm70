@@ -48,6 +48,7 @@ def build(
     ple: bool = False,
     tokenizer: str | None = None,
     speculative_config: dict | None = None,
+    model_weights: str = "",
 ):
     """(vllm_config, model) for the tiny config, on CPU, TP 1. With a
     `tokenizer` folder the vision tower is built too."""
@@ -87,7 +88,7 @@ def build(
         max_model_len=256, enforce_eager=True,
         block_size=BLOCK, max_num_batched_tokens=256, max_num_seqs=4,
         limit_mm_per_prompt={"image": int(tokenizer is not None), "video": 0},
-        speculative_config=speculative_config,
+        speculative_config=speculative_config, model_weights=model_weights,
     ).create_engine_config()  # fmt: skip
     cls, _ = ModelRegistry.resolve_model_cls(
         config.model_config.architectures, config.model_config
@@ -350,6 +351,24 @@ def check_mtp_config() -> None:
     assert pickle.loads(pickle.dumps(override)).func is mtp_config.hf_config_override
 
 
+def check_mtp_gguf_paths() -> None:
+    """With a GGUF target (config folder as `model`, GGUF file as
+    `model_weights`) the draft reads the same pair, through the SM70
+    speculator config."""
+    from vllm_sm70.models.qwen4_sm70.speculator_config import (
+        Qwen4Sm70MTPSpeculatorConfig,
+    )
+
+    weights = "/nonexistent/qwen4-00001-of-00002.gguf"
+    config, _ = build(torch.float16, speculative_config=MTP_SPEC, model_weights=weights)
+    spec = config.speculative_config
+    target, draft = config.model_config, spec.draft_model_config
+    assert target.model_weights == weights
+    assert draft.model == target.model and draft.model_weights == weights
+    assert draft.architectures == ["Qwen4Sm70MTP"]
+    assert type(spec.speculator_config) is Qwen4Sm70MTPSpeculatorConfig
+
+
 def check_mtp_switch_off() -> None:
     """VLLM_SM70_QWEN4_MTP=0 (set by the caller): the target refuses MTP."""
     try:
@@ -450,6 +469,7 @@ if __name__ == "__main__":
         "layer_forward": check_layer_forward,
         "mtp_config": check_mtp_config,
         "mtp_switch_off": check_mtp_switch_off,
+        "mtp_gguf_paths": check_mtp_gguf_paths,
         "mtp_load_and_step": check_mtp_load_and_step,
     }[sys.argv[1]](*sys.argv[2:])
     print("OK")
