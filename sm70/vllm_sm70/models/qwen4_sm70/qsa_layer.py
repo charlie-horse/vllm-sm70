@@ -34,6 +34,7 @@ from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
+from . import qsa_sdpa
 from . import reference as ops
 
 __all__ = ["Qwen4Sm70QSAAttention", "apply_rope_1d"]
@@ -258,7 +259,10 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         )
         packed = ops.qsa_select(scores, visible, pos, ix.token_topk, ratio)
         out = torch.zeros_like(q)
-        out[:n] = ops.qsa_sparse_attention(
+        attend = ops.qsa_sparse_attention
+        if qsa_sdpa.use_sdpa(n, q):
+            attend = qsa_sdpa.qsa_sparse_attention_sdpa
+        out[:n] = attend(
             q[:n].contiguous(),
             key_cache[:, :, :hkv],
             value_cache[:, :, :hkv],

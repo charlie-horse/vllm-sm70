@@ -523,6 +523,12 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # indexer-query norm and RoPE) runs its torch reference instead of
         # the two Triton kernels of qsa_prepare_triton.py.
         "VLLM_SM70_QWEN4_QSA_PREPARE": kill_switch("VLLM_SM70_QWEN4_QSA_PREPARE"),
+        # "0": long batches (prefill) also attend with the sparse-attention
+        # op instead of torch SDPA over a selection mask
+        # (models/qwen4_sm70/qsa_sdpa.py). Read per call.
+        "VLLM_SM70_QWEN4_QSA_PREFILL_SDPA": kill_switch(
+            "VLLM_SM70_QWEN4_QSA_PREFILL_SDPA"
+        ),
         # "0": the qwen4_moe config classes and the architecture
         # Qwen4MoeForConditionalGeneration are not registered
         # (models/qwen4_sm70/__init__.py). Read once at plugin load.
