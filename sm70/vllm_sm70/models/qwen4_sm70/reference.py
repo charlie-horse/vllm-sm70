@@ -31,6 +31,7 @@ __all__ = [
     "pool_block_keys",
     "qsa_index_scores",
     "qsa_index_scores_ref",
+    "qsa_index_select",
     "qsa_prepare",
     "qsa_prepare_ref",
     "qsa_select",
@@ -54,6 +55,8 @@ _KERNELS: dict[str, Callable[..., Any]] = {}
 _kernels_loaded = False
 # Query rows per step of the dense references (bounds their fp32 scratch).
 _ROW_CHUNK = 256
+# Query rows per qsa_index_select step: bounds its fp32 scores, rows x width.
+SELECT_ROW_CHUNK = 2048
 
 
 def register_kernel(name: str, fn: Callable[..., Any] | None) -> None:
@@ -437,6 +440,33 @@ def qsa_index_scores(*args: Any) -> torch.Tensor:
 
 def qsa_select(*args: Any) -> torch.Tensor:
     return _pick("qsa_select", qsa_select_ref, args)(*args)
+
+
+def qsa_index_select(
+    q, pooled_k_cache, block_table, token_to_req, visible_blocks, positions,
+    width: int, token_topk: int, compress_ratio: int,
+) -> torch.Tensor:  # fmt: skip
+    """qsa_index_scores then qsa_select, SELECT_ROW_CHUNK rows at a time.
+
+    Same result as the two ops on the whole batch; the scores of only one
+    chunk exist at once. The chunks follow the row count alone, so the call
+    can be captured in a CUDA graph.
+    """
+    packed = []
+    for s in range(0, max(q.shape[0], 1), SELECT_ROW_CHUNK):
+        rows = slice(s, s + SELECT_ROW_CHUNK)
+        scores = qsa_index_scores(
+            q[rows], pooled_k_cache, block_table, token_to_req[rows],
+            visible_blocks[rows], width,
+        )  # fmt: skip
+        packed.append(
+            qsa_select(
+                scores, visible_blocks[rows], positions[rows], token_topk,
+                compress_ratio,
+            )  # fmt: skip
+        )
+        del scores
+    return packed[0] if len(packed) == 1 else torch.cat(packed)
 
 
 def qsa_sparse_attention(*args: Any) -> torch.Tensor:

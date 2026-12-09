@@ -270,10 +270,10 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         width = block_table.shape[1] * page // ratio
         pooled_cache = value_cache[:, ::ratio, hkv, :di]
         t2r = token_to_req.to(torch.int32)
-        scores = ops.qsa_index_scores(
-            q_idx, pooled_cache, block_table, t2r, visible, width
-        )
-        packed = ops.qsa_select(scores, visible, pos, ix.token_topk, ratio)
+        packed = ops.qsa_index_select(
+            q_idx, pooled_cache, block_table, t2r, visible, pos, width,
+            ix.token_topk, ratio,
+        )  # fmt: skip
         out = torch.zeros_like(q)
         attend = ops.qsa_sparse_attention
         if qsa_sdpa.use_sdpa(n, q):

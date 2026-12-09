@@ -7,6 +7,7 @@ the kernels of qwen4_sm70/qsa_triton.py.
   the tail; attention over all causal tokens equals dense causal attention;
 - the batched torch ``qsa_select`` against the reference (same sets up to
   blocks of equal score);
+- ``reference.qsa_index_select`` in row chunks equals one scores + select;
 - ``register`` and the kill switches VLLM_SM70_QWEN4_QSA_INDEXER and
   VLLM_SM70_QWEN4_QSA_ATTN;
 - the Triton kernels through Triton's interpreter against the references,
@@ -87,6 +88,21 @@ def _dense_keys(c, cache, t, n):
 
 
 # --- references -----------------------------------------------------------------
+
+
+@BATCHES
+@pytest.mark.parametrize("chunk", [1, 3, 1 << 20])
+def test_index_select_in_row_chunks(batch, chunk, monkeypatch):
+    ops = importlib.import_module("vllm_sm70.models.qwen4_sm70.reference")
+    monkeypatch.setattr(ops, "SELECT_ROW_CHUNK", chunk)
+    c = _case(batch)
+    scores = ops.qsa_index_scores(c.iq, c.pooled, c.table, c.token_to_req, c.visible, c.width)
+    want = ops.qsa_select(scores, c.visible, c.positions, c.dims.token_topk, c.dims.R)
+    got = ops.qsa_index_select(
+        c.iq, c.pooled, c.table, c.token_to_req, c.visible, c.positions,
+        c.width, c.dims.token_topk, c.dims.R,
+    )  # fmt: skip
+    assert torch.equal(got, want)
 
 
 @BATCHES
