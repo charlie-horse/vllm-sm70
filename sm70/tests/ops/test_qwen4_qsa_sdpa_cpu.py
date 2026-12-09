@@ -2,7 +2,8 @@
 """Qwen4 QSA attention on torch SDPA (qwen4_sm70/qsa_sdpa.py) on CPU,
 against qsa_torch.qsa_sparse_attention_ref: the small batches of
 _qwen4_qsa.py (caches hold NaN outside each request's tokens), a row with
-no selected token, and when the path is taken (row count, kill switch).
+no selected token, when the path is taken (row count, kill switch), rows
+per call shrinking with the context, and no per-head copy of the keys.
 """
 
 from __future__ import annotations
@@ -81,3 +82,31 @@ def test_sdpa_only_for_long_batches(monkeypatch):
     assert not sdpa.use_sdpa(sdpa.MIN_ROWS - 1, q)
     monkeypatch.setenv(sdpa.SWITCH, "0")
     assert not sdpa.use_sdpa(sdpa.MIN_ROWS, q)
+
+
+def test_row_chunk_bounds_mask_elements(monkeypatch):
+    _, sdpa = _mods()
+    assert sdpa.row_chunk(1) == sdpa.ROW_CHUNK
+    long = 4 * sdpa.MASK_ELEMENTS // sdpa.ROW_CHUNK
+    assert sdpa.row_chunk(long) * long <= sdpa.MASK_ELEMENTS
+    assert sdpa.row_chunk(long) == sdpa.ROW_CHUNK // 4
+    assert sdpa.row_chunk(10 * sdpa.MASK_ELEMENTS) == 1
+
+
+@pytest.mark.parametrize("batch", ["prefill-over-budget", "mixed"])
+def test_sdpa_small_mask_budget_and_no_key_copies(batch, monkeypatch):
+    ref, sdpa = _mods()
+    monkeypatch.setattr(sdpa, "MASK_ELEMENTS", 7 * 64)
+    c = cases.make_case(cases.SMALL_BATCHES[batch], dtype=torch.float32)
+    packed = _packed(ref, c)
+    args = (c.q, c.k_cache, c.v_cache, packed, c.table, c.token_to_req, c.gate, c.scale)
+    want = importlib.import_module(
+        "vllm_sm70.models.qwen4_sm70.qsa_torch"
+    ).qsa_sparse_attention_ref(*args)
+
+    def no_copy(*a, **k):
+        raise AssertionError("keys are repeated per query head")
+
+    monkeypatch.setattr(torch.Tensor, "repeat_interleave", no_copy)
+    got = sdpa.qsa_sparse_attention_sdpa(*args)
+    torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)

@@ -6,8 +6,9 @@ tensor-core path. For a long batch it is faster to attend densely with a
 mask that keeps only each row's selected tokens: torch's memory-efficient
 SDPA uses the tensor cores. Same arguments and result as
 reference.qsa_sparse_attention_ref; it reads the request layout and context
-lengths on the host, so it must not run under CUDA-graph capture. Kill
-switch: VLLM_SM70_QWEN4_QSA_PREFILL_SDPA=0.
+lengths on the host, so it must not run under CUDA-graph capture. Each
+query head attends to its KV head's keys through a broadcast view, never a
+copy. Kill switch: VLLM_SM70_QWEN4_QSA_PREFILL_SDPA=0.
 """
 
 from __future__ import annotations
@@ -15,13 +16,27 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-__all__ = ["MIN_ROWS", "SWITCH", "qsa_sparse_attention_sdpa", "use_sdpa"]
+__all__ = [
+    "MIN_ROWS",
+    "SWITCH",
+    "qsa_sparse_attention_sdpa",
+    "row_chunk",
+    "use_sdpa",
+]
 
 SWITCH = "VLLM_SM70_QWEN4_QSA_PREFILL_SDPA"
 # Batches of at least this many rows take this path.
 MIN_ROWS = 256
-# Query rows per SDPA call (bounds the mask and score memory).
+# Query rows per SDPA call, at most.
 ROW_CHUNK = 1024
+# Mask elements (rows x keys) per SDPA call: fewer rows for long contexts.
+# SDPA turns the bool mask into a padded fp16 bias, 2 bytes per element.
+MASK_ELEMENTS = 1 << 26
+
+
+def row_chunk(length: int) -> int:
+    """Query rows per SDPA call for a request with ``length`` keys."""
+    return max(1, min(ROW_CHUNK, MASK_ELEMENTS // max(length, 1)))
 
 
 def use_sdpa(num_rows: int, q: torch.Tensor) -> bool:
@@ -58,23 +73,25 @@ def qsa_sparse_attention_sdpa(
         pages = block_table[req, : (length + page - 1) // page].long()
         keys = k_cache[pages].flatten(0, 1)[:length]
         values = v_cache[pages].flatten(0, 1)[:length]
-        keys = keys.repeat_interleave(group, dim=1).transpose(0, 1)[None]
-        values = values.repeat_interleave(group, dim=1).transpose(0, 1)[None]
-        for c0 in range(rows.start, rows.stop, ROW_CHUNK):
-            c1 = min(rows.stop, c0 + ROW_CHUNK)
+        step = row_chunk(length)
+        for c0 in range(rows.start, rows.stop, step):
+            c1 = min(rows.stop, c0 + step)
             idx = sel[c0:c1]
             valid = (idx >= 0) & (idx < length)
             keep = torch.zeros((c1 - c0, length + 1), dtype=torch.bool, device=q.device)
             keep.scatter_(1, torch.where(valid, idx, length), True)
             keep = keep[:, :length]
-            attn = F.scaled_dot_product_attention(
-                q[c0:c1].transpose(0, 1)[None],
-                keys,
-                values,
-                attn_mask=keep[None, None],
-                scale=scale,
-            )[0].transpose(0, 1)
-            attn = torch.where(keep.any(-1)[:, None, None], attn, 0.0)
-            gated = attn.float() * torch.sigmoid(gate[c0:c1].float())
-            out[c0:c1] = gated.to(q.dtype)
+            for h in range(keys.shape[1]):
+                heads = slice(h * group, (h + 1) * group)
+                shape = (1, group, length, keys.shape[-1])
+                attn = F.scaled_dot_product_attention(
+                    q[c0:c1, heads].transpose(0, 1)[None],
+                    keys[None, None, :, h].expand(shape),
+                    values[None, None, :, h].expand(shape),
+                    attn_mask=keep[None, None],
+                    scale=scale,
+                )[0].transpose(0, 1)
+                attn = torch.where(keep.any(-1)[:, None, None], attn, 0.0)
+                gated = attn.float() * torch.sigmoid(gate[c0:c1, heads].float())
+                out[c0:c1, heads] = gated.to(q.dtype)
     return out
