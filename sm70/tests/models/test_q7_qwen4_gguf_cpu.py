@@ -407,6 +407,35 @@ def test_embed_tokens_comes_out_float(files):
     assert not got[f"{LM}.embed_tokens.weight"].quantized
 
 
+def test_mtp_draft_reads_only_the_mtp_layer(files, monkeypatch):
+    """For the MTP draft config the adapter hands over only the MTP block's
+    tensors, and the draft renames its unquantized modules to its layers."""
+    pytest.importorskip("vllm_gguf_plugin")
+    from vllm_gguf_plugin.weights_adapter.base import GGUFLoadSpec
+
+    from vllm_sm70.models.qwen4_gguf import adapter
+
+    d, _, _, paths = files
+    monkeypatch.setattr(mapping.Dims, "from_config", lambda cfg: d)
+    a = adapter.Qwen4GGUFAdapter(types.SimpleNamespace(model_type="qwen4_exp_mtp"))
+    assert a.matches(a.config) and a.is_mtp
+    a.load_spec = GGUFLoadSpec(weights_source=paths, unquantized_modules=[])
+    mc = types.SimpleNamespace(dtype=torch.float16)
+    names = {n for n, _ in a.prepare_weights(mc)}
+    assert names and all(n.startswith("mtp.") for n in names), sorted(names)
+    assert "mtp.fc_embedding.weight" in names or "mtp.fc_embedding.qweight" in names
+    trunk = adapter.Qwen4GGUFAdapter(types.SimpleNamespace(model_type="qwen4_moe"))
+    assert not trunk.is_mtp
+
+    from vllm_sm70.models.qwen4_sm70.mtp import mtp_unquantized_modules
+
+    listed = adapter.unquantized_modules(paths, d)
+    got = mtp_unquantized_modules(listed, d.n_layer)
+    assert got and all(n.startswith("mtp.") for n in got)
+    assert not [n for n in got if n.startswith("mtp.layers.0.")]
+    assert f"mtp.layers.{d.n_layer}.attn_hyper_connection.hc_norm" in got
+
+
 def test_weight_type_loader_takes_tuple_shard_ids(monkeypatch):
     """A tuple shard id stores the GGUF type once per shard and records the
     shards on the layer; other ids go to the plugin's own loader."""

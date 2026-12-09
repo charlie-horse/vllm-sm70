@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the SM70 Qwen4 model (vllm_sm70/models/qwen4_sm70/model.py,
-qsa_layer.py) on a tiny config, CPU only.
+qsa_layer.py, mtp.py) on a tiny config, CPU only.
 
 Each check runs qwen4_tiny.py in its own process: the registered class
-builds at fp16 with no bf16 weights, and the QSA layer's paged prefill and
-decode steps match a dense oracle (torch reference ops).
+builds at fp16 with no bf16 weights, the QSA layer's paged prefill and
+decode steps match a dense oracle (torch reference ops), and the MTP draft
+builds, loads and runs a step.
 """
 
+import os
 import pathlib
 import subprocess
 import sys
@@ -24,9 +26,10 @@ assert hasattr(transformers, "Qwen4ExpConfig"), "transformers has no Qwen4ExpCon
 SCRIPT = pathlib.Path(__file__).resolve().parent / "qwen4_tiny.py"
 
 
-def _run(*args: str) -> None:
+def _run(*args: str, env: dict[str, str] | None = None) -> None:
     proc = subprocess.run(
         [sys.executable, str(SCRIPT), *args],
+        env=None if env is None else {**os.environ, **env},
         check=False,
         capture_output=True,
         text=True,
@@ -49,6 +52,18 @@ def test_gguf_model_builds_the_ngram_table_stand_in():
 @pytest.mark.parametrize("budget", ["8", "64"])  # 2 blocks; every block
 def test_qsa_layer_prefill_and_decode_match_dense_oracle(dtype, budget):
     _run("layer_forward", dtype, budget)
+
+
+def test_mtp_draft_config_and_pickled_override():
+    _run("mtp_config")
+
+
+def test_mtp_draft_loads_its_layer_and_runs_a_step():
+    _run("mtp_load_and_step")
+
+
+def test_mtp_switch_off_refuses_speculative_decoding():
+    _run("mtp_switch_off", env={"VLLM_SM70_QWEN4_MTP": "0"})
 
 
 @pytest.mark.parametrize(

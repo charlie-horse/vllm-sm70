@@ -7,6 +7,7 @@ them to the model's own load_weights in the plugin's format: quantized
 tensors as `.qweight` bytes plus `.qweight_type`, the rest as floats. BF16
 becomes fp16 (Volta has no bf16 maths); a value that overflows fp16 raises.
 The n-gram table is not handed over: `ngram_table` holds it (ngram_q51.py).
+For the MTP draft only the MTP layer's tensors are read.
 """
 
 from __future__ import annotations
@@ -33,7 +34,14 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig
 
 
-MODEL_TYPES = ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text")
+MTP_TYPE = "qwen4_exp_mtp"  # the MTP draft's config (qwen4_sm70/mtp_config.py)
+MODEL_TYPES = (
+    "qwen4_moe",
+    "qwen4_moe_text",
+    "qwen4_exp",
+    "qwen4_exp_text",
+    MTP_TYPE,
+)
 
 
 def to_fp16(name: str, x: torch.Tensor) -> torch.Tensor:
@@ -61,6 +69,14 @@ def plugin_format(
             )
         else:
             yield name, t.data
+
+
+def mtp_only(tensors: Iterable[mapping.Tensor], dims: mapping.Dims):
+    """The tensors of GGUF blocks after the trunk (the MTP layers)."""
+    for t in tensors:
+        hit = mapping.find_rule(t.name)
+        if hit is not None and hit[2] is not None and hit[2] >= dims.n_layer:
+            yield t
 
 
 def unquantized_modules(files: list[str], dims: mapping.Dims) -> list[str]:
@@ -94,6 +110,10 @@ class Qwen4GGUFAdapter(GGUFWeightsAdapter):
     def matches(cls, config) -> bool:
         return getattr(config, "model_type", None) in MODEL_TYPES
 
+    @property
+    def is_mtp(self) -> bool:
+        return getattr(self.config, "model_type", None) == MTP_TYPE
+
     def _files(self, model_path: str) -> list[str]:
         files = self._get_all_gguf_files(model_path)
         mmproj = detect_gguf_multimodal(model_path)
@@ -110,7 +130,8 @@ class Qwen4GGUFAdapter(GGUFWeightsAdapter):
         )
         self.config = model_config.hf_config
         files = self._files(model_path)
-        self.ngram_table = NGramTable.from_gguf(files)
+        if not self.is_mtp:
+            self.ngram_table = NGramTable.from_gguf(files)
         self.load_spec = GGUFLoadSpec(
             weights_source=files,
             unquantized_modules=self.unquantized_modules(files),
@@ -122,9 +143,12 @@ class Qwen4GGUFAdapter(GGUFWeightsAdapter):
     ) -> Iterator[tuple[str, torch.Tensor]]:
         dims = mapping.Dims.from_config(self.config)
         files = self.load_spec.weights_source
-        yield from plugin_format(mapping.ple_constants(files), model_config.dtype)
-        hf = mapping.to_hf(mapping.read_gguf(files), dims)
-        yield from plugin_format(hf, model_config.dtype)
+        tensors = mapping.read_gguf(files)
+        if self.is_mtp:
+            tensors = mtp_only(tensors, dims)
+        else:
+            yield from plugin_format(mapping.ple_constants(files), model_config.dtype)
+        yield from plugin_format(mapping.to_hf(tensors, dims), model_config.dtype)
 
 
 class Qwen4GGUFConfigParser(GGUFConfigParser):

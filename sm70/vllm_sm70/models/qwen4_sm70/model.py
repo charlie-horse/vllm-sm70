@@ -6,10 +6,11 @@ model.py:937) built with two swaps: QSA layers are ``Qwen4Sm70QSAAttention``
 (qsa_layer.py) and hyper-connection weights take the model dtype instead of
 bf16 (UP model.py:267, 457). From a GGUF checkpoint the n-gram table is
 also swapped, for ngram_table.py's memory-mapped Q5_1 table. Each swap
-replaces a name in an upstream module only while this class is built. MTP
-(speculative decoding) is refused. The model is never torch.compiled, so
-vLLM's custom ops (fused norms, activations, RoPE) are switched on for it
-(``use_custom_ops``); VLLM_SM70_QWEN4_CUSTOM_OPS=0 keeps vLLM's choice.
+replaces a name in an upstream module only while this class is built.
+Speculative decoding takes only method "mtp" (mtp.py). The model is never
+torch.compiled, so vLLM's custom ops (fused norms, activations, RoPE) are
+switched on for it (``use_custom_ops``); VLLM_SM70_QWEN4_CUSTOM_OPS=0 keeps
+vLLM's choice.
 """
 
 from __future__ import annotations
@@ -38,17 +39,24 @@ def is_gguf(model_config) -> bool:
     )
 
 
-@contextlib.contextmanager
-def _sm70_build(dtype: torch.dtype, gguf: bool) -> Iterator[None]:
-    """Make the swaps (module docstring) while a model is built."""
+def hc_config_in(dtype: torch.dtype):
+    """Upstream's HyperConnectionConfig, with weights in `dtype`."""
     hc_config = up_model.HyperConnectionConfig
 
     def hc_config_in_model_dtype(**kwargs):
         return dataclasses.replace(hc_config(**kwargs), params_dtype=dtype)
 
+    return hc_config_in_model_dtype
+
+
+@contextlib.contextmanager
+def _sm70_build(dtype: torch.dtype, gguf: bool, extra: tuple = ()) -> Iterator[None]:
+    """Make the swaps (module docstring), plus `extra` (module, name, value)
+    swaps, while a model is built."""
     swaps = [
         (up_model, "Qwen4ExpQSAAttention", Qwen4Sm70QSAAttention),
-        (up_model, "HyperConnectionConfig", hc_config_in_model_dtype),
+        (up_model, "HyperConnectionConfig", hc_config_in(dtype)),
+        *extra,
     ]
     if gguf:
         swaps += [(up_ngram, name, Qwen4Sm70NGramTable) for name in _TABLE_CLASSES]
@@ -60,6 +68,19 @@ def _sm70_build(dtype: torch.dtype, gguf: bool) -> Iterator[None]:
     finally:
         for module, name, value in saved:
             setattr(module, name, value)
+
+
+def check_speculative_config(spec) -> None:
+    """Refuse a speculative config other than method "mtp", and any with
+    VLLM_SM70_QWEN4_MTP=0."""
+    from vllm_sm70 import envs
+
+    if spec is None:
+        return
+    if not envs.VLLM_SM70_QWEN4_MTP:
+        raise NotImplementedError("Qwen4 on SM70: VLLM_SM70_QWEN4_MTP=0 refuses MTP")
+    if getattr(spec, "method", None) != "mtp":
+        raise NotImplementedError("Qwen4 on SM70 supports only speculative method mtp")
 
 
 def use_custom_ops(compilation_config) -> bool:
@@ -77,8 +98,7 @@ def use_custom_ops(compilation_config) -> bool:
 
 class Qwen4Sm70ForConditionalGeneration(up_model.Qwen4ExpForConditionalGeneration):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
-        if vllm_config.speculative_config is not None:
-            raise NotImplementedError("Qwen4 on SM70 does not support MTP")
+        check_speculative_config(vllm_config.speculative_config)
         use_custom_ops(vllm_config.compilation_config)
         dtype = vllm_config.model_config.dtype
         if dtype == torch.bfloat16:

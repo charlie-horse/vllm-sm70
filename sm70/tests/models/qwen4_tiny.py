@@ -43,7 +43,11 @@ def tiny_config(budget: int, ple: bool = False) -> dict:
 
 
 def build(
-    dtype: torch.dtype, budget: int = 8, ple: bool = False, tokenizer: str | None = None
+    dtype: torch.dtype,
+    budget: int = 8,
+    ple: bool = False,
+    tokenizer: str | None = None,
+    speculative_config: dict | None = None,
 ):
     """(vllm_config, model) for the tiny config, on CPU, TP 1. With a
     `tokenizer` folder the vision tower is built too."""
@@ -83,6 +87,7 @@ def build(
         max_model_len=256, enforce_eager=True,
         block_size=BLOCK, max_num_batched_tokens=256, max_num_seqs=4,
         limit_mm_per_prompt={"image": int(tokenizer is not None), "video": 0},
+        speculative_config=speculative_config,
     ).create_engine_config()  # fmt: skip
     cls, _ = ModelRegistry.resolve_model_cls(
         config.model_config.architectures, config.model_config
@@ -92,6 +97,19 @@ def build(
         initialize_model_parallel(1, 1)
         model = cls(vllm_config=config, prefix="")
     return config, model
+
+
+def build_draft(config, dtype: torch.dtype):
+    """The draft model of a `build` config with a speculative config."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.model_loader.utils import initialize_model
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    spec = config.speculative_config
+    with set_current_vllm_config(config), set_default_torch_dtype(dtype):
+        return initialize_model(
+            spec.apply_draft_overrides(config), model_config=spec.draft_model_config
+        )
 
 
 def check_params() -> None:
@@ -257,10 +275,181 @@ def check_layer_forward(dtype_name: str, budget: str) -> None:
     ), err
 
 
+MTP_SPEC = {"method": "mtp", "num_speculative_tokens": 1}
+
+
+def _mtp_hf_state(config) -> dict[str, torch.Tensor]:
+    """Random HF-checkpoint tensors for the tiny config's MTP layer, plus a
+    trunk tensor, lm_head and embed_tokens, which the draft skips."""
+    t = config.model_config.hf_text_config
+    g = torch.Generator().manual_seed(1)
+    H, hc, lr, E = t.hidden_size, t.hidden_size * t.hc_count, t.hc_lowrank, 4
+    nh, nkv, hd, mi = 4, 2, 32, 32
+
+    def r(*shape):
+        return torch.randn(*shape, generator=g) * 0.2
+
+    p, a = "mtp.layers.0", "mtp.layers.0.self_attn"
+    sd = {
+        "lm_head.weight": r(t.vocab_size, H),
+        "model.language_model.embed_tokens.weight": r(t.vocab_size, H),
+        "model.language_model.layers.0.mlp.gate.weight": r(E, H),
+        "mtp.fc_embedding.weight": r(H, H),
+        "mtp.fc_hidden.weight": r(H, H),
+        "mtp.pre_fc_norm_embedding.weight": r(H),
+        "mtp.pre_fc_norm_hidden.weight": r(hc),
+        "mtp.hyper_connection_mixer.hc_norm.weight": r(hc),
+        "mtp.hyper_connection_mixer.input_mix_weight_down.weight": r(lr, hc),
+        "mtp.hyper_connection_mixer.input_mix_weight_up.weight": r(hc, lr),
+        f"{a}.q_proj.weight": r(2 * nh * hd, H),
+        f"{a}.k_proj.weight": r(nkv * hd, H),
+        f"{a}.v_proj.weight": r(nkv * hd, H),
+        f"{a}.o_proj.weight": r(H, nh * hd),
+        f"{a}.q_norm.weight": r(hd),
+        f"{a}.k_norm.weight": r(hd),
+        f"{a}.indexer.index_qk_proj.weight": r(48, H),
+        f"{a}.indexer.q_layernorm.weight": r(16),
+        f"{a}.indexer.k_layernorm.weight": r(16),
+        f"{p}.mlp.gate.weight": r(E, H),
+        f"{p}.mlp.shared_expert_gate.weight": r(1, H),
+        f"{p}.mlp.shared_expert.gate_proj.weight": r(mi, H),
+        f"{p}.mlp.shared_expert.up_proj.weight": r(mi, H),
+        f"{p}.mlp.shared_expert.down_proj.weight": r(H, mi),
+    }
+    for e in range(E):
+        for name, shape in (("gate", (mi, H)), ("up", (mi, H)), ("down", (H, mi))):
+            sd[f"{p}.mlp.experts.{e}.{name}_proj.weight"] = r(*shape)
+    for h in ("attn", "mlp"):
+        q = f"{p}.{h}_hyper_connection"
+        sd[f"{q}.hc_norm.weight"] = r(hc)
+        sd[f"{q}.input_mix_weight_down.weight"] = r(lr, hc)
+        sd[f"{q}.block_inject_weight.weight"] = r(t.hc_count, hc)
+        sd[f"{q}.input_mix_weight_up.weight"] = r(hc, lr)
+    return sd
+
+
+def check_mtp_config() -> None:
+    """A qwen4_moe target with method mtp gets the SM70 MTP draft config,
+    and the composed override survives pickling (engine-core processes)."""
+    import pickle
+
+    from vllm.config.speculative import SpeculativeConfig
+
+    from vllm_sm70.models.qwen4_sm70 import mtp_config
+
+    config, model = build(torch.float16, speculative_config=MTP_SPEC)
+    draft = config.speculative_config.draft_model_config
+    assert draft.architectures == [mtp_config.MTP_ARCH]
+    assert draft.hf_config.model_type == "qwen4_exp_mtp"
+    assert draft.hf_config.n_predict == 1 and draft.hf_config.hc_mult == 4
+    assert config.speculative_config.method == "mtp"
+    # The target keeps its multi-stream hidden state for the draft.
+    buffer = model.get_mtp_target_hidden_states()
+    assert buffer is not None and buffer.shape == (256, 4 * 64)
+    override = SpeculativeConfig.compose_draft_hf_overrides(None)
+    assert pickle.loads(pickle.dumps(override)).func is mtp_config.hf_config_override
+
+
+def check_mtp_switch_off() -> None:
+    """VLLM_SM70_QWEN4_MTP=0 (set by the caller): the target refuses MTP."""
+    try:
+        build(torch.float16, speculative_config=MTP_SPEC)
+    except NotImplementedError as e:
+        assert "VLLM_SM70_QWEN4_MTP=0" in str(e), e
+    else:
+        raise AssertionError("MTP was not refused")
+
+
+def check_mtp_load_and_step() -> None:
+    """The draft builds in fp16 with the SM70 QSA layer, loads every own
+    tensor of the MTP checkpoint layer (not lm_head, embed_tokens or trunk
+    tensors), and one draft step feeds its layer the fused token embedding
+    and backbone hidden state."""
+    from vllm.models.qwen4_exp.nvidia import model as up_model
+    from vllm.models.qwen4_exp.nvidia import mtp as up_mtp
+
+    from vllm_sm70.models.qwen4_sm70.mtp import Qwen4Sm70MTP
+    from vllm_sm70.models.qwen4_sm70.qsa_layer import Qwen4Sm70QSAAttention
+
+    hc_config = up_mtp.HyperConnectionConfig
+    config, model = build(torch.float16, speculative_config=MTP_SPEC)
+    draft = build_draft(config, torch.float16)
+    assert type(draft) is Qwen4Sm70MTP
+    assert up_mtp.HyperConnectionConfig is hc_config  # swaps undone
+    assert up_model.Qwen4ExpQSAAttention is not Qwen4Sm70QSAAttention
+    assert isinstance(draft.model.layers[0].self_attn, Qwen4Sm70QSAAttention)
+    dtypes = {p.dtype for p in draft.parameters()}
+    assert dtypes == {torch.float16}, dtypes
+
+    sd = _mtp_hf_state(config)
+    loaded = draft.load_weights(iter(sd.items()))
+    own = {n for n, _ in draft.named_parameters()}
+    shared = {"lm_head.weight", "model.embed_tokens.weight"}
+    assert loaded == own - shared, sorted(own ^ loaded)
+    m = draft.model
+    torch.testing.assert_close(
+        m.fc_embedding.weight.float(), sd["mtp.fc_embedding.weight"].half().float()
+    )
+    q = sd["mtp.layers.0.self_attn.q_proj.weight"]
+    torch.testing.assert_close(
+        m.layers[0].self_attn.qkv_proj.weight[: q.shape[0]].float(),
+        q.half().float(),
+    )
+
+    # One draft step. The HC kernels and the MoE are Triton/CUDA-only, so the
+    # pre-FC norms run as torch and the layer and final mixer are recorded.
+    from vllm.model_executor.layers import utils as layer_utils
+
+    layer_utils.check_cpu_sgl_kernel = lambda *args: False
+    for fc in (m.fc_embedding, m.fc_hidden):
+        fc.quant_method.process_weights_after_loading(fc)
+    m.embed_tokens = model.language_model.model.embed_tokens
+    gen = torch.Generator().manual_seed(2)
+    with torch.no_grad():
+        m.embed_tokens.weight.copy_(torch.randn(256, 64, generator=gen) * 0.5)
+    H, hc, T = 64, 4, 3
+    seen = {}
+
+    def norms(e, h, we, wh, eps):
+        def rms(x, w):
+            x = x.float()
+            y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+            return (y * (w.float() + 1)).to(e.dtype)
+
+        return rms(e, we), rms(h, wh)
+
+    def layer(**kw):
+        seen.update(kw)
+        return kw["hidden_states"], kw["prev_block_output"], None
+
+    def mix(hidden, block_output, injection):
+        return hidden, hidden[:, :H], None
+
+    up_mtp.fused_pre_fc_norms_split = norms
+    m.layers[0].forward = layer
+    m.hyper_connection_mixer.combine_and_mix = mix
+    ids = torch.tensor([5, 17, 200])
+    hidden = (torch.randn(T, hc * H, generator=gen) * 0.5).half()
+    with torch.no_grad():
+        sample, multi = draft(ids, torch.arange(T), hidden)
+        e, h = norms(
+            m.embed_tokens(ids), hidden, m.pre_fc_norm_embedding.weight,
+            m.pre_fc_norm_hidden.weight, 1e-6,
+        )  # fmt: skip
+        want_e = e @ m.fc_embedding.weight.T
+        want_h = (h.view(T, hc, H) @ m.fc_hidden.weight.T).flatten(-2)
+    assert sample.shape == (T, H) and multi.shape == (T, hc * H)
+    torch.testing.assert_close(seen["prev_block_output"], want_e)
+    torch.testing.assert_close(seen["hidden_states"], want_h)
+
+
 if __name__ == "__main__":
     {
         "params": check_params,
         "gguf_table": check_gguf_table,
         "layer_forward": check_layer_forward,
+        "mtp_config": check_mtp_config,
+        "mtp_switch_off": check_mtp_switch_off,
+        "mtp_load_and_step": check_mtp_load_and_step,
     }[sys.argv[1]](*sys.argv[2:])
     print("OK")

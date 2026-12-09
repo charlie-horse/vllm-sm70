@@ -564,6 +564,11 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # copied once into pinned shared host memory and read by the GPU
         # (models/qwen4_sm70/ngram_table.py). Read once at load.
         "VLLM_SM70_QWEN4_NGRAM_PIN": kill_switch("VLLM_SM70_QWEN4_NGRAM_PIN"),
+        # "0": Qwen4 refuses any --speculative-config, and a qwen4_moe draft
+        # config keeps upstream's MTP rewrite. Otherwise method "mtp" drafts
+        # with the checkpoint's own MTP layer (models/qwen4_sm70/mtp.py).
+        # Read once at plugin load and per model build.
+        "VLLM_SM70_QWEN4_MTP": kill_switch("VLLM_SM70_QWEN4_MTP"),
     },
     # Flint top-k candidate sampler.
     "sampler": {
