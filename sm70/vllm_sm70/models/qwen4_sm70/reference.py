@@ -31,14 +31,18 @@ __all__ = [
     "pool_block_keys",
     "qsa_index_scores",
     "qsa_index_scores_ref",
+    "qsa_prepare",
+    "qsa_prepare_ref",
     "qsa_select",
     "qsa_select_ref",
     "qsa_sparse_attention",
     "qsa_sparse_attention_ref",
     "register_kernel",
+    "rope_1d",
 ]
 
 OP_NAMES = (
+    "qsa_prepare",
     "qsa_index_scores",
     "qsa_select",
     "qsa_sparse_attention",
@@ -75,8 +79,8 @@ def _pick(name: str, ref: Callable[..., Any], args: tuple) -> Callable[..., Any]
 
 
 def _load_kernels() -> None:
-    """Once, on the first CUDA call: add the kernels of qsa_triton and
-    ple_triton.
+    """Once, on the first CUDA call: add the kernels of qsa_triton,
+    ple_triton and qsa_prepare_triton.
 
     A name that already has a kernel keeps it. Without Triton the ops stay
     on their references.
@@ -86,7 +90,7 @@ def _load_kernels() -> None:
         return
     _kernels_loaded = True
     try:
-        from . import ple_triton, qsa_triton
+        from . import ple_triton, qsa_prepare_triton, qsa_triton
     except ImportError:
         logger.warning(
             "vllm_sm70: Qwen4 QSA kernels unavailable; torch references run."
@@ -97,6 +101,7 @@ def _load_kernels() -> None:
         _KERNELS.setdefault(name, fn)
 
     names = qsa_triton.register(add) + ple_triton.register(add)
+    names += qsa_prepare_triton.register(add)
     logger.info("vllm_sm70: Qwen4 kernels registered: %s", ", ".join(names) or "none")
 
 
@@ -139,6 +144,92 @@ def pool_block_keys(
     if rope is not None:
         pooled = rope(pooled, first_positions)
     return pooled
+
+
+def rope_1d(
+    cos_sin_cache: torch.Tensor,
+    rot: int,
+    neox: bool,
+    positions: torch.Tensor,
+    x: torch.Tensor,
+) -> torch.Tensor:
+    """RoPE on the first ``rot`` dims of x [T, H, D] at 1D positions, in fp32,
+    returned in x's dtype. cos_sin_cache [max_pos, rot]: cos, then sin."""
+    cos, sin = cos_sin_cache[positions.long()].float().chunk(2, dim=-1)
+    cos, sin = cos[:, None, :], sin[:, None, :]
+    xr = x[..., :rot].float()
+    if neox:
+        x1, x2 = xr.chunk(2, dim=-1)
+        out = torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
+    else:
+        x1, x2 = xr[..., 0::2], xr[..., 1::2]
+        out = torch.stack((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
+        out = out.flatten(-2)
+    return torch.cat((out.to(x.dtype), x[..., rot:]), dim=-1)
+
+
+def qsa_prepare_ref(
+    projected_qk: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    slots: torch.Tensor,
+    positions: torch.Tensor,
+    token_to_req: torch.Tensor,
+    block_table: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    eps: float,
+    rot: int,
+    neox: bool,
+    ratio: int,
+) -> torch.Tensor:
+    """Write a step's keys into the QSA cache; return its indexer queries.
+
+    projected_qk [T, (Hi + 1) * Di]: Hi indexer query heads, then the raw
+    indexer key. k, v [T, Hkv, D]; slots [T] (-1: padding row); key_cache,
+    value_cache [pages, page_size, Hkv + 1, D]. Writes k, v to heads < Hkv
+    and the raw key to head Hkv of key_cache. A token that completes a block
+    of ``ratio`` tokens writes the block's pooled key (pool_block_keys, RoPE
+    at the block's first position) to head Hkv of value_cache at the block's
+    first token. Padding rows, and tokens that complete no block, write into
+    page 0, vLLM's null block, which no request owns. Returns the queries
+    [T, Hi, Di]: Gemma RMS-normed, then RoPE. No host sync: graph-safe.
+    """
+    n = projected_qk.shape[0]
+    di = k_norm_w.numel()
+    hkv = k.shape[1]
+    page = key_cache.shape[1]
+    pos = positions.long()
+    q_idx, raw_k = projected_qk.split([projected_qk.shape[1] - di, di], dim=-1)
+    q_idx = _rms_gemma(q_idx.reshape(n, -1, di), q_norm_w, eps).to(k.dtype)
+    q_idx = rope_1d(cos_sin_cache, rot, neox, pos, q_idx)
+
+    live = slots >= 0
+    slot = torch.where(live, slots.long(), 0)
+    pg, row = slot // page, slot % page
+    key_cache[pg, row, :hkv] = k.to(key_cache.dtype)
+    value_cache[pg, row, :hkv] = v.to(value_cache.dtype)
+    key_cache[pg, row, hkv, :di] = raw_k.to(key_cache.dtype)
+
+    done = live & ((pos + 1) % ratio == 0)
+    first = (pos - (ratio - 1)).clamp(min=0)
+    members = first[:, None] + torch.arange(ratio, device=pos.device)
+    req = token_to_req.long()
+    m_pg = block_table[req[:, None], members // page].long()
+    pooled = pool_block_keys(
+        key_cache[m_pg, members % page, hkv, :di],
+        k_norm_w,
+        eps,
+        lambda x, p: rope_1d(cos_sin_cache, rot, neox, p, x[:, None])[:, 0],
+        first,
+    )
+    dst_pg = torch.where(done, m_pg[:, 0], 0)
+    dst_row = torch.where(done, first % page, 0)
+    value_cache[dst_pg, dst_row, hkv, :di] = pooled.to(value_cache.dtype)
+    return q_idx
 
 
 def qsa_index_scores_ref(
@@ -333,6 +424,10 @@ def ple_short_conv_ref(
         if span:
             conv_state[req].copy_(ext[-span:].transpose(0, 1).to(conv_state.dtype))
     return out
+
+
+def qsa_prepare(*args: Any) -> torch.Tensor:
+    return _pick("qsa_prepare", qsa_prepare_ref, args)(*args)
 
 
 def qsa_index_scores(*args: Any) -> torch.Tensor:

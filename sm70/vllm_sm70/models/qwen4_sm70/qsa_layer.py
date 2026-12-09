@@ -47,18 +47,13 @@ def apply_rope_1d(
     For text tokens the three MRoPE position rows are equal, so this equals
     upstream's MRoPE composition (UP indexer_qsa.py:30-61) on text.
     """
-    rot = int(rotary_emb.rotary_dim)
-    cos, sin = rotary_emb.cos_sin_cache[positions.long()].float().chunk(2, dim=-1)
-    cos, sin = cos[:, None, :], sin[:, None, :]
-    xr = x[..., :rot].float()
-    if getattr(rotary_emb, "is_neox_style", True):
-        x1, x2 = xr.chunk(2, dim=-1)
-        out = torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
-    else:
-        x1, x2 = xr[..., 0::2], xr[..., 1::2]
-        out = torch.stack((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
-        out = out.flatten(-2)
-    return torch.cat((out.to(x.dtype), x[..., rot:]), dim=-1)
+    return ops.rope_1d(
+        rotary_emb.cos_sin_cache,
+        int(rotary_emb.rotary_dim),
+        getattr(rotary_emb, "is_neox_style", True),
+        positions,
+        x,
+    )
 
 
 class _IndexerParams(nn.Module):
@@ -228,50 +223,31 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         page = key_cache.shape[1]
         if page % ratio:
             raise ValueError("Qwen4 QSA needs a block size divisible by compress_ratio")
-        q_idx, raw_k = projected_qk[:n].split(
-            [ix.index_n_heads * di, ix.index_kv_heads * di], dim=-1
-        )
-        q_idx = ops._rms_gemma(
-            q_idx.reshape(n, ix.index_n_heads, di),
-            ix.q_layernorm.weight,
-            ix.q_layernorm.variance_epsilon,
-        ).to(q.dtype)
-        q_idx = apply_rope_1d(self.rotary_emb, pos, q_idx)
-
-        # Write K/V and the raw indexer keys at slot_mapping. A padding row
-        # (slot -1) writes into page 0, vLLM's null block, which no request
-        # owns: no mask or host sync, so a CUDA graph can capture this.
-        slots = md.slot_mapping[:n].long()
-        live = slots >= 0
-        slots = torch.where(live, slots, 0)
-        pg, row = slots // page, slots % page
-        key_cache[pg, row, :hkv] = k[:n].to(key_cache.dtype)
-        value_cache[pg, row, :hkv] = v[:n].to(value_cache.dtype)
-        key_cache[pg, row, hkv, :di] = raw_k.to(key_cache.dtype)
-
-        # Pool the block each token completes; tokens that complete none
-        # write their result into the null block too.
         block_table = md.block_table
         token_to_req = torch.searchsorted(
             md.query_start_loc[1:].long(),
             torch.arange(n, device=pos.device),
             right=True,
         ).clamp_(max=block_table.shape[0] - 1)
-        done = live & ((pos + 1) % ratio == 0)
-        first = (pos - (ratio - 1)).clamp(min=0)
-        members = first[:, None] + torch.arange(ratio, device=pos.device)
-        m_pg = block_table[token_to_req[:, None], members // page].long()
-        raw = key_cache[m_pg, members % page, hkv, :di]
-        pooled = ops.pool_block_keys(
-            raw,
+        rope = self.rotary_emb
+        q_idx = ops.qsa_prepare(
+            projected_qk[:n],
+            k[:n],
+            v[:n],
+            md.slot_mapping[:n],
+            pos,
+            token_to_req,
+            block_table,
+            key_cache,
+            value_cache,
+            ix.q_layernorm.weight,
             ix.k_layernorm.weight,
-            ix.k_layernorm.variance_epsilon,
-            lambda x, p: apply_rope_1d(self.rotary_emb, p, x[:, None])[:, 0],
-            first,
+            rope.cos_sin_cache,
+            ix.q_layernorm.variance_epsilon,
+            int(rope.rotary_dim),
+            getattr(rope, "is_neox_style", True),
+            ratio,
         )
-        dst_pg = torch.where(done, m_pg[:, 0], 0)
-        dst_row = torch.where(done, first % page, 0)
-        value_cache[dst_pg, dst_row, hkv, :di] = pooled.to(value_cache.dtype)
 
         visible = ((pos + 1) // ratio).to(torch.int32)
         width = block_table.shape[1] * page // ratio
