@@ -8,7 +8,7 @@
 # the 6 skipped sources here: DeepGEMM, DeepSelect, MSA, FlashMLA, FlashKDA
 # and tml-fa4, and flash-attention with all submodules. Otherwise
 # CMake tries FetchContent in the offline sandbox.
-# Revisions are the ones pinned in v0.35.0rc1's CMakeLists.txt / cmake/external_projects.
+# Revisions are the ones pinned in v0.35.0's CMakeLists.txt / cmake/external_projects.
 { pkgs }:
 let
   gh =

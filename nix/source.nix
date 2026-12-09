@@ -4,15 +4,15 @@
 # same store path as the plain fetch.
 { pkgs, lib }:
 let
-  version = "0.35.0rc1";
+  version = "0.35.0";
   base = lib.trim (builtins.readFile ../patches/BASE);
 
   upstream = pkgs.fetchFromGitHub {
     owner = "vllm-project";
     repo = "vllm";
-    # v0.35.0rc1 (must match patches/BASE)
-    rev = "76491c69304a0da39d7a99d591000285745a0206";
-    hash = "sha256-5b8/NKQnFWhhfPVFAMe9iWlUU8IJDzeij4x7Djqs/qs=";
+    # v0.35.0 (must match patches/BASE)
+    rev = "4cc0dd4cb95e7cbe783e2532778520cfda95b914";
+    hash = "sha256-VtjfmB451lefQE1ujpRIjBaFFwFDhjGMXGva6jF6US0=";
   };
 
   # One file name per line; blank lines and '#' comments are skipped.

@@ -1,5 +1,5 @@
 # sha256 of the upstream vLLM csrc headers sm70/csrc/custom_ar is built against:
-# v0.35.0rc1 (patches/BASE) + patches/series. CMake (sources.cmake) and
+# v0.35.0 (patches/BASE) + patches/series. CMake (sources.cmake) and
 # sm70/tests/compile/test_k17_custom_ar_headers.py refuse any other bytes;
 # on a rebase re-check the static_asserts in tp2_ar_fused_add_rms_norm.cu.
 02cde1e6f32d5228c25cbbc3076a8f2a0ccf06ff16954425792aa06f1730f045  custom_all_reduce.cuh

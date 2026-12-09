@@ -20,7 +20,7 @@ defaults:
 env:
   # The commit patches/BASE must resolve to (docs/pins.md). Change it only
   # together with patches/BASE and nix/source.nix, in one PR.
-  BASE_COMMIT: 76491c69304a0da39d7a99d591000285745a0206
+  BASE_COMMIT: 4cc0dd4cb95e7cbe783e2532778520cfda95b914
 
 jobs:
   patch-series:
