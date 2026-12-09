@@ -436,6 +436,23 @@ def test_mtp_draft_reads_only_the_mtp_layer(files, monkeypatch):
     assert f"mtp.layers.{d.n_layer}.attn_hyper_connection.hc_norm" in got
 
 
+def test_draft_load_keeps_the_target_hf_config():
+    """The plugin's load_model puts the loaded model's hf_config on
+    vllm_config.model_config; for a draft the target's comes back."""
+    from vllm_sm70.models.qwen4_gguf import plugin_compat
+
+    def plugin_load_model(self, vllm_config, model_config, prefix=""):
+        vllm_config.model_config.hf_config = model_config.hf_config
+        return "model"
+
+    load = plugin_compat._keep_target_hf_config(plugin_load_model)
+    target = types.SimpleNamespace(hf_config="target")
+    draft = types.SimpleNamespace(hf_config="draft")
+    vc = types.SimpleNamespace(model_config=target)
+    assert load(None, vc, draft) == "model" and target.hf_config == "target"
+    assert load(None, vc, target) == "model" and vc.model_config is target
+
+
 def test_weight_type_loader_takes_tuple_shard_ids(monkeypatch):
     """A tuple shard id stores the GGUF type once per shard and records the
     shards on the layer; other ids go to the plugin's own loader."""

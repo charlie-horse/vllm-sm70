@@ -15,6 +15,11 @@ tensor cores. From DEQUANT_ROWS rows a linear layer dequantizes its weight
 to fp16 and runs one cuBLAS GEMM; from MOE_DEQUANT_ROWS rows the routed
 experts do the same in groups (``moe_dequant_gemm``). Kill switch
 VLLM_SM70_QWEN4_GGUF_DEQUANT=0.
+
+Draft models: the plugin's load_model puts the loaded model's config on
+the vLLM config's model config. For a draft (speculative decoding) that is
+the target's, so patch() puts the target's config back after the load.
+Kill switch VLLM_SM70_QWEN4_MTP=0.
 """
 
 from __future__ import annotations
@@ -181,10 +186,27 @@ def _dequant_long_moe(apply):
     return apply_dequant
 
 
+def _keep_target_hf_config(load_model):
+    @functools.wraps(load_model)
+    def load_model_keeping_target(self, vllm_config, model_config, prefix=""):
+        target = vllm_config.model_config
+        if target is None or target is model_config:
+            return load_model(self, vllm_config, model_config, prefix)
+        hf_config = target.hf_config
+        try:
+            return load_model(self, vllm_config, model_config, prefix)
+        finally:
+            target.hf_config = hf_config
+
+    load_model_keeping_target._sm70_keep_target = True
+    return load_model_keeping_target
+
+
 def patch() -> None:
-    """Wrap the plugin's weight-type loader factory, MoE apply and linear
-    matmul. Idempotent."""
+    """Wrap the plugin's weight-type loader factory, MoE apply, linear
+    matmul and model loader. Idempotent."""
     from vllm_gguf_plugin import quantization
+    from vllm_gguf_plugin.loader import GGUFModelLoader
     from vllm_gguf_plugin.quantization import fused_moe, linear, params
 
     from vllm_sm70 import envs
@@ -202,3 +224,6 @@ def patch() -> None:
             quantization.fused_mul_mat_gguf = _dequant_long_linear(op)
     if not getattr(method.apply, "_sm70_skip_padding", False):
         method.apply = _skip_padding_experts(method.apply)
+    load = GGUFModelLoader.load_model
+    if envs.VLLM_SM70_QWEN4_MTP and not getattr(load, "_sm70_keep_target", False):
+        GGUFModelLoader.load_model = _keep_target_hf_config(load)
