@@ -7,7 +7,9 @@ model.py:937) built with two swaps: QSA layers are ``Qwen4Sm70QSAAttention``
 bf16 (UP model.py:267, 457). From a GGUF checkpoint the n-gram table is
 also swapped, for ngram_table.py's memory-mapped Q5_1 table. Each swap
 replaces a name in an upstream module only while this class is built. MTP
-(speculative decoding) is refused.
+(speculative decoding) is refused. The model is never torch.compiled, so
+vLLM's custom ops (fused norms, activations, RoPE) are switched on for it
+(``use_custom_ops``); VLLM_SM70_QWEN4_CUSTOM_OPS=0 keeps vLLM's choice.
 """
 
 from __future__ import annotations
@@ -60,10 +62,24 @@ def _sm70_build(dtype: torch.dtype, gguf: bool) -> Iterator[None]:
             setattr(module, name, value)
 
 
+def use_custom_ops(compilation_config) -> bool:
+    """Turn vLLM's custom ops on where the config turned them all off (it
+    does so for torch.compile, which never runs on this model). Returns
+    whether it changed the config."""
+    from vllm_sm70 import envs
+
+    ops = compilation_config.custom_ops
+    if not envs.VLLM_SM70_QWEN4_CUSTOM_OPS or "none" not in ops:
+        return False
+    ops[ops.index("none")] = "all"
+    return True
+
+
 class Qwen4Sm70ForConditionalGeneration(up_model.Qwen4ExpForConditionalGeneration):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
         if vllm_config.speculative_config is not None:
             raise NotImplementedError("Qwen4 on SM70 does not support MTP")
+        use_custom_ops(vllm_config.compilation_config)
         dtype = vllm_config.model_config.dtype
         if dtype == torch.bfloat16:
             raise ValueError("Qwen4 on SM70 runs in float16 (--dtype half)")

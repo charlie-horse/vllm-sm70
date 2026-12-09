@@ -535,6 +535,11 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # even when a kernel is registered (models/qwen4_sm70/reference.py). Read
         # per call.
         "VLLM_SM70_QWEN4_KERNELS": kill_switch("VLLM_SM70_QWEN4_KERNELS"),
+        # "0": the Qwen4 model keeps vLLM's custom-op choice, which is "none"
+        # (torch reference forms of norms, activations and RoPE) whenever
+        # compilation is on, though this model is never compiled
+        # (models/qwen4_sm70/model.py). Read once per model build.
+        "VLLM_SM70_QWEN4_CUSTOM_OPS": kill_switch("VLLM_SM70_QWEN4_CUSTOM_OPS"),
         # "0": vllm-gguf-plugin keeps its own adapter list and config
         # parser, without the Qwen4 GGUF adapter and parser
         # (models/qwen4_gguf/__init__.py). Read once at plugin load.
