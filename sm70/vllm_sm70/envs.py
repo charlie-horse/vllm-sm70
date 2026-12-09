@@ -529,6 +529,11 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         "VLLM_SM70_QWEN4_QSA_PREFILL_SDPA": kill_switch(
             "VLLM_SM70_QWEN4_QSA_PREFILL_SDPA"
         ),
+        # "0": the QSA block select runs as batched torch top-k
+        # (qsa_triton.qsa_select) instead of the one-launch Triton kernel of
+        # models/qwen4_sm70/qsa_select_triton.py. Read once, on the first
+        # CUDA call.
+        "VLLM_SM70_QWEN4_QSA_SELECT": kill_switch("VLLM_SM70_QWEN4_QSA_SELECT"),
         # "0": the qwen4_moe config classes and the architecture
         # Qwen4MoeForConditionalGeneration are not registered
         # (models/qwen4_sm70/__init__.py). Read once at plugin load.
