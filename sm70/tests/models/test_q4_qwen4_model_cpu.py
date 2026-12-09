@@ -50,8 +50,9 @@ def test_gguf_model_builds_the_ngram_table_stand_in():
 
 @pytest.mark.parametrize("dtype", ["float32", "float16"])
 @pytest.mark.parametrize("budget", ["8", "64"])  # 2 blocks; every block
-def test_qsa_layer_prefill_and_decode_match_dense_oracle(dtype, budget):
-    _run("layer_forward", dtype, budget)
+@pytest.mark.parametrize("kind", ["text", "image"])  # 1D or MRoPE positions
+def test_qsa_layer_prefill_and_decode_match_dense_oracle(dtype, budget, kind):
+    _run("layer_forward", dtype, budget, kind)
 
 
 def test_mtp_draft_config_and_pickled_override():

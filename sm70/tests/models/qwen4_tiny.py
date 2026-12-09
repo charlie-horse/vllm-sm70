@@ -156,7 +156,9 @@ def _oracle(layer, positions, hidden, budget, picked):
     """Dense QSA of one request from position 0: indexer over pooled keys,
     top blocks plus the tail as a mask on gated causal attention. ``picked``
     holds the layer's blocks per row; they must be a top set of the oracle's
-    scores (relu sums tie at 0), and the mask uses them."""
+    scores (relu sums tie at 0), and the mask uses them. ``positions`` are
+    the RoPE positions of the main attention ([T] or MRoPE [3, T]); the
+    mask and the indexer use each token's sequence index."""
     from vllm_sm70.models.qwen4_sm70 import reference as ops
     from vllm_sm70.models.qwen4_sm70.qsa_layer import apply_rope_1d
 
@@ -170,7 +172,8 @@ def _oracle(layer, positions, hidden, budget, picked):
     v = v.view(n, layer.num_kv_heads, -1).float()
     q_idx, raw = pqk.split([ix.index_n_heads * di, di], -1)
     q_idx = ops._rms_gemma(q_idx.view(n, -1, di), ix.q_layernorm.weight, 1e-6)
-    q_idx = apply_rope_1d(layer.rotary_emb, positions, q_idx.to(hidden.dtype)).float()
+    seq = torch.arange(n)
+    q_idx = apply_rope_1d(layer.rotary_emb, seq, q_idx.to(hidden.dtype)).float()
     nb = n // RATIO
     first = torch.arange(nb) * RATIO
     pooled = ops.pool_block_keys(
@@ -201,7 +204,9 @@ def _oracle(layer, positions, hidden, budget, picked):
     return o
 
 
-def check_layer_forward(dtype_name: str, budget: str) -> None:
+def check_layer_forward(dtype_name: str, budget: str, kind: str = "text") -> None:
+    """kind "image": MRoPE positions of text, a 2x4 image grid, then text,
+    so the RoPE positions fall behind the sequence index after the image."""
     from vllm_sm70.models.qwen4_sm70 import qsa_layer
 
     dtype = getattr(torch, dtype_name)
@@ -226,6 +231,18 @@ def check_layer_forward(dtype_name: str, budget: str) -> None:
     table = torch.tensor([[7, 2, 9, 0, 4, 5, 1, 3][:pages]], dtype=torch.int32)
     hidden = (torch.randn(total, 64, generator=gen) * 0.5).to(dtype)
     positions = torch.arange(total)
+    if kind == "image":
+        grid = torch.stack(
+            [torch.zeros(8), torch.arange(8) // 4, torch.arange(8) % 4]
+        ).long()
+        positions = torch.cat(
+            [
+                torch.arange(4).expand(3, 4),
+                4 + grid,
+                (8 + torch.arange(total - 12)).expand(3, -1),
+            ],
+            dim=1,
+        )
 
     def slot(p):
         return int(table[0, p // BLOCK]) * BLOCK + p % BLOCK
@@ -254,11 +271,12 @@ def check_layer_forward(dtype_name: str, budget: str) -> None:
                 [slot(p) for p in range(start, end)] + [-1] * pad
             ),
             query_start_loc=torch.tensor([0, end - start], dtype=torch.int32),
+            seq_lens=torch.tensor([end], dtype=torch.int32),
             block_table=table,
         )
         ctx = SimpleNamespace(attn_metadata={layer.layer_name: md})
         qsa_layer.get_forward_context = lambda c=ctx: c
-        pos = torch.cat([positions[start:end], positions[:pad]])
+        pos = torch.cat([positions[..., start:end], positions[..., :pad]], dim=-1)
         with torch.no_grad():
             outs.append(
                 layer(pos, torch.cat([hidden[start:end], hidden[:pad]]))[: end - start]

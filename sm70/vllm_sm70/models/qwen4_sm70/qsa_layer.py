@@ -37,7 +37,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 from . import qsa_sdpa
 from . import reference as ops
 
-__all__ = ["Qwen4Sm70QSAAttention", "apply_rope_1d"]
+__all__ = ["Qwen4Sm70QSAAttention", "apply_rope_1d", "sequence_positions"]
 
 
 def apply_rope_1d(
@@ -55,6 +55,24 @@ def apply_rope_1d(
         positions,
         x,
     )
+
+
+def sequence_positions(
+    query_start_loc: torch.Tensor, seq_lens: torch.Tensor, token_to_req: torch.Tensor
+) -> torch.Tensor:
+    """Each row's index in its request's sequence (its KV cache position).
+
+    The model's positions are RoPE positions; with images (MRoPE) they are
+    not the sequence index. Rows past the batch's last request (CUDA graph
+    padding) get 0. No host sync: graph-safe.
+    """
+    qsl = query_start_loc.long()
+    req = token_to_req.long()
+    rows = torch.arange(req.shape[0], device=req.device)
+    start = qsl.index_select(0, req)
+    end = qsl.index_select(0, req + 1)
+    pos = seq_lens.long().index_select(0, req) - (end - start) + (rows - start)
+    return torch.where(rows < qsl[-1], pos, 0)
 
 
 class _IndexerParams(nn.Module):
@@ -196,7 +214,6 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
         out = self._attend(
-            positions[0] if positions.ndim == 2 else positions,
             projected_qk,
             q.view(num_tokens, self.num_heads, self.head_dim),
             k.view(num_tokens, self.num_kv_heads, self.head_dim),
@@ -206,7 +223,7 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         output, _ = self.o_proj(out.view(num_tokens, -1))
         return output
 
-    def _attend(self, pos, projected_qk, q, k, v, gate) -> torch.Tensor:
+    def _attend(self, projected_qk, q, k, v, gate) -> torch.Tensor:
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
             metadata = metadata[0]
@@ -216,7 +233,6 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         n = md.num_actual_tokens
         ix = self.indexer
         di, hkv, ratio = ix.index_head_dim, self.num_kv_heads, ix.compress_ratio
-        pos = pos[:n].long()
 
         key_cache, value_cache = self.kv_cache.transpose(1, 2).split(
             self.head_dim, dim=-1
@@ -225,11 +241,11 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         if page % ratio:
             raise ValueError("Qwen4 QSA needs a block size divisible by compress_ratio")
         block_table = md.block_table
+        rows = torch.arange(n, device=block_table.device)
         token_to_req = torch.searchsorted(
-            md.query_start_loc[1:].long(),
-            torch.arange(n, device=pos.device),
-            right=True,
+            md.query_start_loc[1:].long(), rows, right=True
         ).clamp_(max=block_table.shape[0] - 1)
+        pos = sequence_positions(md.query_start_loc, md.seq_lens, token_to_req)
         rope = self.rotary_emb
         q_idx = ops.qsa_prepare(
             projected_qk[:n],
