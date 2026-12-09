@@ -1,4 +1,4 @@
-# Python env for UNPATCHED vLLM v0.35.0rc1 built from source for Tesla V100 (sm_70).
+# Python env for UNPATCHED vLLM v0.35.0 built from source for Tesla V100 (sm_70).
 # vLLM itself is NOT a dependency: it is built from source and put on PYTHONPATH.
 # Runtime deps = requirements/common.txt + requirements/cuda.txt, minus the
 # sm80+/cu13-only/optional packages (see "Dropped" below).
