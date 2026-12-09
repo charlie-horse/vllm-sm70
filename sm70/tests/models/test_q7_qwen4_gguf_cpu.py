@@ -521,14 +521,17 @@ def test_dequant_switch_off_keeps_the_plugin_matmul(monkeypatch):
     assert not getattr(fused_moe.GGUFMoEMethod.apply, "_sm70_dequant", False)
 
 
-def test_moe_dequant_gemm_matches_per_token_experts(monkeypatch):
-    """Groups of experts (one left empty), padded to the busiest expert:
-    each token gets sum_k w_k * W2[e_k] @ (silu(gate) * up)."""
+@pytest.mark.parametrize("group_rows", [16384, 4, 1])
+def test_moe_dequant_gemm_matches_per_token_experts(monkeypatch, group_rows):
+    """Groups of experts (one left empty), padded to the busiest expert, at
+    the default row budget and at one that splits every group: each token
+    gets sum_k w_k * W2[e_k] @ (silu(gate) * up)."""
     pytest.importorskip("vllm_gguf_plugin")
     from vllm_sm70.models.qwen4_gguf import plugin_compat
 
     _fake_dequantize(monkeypatch)
     monkeypatch.setattr(plugin_compat, "MOE_EXPERT_GROUP", 2)
+    monkeypatch.setattr(plugin_compat, "MOE_GROUP_ROWS", group_rows)
     g = torch.Generator().manual_seed(0)
     E, T, K, I, H, top_k = 5, 9, 32, 32, 64, 2
     w1 = torch.randn(E, 2 * I, K, generator=g) * 0.2
@@ -553,6 +556,20 @@ def test_moe_dequant_gemm_matches_per_token_experts(monkeypatch):
             gate, up = (d1[e] @ x[t]).chunk(2)
             want[t] += weights[t, k] * (d2[e] @ (torch.nn.functional.silu(gate) * up))
     torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
+
+
+def test_expert_groups_bound_padded_rows(monkeypatch):
+    """Runs cover every expert with tokens, in order; a run holds at most
+    MOE_EXPERT_GROUP experts and MOE_GROUP_ROWS padded rows, unless it is a
+    single expert."""
+    from vllm_sm70.models.qwen4_gguf import plugin_compat
+
+    monkeypatch.setattr(plugin_compat, "MOE_EXPERT_GROUP", 4)
+    monkeypatch.setattr(plugin_compat, "MOE_GROUP_ROWS", 10)
+    counts = [1, 2, 0, 1, 1, 1, 1, 30, 2, 0, 0, 3, 3, 0]
+    groups = plugin_compat.expert_groups(counts)
+    assert groups == [(0, 4, 2), (4, 7, 1), (7, 8, 30), (8, 11, 2), (11, 14, 3)]
+    assert plugin_compat.expert_groups([0, 0]) == []
 
 
 def test_every_rule_names_vllm_params():

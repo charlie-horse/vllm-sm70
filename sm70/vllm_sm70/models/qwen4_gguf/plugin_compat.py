@@ -23,12 +23,20 @@ import functools
 
 import torch
 
-__all__ = ["DEQUANT_ROWS", "MOE_DEQUANT_ROWS", "moe_dequant_gemm", "patch"]
+__all__ = [
+    "DEQUANT_ROWS",
+    "MOE_DEQUANT_ROWS",
+    "expert_groups",
+    "moe_dequant_gemm",
+    "patch",
+]
 
 DEQUANT_ROWS = 128
 MOE_DEQUANT_ROWS = 1024
 # Experts dequantized at once by moe_dequant_gemm (bounds the fp16 copy).
 MOE_EXPERT_GROUP = 32
+# Padded token rows per expert group of moe_dequant_gemm (bounds activations).
+MOE_GROUP_ROWS = 16384
 
 
 def _with_tuple_shards(resolve):
@@ -77,13 +85,32 @@ def _dequantize(qweight: torch.Tensor, qweight_type: int, dtype) -> torch.Tensor
     return w.reshape(*rows, cols)
 
 
+def expert_groups(counts: list[int]) -> list[tuple[int, int, int]]:
+    """Runs (first, end, rows) of consecutive experts: at most
+    MOE_EXPERT_GROUP experts, and (experts x busiest count) <= MOE_GROUP_ROWS
+    unless the run is one expert. Runs with no tokens are left out."""
+    groups, g0, E = [], 0, len(counts)
+    while g0 < E:
+        g1, m = g0 + 1, counts[g0]
+        while g1 < E and g1 - g0 < MOE_EXPERT_GROUP:
+            m2 = max(m, counts[g1])
+            if (g1 + 1 - g0) * m2 > MOE_GROUP_ROWS:
+                break
+            g1, m = g1 + 1, m2
+        if m:
+            groups.append((g0, g1, m))
+        g0 = g1
+    return groups
+
+
 def moe_dequant_gemm(x, w1, w2, topk_weights, topk_ids, type1, type2):
     """SiLU-gated MoE: sum over k of topk_weights * w2[e] @ act(w1[e] @ x).
 
     x [T, K]; w1 [E, 2I, bytes] (gate rows, then up rows), w2 [E, H, bytes];
-    topk_ids, topk_weights [T, top_k]. Each group of MOE_EXPERT_GROUP experts
-    is dequantized once; their tokens, padded to the group's busiest expert,
-    run as two batched GEMMs. Reads the per-expert counts on the host.
+    topk_ids, topk_weights [T, top_k]. Each run of ``expert_groups`` is
+    dequantized once; its tokens, padded to the run's busiest expert, run as
+    two batched GEMMs, in slices of at most MOE_GROUP_ROWS padded rows (one
+    expert can get more). Reads the per-expert counts on the host.
     """
     T, top_k = topk_ids.shape
     E = w1.shape[0]
@@ -95,23 +122,25 @@ def moe_dequant_gemm(x, w1, w2, topk_weights, topk_ids, type1, type2):
     host_counts = counts.tolist()
     weights = topk_weights.reshape(-1)
     out = torch.zeros(T, w2.shape[1], dtype=torch.float32, device=x.device)
-    for g0 in range(0, E, MOE_EXPERT_GROUP):
-        g1 = min(E, g0 + MOE_EXPERT_GROUP)
-        m = max(host_counts[g0:g1])
-        if m == 0:
-            continue
-        sel = (flat[order] >= g0) & (flat[order] < g1)
-        entries = torch.full((g1 - g0, m), -1, dtype=torch.long, device=x.device)
-        entries[flat[order][sel] - g0, rank[sel]] = order[sel]
-        live = entries >= 0
-        tok = entries.clamp(min=0) // top_k
-        xin = x[tok] * live[..., None].to(x.dtype)
-        h = torch.bmm(xin, _dequantize(w1[g0:g1], type1, x.dtype).transpose(1, 2))
-        gate, up = h.chunk(2, dim=-1)
-        h = torch.nn.functional.silu(gate) * up
-        o = torch.bmm(h, _dequantize(w2[g0:g1], type2, x.dtype).transpose(1, 2))
-        o = o.float() * weights[entries.clamp(min=0)][..., None].float()
-        out.index_add_(0, tok[live], o[live])
+    sorted_ids = flat[order]
+    for g0, g1, m in expert_groups(host_counts):
+        d1 = _dequantize(w1[g0:g1], type1, x.dtype).transpose(1, 2)
+        d2 = _dequantize(w2[g0:g1], type2, x.dtype).transpose(1, 2)
+        step = max(1, MOE_GROUP_ROWS // (g1 - g0))
+        for r0 in range(0, m, step):
+            r1 = min(m, r0 + step)
+            sel = (sorted_ids >= g0) & (sorted_ids < g1) & (rank >= r0) & (rank < r1)
+            entries = torch.full(
+                (g1 - g0, r1 - r0), -1, dtype=torch.long, device=x.device
+            )
+            entries[sorted_ids[sel] - g0, rank[sel] - r0] = order[sel]
+            live = entries >= 0
+            tok = entries.clamp(min=0) // top_k
+            xin = x[tok] * live[..., None].to(x.dtype)
+            gate, up = torch.bmm(xin, d1).chunk(2, dim=-1)
+            o = torch.bmm(torch.nn.functional.silu(gate) * up, d2)
+            o = o.float() * weights[entries.clamp(min=0)][..., None].float()
+            out.index_add_(0, tok[live], o[live])
     return out.to(x.dtype)
 
 
