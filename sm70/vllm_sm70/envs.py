@@ -544,6 +544,10 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # parser, without the Qwen4 GGUF adapter and parser
         # (models/qwen4_gguf/__init__.py). Read once at plugin load.
         "VLLM_SM70_QWEN4_GGUF": kill_switch("VLLM_SM70_QWEN4_GGUF"),
+        # "0": GGUF linear and MoE layers keep the plugin's integer matmul
+        # kernels for long batches too, instead of dequantizing to fp16 for
+        # a cuBLAS GEMM (models/qwen4_gguf/plugin_compat.py). Read at load.
+        "VLLM_SM70_QWEN4_GGUF_DEQUANT": kill_switch("VLLM_SM70_QWEN4_GGUF_DEQUANT"),
         # "0": the GGUF n-gram table stays memory-mapped and its rows are
         # gathered on the CPU, which blocks CUDA graphs. Otherwise it is
         # copied once into pinned shared host memory and read by the GPU

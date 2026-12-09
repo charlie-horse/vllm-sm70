@@ -466,6 +466,95 @@ def test_moe_apply_sends_padding_rows_to_expert_zero(monkeypatch):
     assert torch.equal(seen["weights"], torch.tensor([[0.6, 0.4], [0.0, 0.0]]))
 
 
+def _fake_dequantize(monkeypatch):
+    """The plugin's ggml_dequantize, done by gguf-py on the CPU."""
+    from vllm_gguf_plugin import ops
+
+    def dequantize(w, qtype, m, n, dtype):
+        out = gguf.quants.dequantize(w.numpy(), gguf.GGMLQuantizationType(qtype))
+        return torch.from_numpy(out.reshape(m, n)).to(dtype)
+
+    monkeypatch.setattr(ops, "ggml_dequantize", dequantize)
+
+
+def _q8(w: torch.Tensor) -> torch.Tensor:
+    return torch.from_numpy(gguf.quants.quantize(w.numpy(), Q.Q8_0))
+
+
+def test_long_linear_batches_use_dequantized_gemm(monkeypatch):
+    """From DEQUANT_ROWS rows a GGUF linear is x @ dequant(W).T; shorter
+    batches stay on the plugin's matmul."""
+    pytest.importorskip("vllm_gguf_plugin")
+    from vllm_gguf_plugin import quantization
+
+    from vllm_sm70.models.qwen4_gguf import plugin_compat
+
+    calls = []
+    plain = lambda x, w, t: calls.append(x.shape[0]) or torch.zeros(1)
+    monkeypatch.setattr(quantization, "fused_mul_mat_gguf", plain)
+    monkeypatch.delenv("VLLM_SM70_QWEN4_GGUF_DEQUANT", raising=False)
+    _fake_dequantize(monkeypatch)
+    plugin_compat.patch()
+    plugin_compat.patch()
+    w = torch.randn(48, 64)
+    qw = _q8(w)
+    x = torch.randn(plugin_compat.DEQUANT_ROWS, 64)
+    want = x @ torch.from_numpy(gguf.quants.dequantize(qw.numpy(), Q.Q8_0)).T
+    torch.testing.assert_close(quantization.fused_mul_mat_gguf(x, qw, Q.Q8_0), want)
+    quantization.fused_mul_mat_gguf(x[:4], qw, Q.Q8_0)
+    assert calls == [4]
+
+
+def test_dequant_switch_off_keeps_the_plugin_matmul(monkeypatch):
+    pytest.importorskip("vllm_gguf_plugin")
+    from vllm_gguf_plugin import quantization
+    from vllm_gguf_plugin.quantization import fused_moe
+
+    from vllm_sm70.models.qwen4_gguf import plugin_compat
+
+    plain = lambda x, w, t: x
+    monkeypatch.setattr(quantization, "fused_mul_mat_gguf", plain)
+    monkeypatch.setattr(fused_moe.GGUFMoEMethod, "apply", lambda *a: None)
+    monkeypatch.setenv("VLLM_SM70_QWEN4_GGUF_DEQUANT", "0")
+    plugin_compat.patch()
+    assert quantization.fused_mul_mat_gguf is plain
+    assert not getattr(fused_moe.GGUFMoEMethod.apply, "_sm70_dequant", False)
+
+
+def test_moe_dequant_gemm_matches_per_token_experts(monkeypatch):
+    """Groups of experts (one left empty), padded to the busiest expert:
+    each token gets sum_k w_k * W2[e_k] @ (silu(gate) * up)."""
+    pytest.importorskip("vllm_gguf_plugin")
+    from vllm_sm70.models.qwen4_gguf import plugin_compat
+
+    _fake_dequantize(monkeypatch)
+    monkeypatch.setattr(plugin_compat, "MOE_EXPERT_GROUP", 2)
+    g = torch.Generator().manual_seed(0)
+    E, T, K, I, H, top_k = 5, 9, 32, 32, 64, 2
+    w1 = torch.randn(E, 2 * I, K, generator=g) * 0.2
+    w2 = torch.randn(E, H, I, generator=g) * 0.2
+    q1 = torch.stack([_q8(w) for w in w1])
+    q2 = torch.stack([_q8(w) for w in w2])
+    d1 = torch.stack(
+        [torch.from_numpy(gguf.quants.dequantize(q.numpy(), Q.Q8_0)) for q in q1]
+    )
+    d2 = torch.stack(
+        [torch.from_numpy(gguf.quants.dequantize(q.numpy(), Q.Q8_0)) for q in q2]
+    )
+    x = torch.randn(T, K, generator=g)
+    ids = torch.randint(0, E - 1, (T, top_k), generator=g)  # expert E-1 unused
+    ids[:, 1] = (ids[:, 0] + 1) % (E - 1)
+    weights = torch.rand(T, top_k, generator=g)
+    got = plugin_compat.moe_dequant_gemm(x, q1, q2, weights, ids, Q.Q8_0, Q.Q8_0)
+    want = torch.zeros(T, H)
+    for t in range(T):
+        for k in range(top_k):
+            e = int(ids[t, k])
+            gate, up = (d1[e] @ x[t]).chunk(2)
+            want[t] += weights[t, k] * (d2[e] @ (torch.nn.functional.silu(gate) * up))
+    torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
+
+
 def test_every_rule_names_vllm_params():
     for rule in mapping.RULES:
         assert len(rule.hf) == len(rule.vllm), rule
