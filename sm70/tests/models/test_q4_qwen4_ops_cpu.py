@@ -318,6 +318,7 @@ def test_first_cuda_call_loads_qsa_triton_without_overriding(monkeypatch):
         return ["qsa_select", "qsa_index_scores"]
 
     fake.register = register
+    fake.INDEXER_SWITCH = "VLLM_SM70_QWEN4_QSA_INDEXER"
     monkeypatch.setitem(sys.modules, fake.__name__, fake)
     import vllm_sm70.models.qwen4_sm70 as pkg
 
