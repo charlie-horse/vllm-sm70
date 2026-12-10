@@ -137,12 +137,12 @@ def test_zero_groups_nibble_order_and_scale():
 # --- layout ------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("index_fp4, row", [(False, 608), (True, 432)])
+@pytest.mark.parametrize("index_fp4, row", [(False, 608), (True, 448)])
 def test_qwen4_row_bytes(index_fp4, row):
     """Qwen4-35B-A3B at TP 2: 1 KV head of 256, indexer key 128, R 4. The
     fp16 cache takes 2 * 2 * 256 * 2 = 2048 bytes per token."""
     L = _mod("kv_nvfp4").PackedKV(1, 256, 128, 4, index_fp4=index_fp4)
-    assert L.row_bytes == row and L.row_bytes % 16 == 0
+    assert L.row_bytes == row and L.row_bytes % 32 == 0 and L.pool_off % 16 == 0
     spans = [(h * L.head_bytes, (h + 1) * L.head_bytes) for h in range(L.hkv)]
     spans += [(L.raw_off, L.raw_off + L.raw_bytes), (L.pool_off, L.pool_off + 2 * L.pool_dims)]
     for (_, a1), (b0, _) in itertools.pairwise(spans):

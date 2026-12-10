@@ -38,7 +38,10 @@ E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 K_SCALE = 1.0
 V_SCALE = 1.0
 INDEX_SCALE = 1.0
-_ROW_ALIGN = 16
+# Pooled keys start on a 16-byte boundary and rows are a multiple of 32 bytes,
+# so the fp16 row stride is a multiple of 16 and Triton uses vector loads.
+_POOL_ALIGN = 16
+_ROW_ALIGN = 32
 
 
 def _rne(y: torch.Tensor) -> torch.Tensor:
@@ -162,7 +165,8 @@ class PackedKV:
 
     @property
     def pool_off(self) -> int:
-        return self.raw_off + self.raw_bytes
+        end = self.raw_off + self.raw_bytes
+        return -(-end // _POOL_ALIGN) * _POOL_ALIGN
 
     @property
     def pool_dims(self) -> int:
