@@ -436,6 +436,43 @@ def test_mtp_draft_reads_only_the_mtp_layer(files, monkeypatch):
     assert f"mtp.layers.{d.n_layer}.attn_hyper_connection.hc_norm" in got
 
 
+def test_mtp_draft_reads_a_separate_mtp_file(files, tmp_path, monkeypatch):
+    """An MTP file apart from the trunk (its MTP block plus copies of
+    token_embd and output) gives the draft the same tensors as one file."""
+    pytest.importorskip("vllm_gguf_plugin")
+    from vllm_gguf_plugin.weights_adapter.base import GGUFLoadSpec
+
+    from vllm_sm70.models.qwen4_gguf import adapter
+
+    d, _, g, paths = files
+    mtp_blk = f"blk.{d.n_layer}."
+    shared = ("token_embd.weight", "output.weight")
+    mtp = tmp_path / "mtp-m.gguf"
+    _write(mtp, {n: x for n, x in g.items() if n.startswith(mtp_blk) or n in shared})
+    trunk = tmp_path / "trunk.gguf"
+    _write(trunk, {n: x for n, x in g.items() if not n.startswith(mtp_blk)}, kv=True)
+    monkeypatch.setattr(mapping.Dims, "from_config", lambda cfg: d)
+    mc = types.SimpleNamespace(dtype=torch.float16)
+
+    def draft(sources):
+        a = adapter.Qwen4GGUFAdapter(types.SimpleNamespace(model_type="qwen4_exp_mtp"))
+        a.load_spec = GGUFLoadSpec(weights_source=sources, unquantized_modules=[])
+        return {n: x for n, x in a.prepare_weights(mc)}
+
+    whole, apart = draft(paths), draft([str(mtp)])
+    assert whole and set(apart) == set(whole)
+    assert all(torch.equal(apart[n], whole[n]) for n in whole)
+    from vllm_sm70.models.qwen4_sm70.mtp import mtp_unquantized_modules
+
+    def draft_modules(sources):
+        listed = adapter.unquantized_modules(sources, d)
+        return mtp_unquantized_modules(listed, d.n_layer)
+
+    assert draft_modules([str(mtp)]) == draft_modules(paths)
+    trunk_names = dict(mapping.to_hf(mapping.read_gguf([str(trunk)]), d))
+    assert not [n for n in trunk_names if n.startswith("mtp.")]
+
+
 def test_draft_load_keeps_the_target_hf_config():
     """The plugin's load_model puts the loaded model's hf_config on
     vllm_config.model_config; for a draft the target's comes back."""
