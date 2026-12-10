@@ -61,6 +61,12 @@ let
     inherit pkgs lib cuda buildVenv site;
   };
 
+  # vllm-gguf-plugin and gguf-py (./gguf-build.nix); ./vllm.nix adds them to
+  # `vllmGguf` only.
+  gguf = import ./gguf-build.nix {
+    inherit pkgs lib cuda buildVenv site;
+  };
+
   tree = cuda.backendStdenv.mkDerivation {
     pname = "vllm-sm70";
     inherit (src) version;
@@ -210,5 +216,5 @@ let
       '';
 in
 {
-  inherit vllm tree venv buildVenv sm70ext lmcacheBuild;
+  inherit vllm tree venv buildVenv sm70ext lmcacheBuild gguf;
 }

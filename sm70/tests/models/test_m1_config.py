@@ -165,6 +165,7 @@ def test_registered_names_are_exactly_ours():
         "VLLM_SM70_FP8_MOE_COMPACT_DECODE",
         "VLLM_SM70_FP8_QPN8",
         "VLLM_SM70_FP8_BLOCK_QPN8",
+        "VLLM_SM70_GGUF_TP_SHARD",
     }
     assert set(envs._SECTIONS["models"]) == {
         "VLLM_SM70_FLINT_MOE_QPN_DECODE",
@@ -933,6 +934,10 @@ def _path_off(name):
         _fp8_refuses(name)
     elif name == "VLLM_SM70_QUANT":
         _quant_registration_skipped(name)
+    elif name == "VLLM_SM70_GGUF_TP_SHARD":
+        from vllm_sm70.quant import gguf
+
+        assert gguf.install() is False
     elif name == "VLLM_SM70_DFLASH2_EMULATION":
         _dflash2_emulation_off(name)
     elif name == "VLLM_SM70_INKLING_NVFP4_TM":

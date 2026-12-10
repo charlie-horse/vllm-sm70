@@ -38,6 +38,9 @@
       packages.${system} = {
         default = p.vllm;
         inherit (p) vllm tree venv;
+        vllm-gguf = (import ./nix/vllm.nix { inherit pkgs lib inputs; }).vllmGguf;
+        gguf-plugin = p.gguf.plugin;
+        gguf-py = p.gguf.ggufPy;
         gpu-tests = import ./nix/gpu-tests.nix { inherit pkgs lib; vllm = p.vllm; };
         sm70-ext = p.sm70ext;
         lmcache = p.lmcacheBuild;

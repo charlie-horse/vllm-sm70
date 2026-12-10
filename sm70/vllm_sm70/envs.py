@@ -284,6 +284,10 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # "0": Sm70Config.fp8_block_qpn8=False (no block-scaled QPN8 decode
         # GEMV; FP8 dense linears stay on TurboMind).
         "VLLM_SM70_FP8_BLOCK_QPN8": kill_switch("VLLM_SM70_FP8_BLOCK_QPN8"),
+        # "0": vllm-gguf-plugin's fused-column GGUF weights (qkv_proj,
+        # gate_up_proj) load as the plugin does by itself, which at TP > 1
+        # gives every rank rank 0's rows (vllm_sm70/quant/gguf.py).
+        "VLLM_SM70_GGUF_TP_SHARD": kill_switch("VLLM_SM70_GGUF_TP_SHARD"),
     },
     "models": {
         # "0": Sm70Config.flint_moe_qpn_decode=False (Flint NVFP4 M<=2 decode).
@@ -506,6 +510,65 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # Otherwise they are turned upright first (inkling2_sm70/
         # processing.py). Env-only (no Sm70Config field), read for each image.
         "VLLM_SM70_INKLING_IMAGE_EXIF": kill_switch("VLLM_SM70_INKLING_IMAGE_EXIF"),
+    },
+    # Qwen4 (qwen4_moe) on SM70: models/qwen4_sm70/, models/qwen4_gguf/.
+    "qwen4": {
+        # "0": qsa_index_scores and qsa_select run their torch references
+        # instead of the Triton score kernel and the batched torch top-k.
+        "VLLM_SM70_QWEN4_QSA_INDEXER": kill_switch("VLLM_SM70_QWEN4_QSA_INDEXER"),
+        # "0": qsa_sparse_attention runs its torch reference instead of the
+        # Triton split-KV kernel.
+        "VLLM_SM70_QWEN4_QSA_ATTN": kill_switch("VLLM_SM70_QWEN4_QSA_ATTN"),
+        # "0": qsa_prepare (the QSA layer's cache writes, block pooling and
+        # indexer-query norm and RoPE) runs its torch reference instead of
+        # the two Triton kernels of qsa_prepare_triton.py.
+        "VLLM_SM70_QWEN4_QSA_PREPARE": kill_switch("VLLM_SM70_QWEN4_QSA_PREPARE"),
+        # "0": long batches (prefill) also attend with the sparse-attention
+        # op instead of torch SDPA over a selection mask
+        # (models/qwen4_sm70/qsa_sdpa.py). Read per call.
+        "VLLM_SM70_QWEN4_QSA_PREFILL_SDPA": kill_switch(
+            "VLLM_SM70_QWEN4_QSA_PREFILL_SDPA"
+        ),
+        # "0": the QSA block select runs as batched torch top-k
+        # (qsa_triton.qsa_select) instead of the Triton kernels of
+        # models/qwen4_sm70/qsa_select_triton.py. Read once, on the first
+        # CUDA call.
+        "VLLM_SM70_QWEN4_QSA_SELECT": kill_switch("VLLM_SM70_QWEN4_QSA_SELECT"),
+        # "0": the qwen4_moe config classes and the architecture
+        # Qwen4MoeForConditionalGeneration are not registered
+        # (models/qwen4_sm70/__init__.py). Read once at plugin load.
+        "VLLM_SM70_QWEN4_ALIAS": kill_switch("VLLM_SM70_QWEN4_ALIAS"),
+        # "0": qwen4_moe is not added to transformers' AutoConfig and
+        # AutoVideoProcessor (models/qwen4_sm70/processing.py), so a model
+        # folder needs video_preprocessor_config.json. Read once at plugin load.
+        "VLLM_SM70_QWEN4_PROCESSOR": kill_switch("VLLM_SM70_QWEN4_PROCESSOR"),
+        # "0": the Qwen4 QSA, indexer and PLE ops take their torch reference
+        # even when a kernel is registered (models/qwen4_sm70/reference.py). Read
+        # per call.
+        "VLLM_SM70_QWEN4_KERNELS": kill_switch("VLLM_SM70_QWEN4_KERNELS"),
+        # "0": the Qwen4 model keeps vLLM's custom-op choice, which is "none"
+        # (torch reference forms of norms, activations and RoPE) whenever
+        # compilation is on, though this model is never compiled
+        # (models/qwen4_sm70/model.py). Read once per model build.
+        "VLLM_SM70_QWEN4_CUSTOM_OPS": kill_switch("VLLM_SM70_QWEN4_CUSTOM_OPS"),
+        # "0": vllm-gguf-plugin keeps its own adapter list and config
+        # parser, without the Qwen4 GGUF adapter and parser
+        # (models/qwen4_gguf/__init__.py). Read once at plugin load.
+        "VLLM_SM70_QWEN4_GGUF": kill_switch("VLLM_SM70_QWEN4_GGUF"),
+        # "0": GGUF linear and MoE layers keep the plugin's integer matmul
+        # kernels for long batches too, instead of dequantizing to fp16 for
+        # a cuBLAS GEMM (models/qwen4_gguf/plugin_compat.py). Read at load.
+        "VLLM_SM70_QWEN4_GGUF_DEQUANT": kill_switch("VLLM_SM70_QWEN4_GGUF_DEQUANT"),
+        # "0": the GGUF n-gram table stays memory-mapped and its rows are
+        # gathered on the CPU, which blocks CUDA graphs. Otherwise it is
+        # copied once into pinned shared host memory and read by the GPU
+        # (models/qwen4_sm70/ngram_table.py). Read once at load.
+        "VLLM_SM70_QWEN4_NGRAM_PIN": kill_switch("VLLM_SM70_QWEN4_NGRAM_PIN"),
+        # "0": Qwen4 refuses any --speculative-config, and a qwen4_moe draft
+        # config keeps upstream's MTP rewrite. Otherwise method "mtp" drafts
+        # with the checkpoint's own MTP layer (models/qwen4_sm70/mtp.py).
+        # Read once at plugin load and per model build.
+        "VLLM_SM70_QWEN4_MTP": kill_switch("VLLM_SM70_QWEN4_MTP"),
     },
     # Flint top-k candidate sampler.
     "sampler": {
