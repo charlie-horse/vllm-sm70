@@ -11,6 +11,6 @@ code itself; the docs point to where. Rules for writing them:
 | [volta.md](volta.md) | The Volta chip: what it can and can't do, and what the code does about it |
 | [patch-header.md](patch-header.md) | How a change is made: plugin code vs. vLLM patches, kill switches, the patch workflow |
 | [pins.md](pins.md) | Which versions are fixed, where, and how to move to a new vLLM release |
-| [nix.md](nix.md) | Using the flake and its NixOS modules, model settings, GGUF models, kill switches, Inkling 2 rules, the GEMM tuning table, LMCache, the Flint weights |
+| [nix.md](nix.md) | Using the flake and its NixOS modules, model settings, GGUF models, the Qwen4 NVFP4 KV cache, kill switches, Inkling 2 rules, the GEMM tuning table, LMCache, the Flint weights |
 | [checks.md](checks.md) | Test tiers (unit, integration, GPU) and where each runs; testing the code on a Volta GPU, including the GPU gate and the Inkling 2 gate |
 | [release.md](release.md) | The `latest` branch and when it moves |

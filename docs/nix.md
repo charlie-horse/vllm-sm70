@@ -49,6 +49,24 @@ to serve that model with `vllmGguf`: `vllm` plus vllm-gguf-plugin and the
   config parser when vLLM loads its plugins, after `vllm_sm70`.
 - `VLLM_PLUGINS` without `gguf` turns the plugin off.
 
+## Qwen4 NVFP4 KV cache
+
+The **KV cache** holds each past token's attention keys and values. For
+Qwen4 it can be stored in NVFP4: 4-bit floats with an 8-bit scale per 16
+values, about a third of the fp16 size, so more tokens fit. Only the QSA
+attention layers (and the MTP draft layer) have a KV cache; the linear
+attention state stays fp16. The format and row layout are in
+`sm70/vllm_sm70/models/qwen4_sm70/kv_nvfp4.py`.
+
+- Turn it on: add `"--kv-cache-dtype" "nvfp4"` to the model's `args`.
+- Also store the indexer's raw keys in NVFP4 (smaller still, coarser block
+  selection): add `"--attention-config" ''{"indexer_kv_dtype":"nvfp4"}''`.
+- The KV block size changes with the format. With LMCache, set
+  `lmcacheChunkSize` to a multiple of the new block size, read from the
+  vLLM startup log (`kv lcm block sizes`).
+- Back to the fp16 cache without changing `args`: set
+  `VLLM_SM70_QWEN4_KV_NVFP4=0` in the model's `env`.
+
 ## Kill switches
 
 Every `VLLM_SM70_*` runtime switch and its kind is in

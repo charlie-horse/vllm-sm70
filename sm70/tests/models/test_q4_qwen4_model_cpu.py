@@ -55,6 +55,19 @@ def test_qsa_layer_prefill_and_decode_match_dense_oracle(dtype, budget, kind):
     _run("layer_forward", dtype, budget, kind)
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float16"])
+@pytest.mark.parametrize("cache", ["nvfp4", "nvfp4-index"])
+def test_qsa_layer_with_nvfp4_cache_matches_oracle_on_rounded_kv(dtype, cache):
+    """The packed cache gives the dense oracle's output on K and V (and,
+    with nvfp4-index, raw indexer keys) rounded through NVFP4."""
+    _run("layer_forward", dtype, "8", "text", cache)
+
+
+@pytest.mark.parametrize("switch", ["1", "0"])
+def test_nvfp4_cache_spec_counts_packed_rows_unless_switched_off(switch):
+    _run("kv_spec", env={"VLLM_SM70_QWEN4_KV_NVFP4": switch})
+
+
 def test_mtp_draft_config_and_pickled_override():
     _run("mtp_config")
 

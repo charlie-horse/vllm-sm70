@@ -569,6 +569,10 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # with the checkpoint's own MTP layer (models/qwen4_sm70/mtp.py).
         # Read once at plugin load and per model build.
         "VLLM_SM70_QWEN4_MTP": kill_switch("VLLM_SM70_QWEN4_MTP"),
+        # "0": with --kv-cache-dtype nvfp4 the QSA layers keep their fp16
+        # cache instead of the packed NVFP4 rows of
+        # models/qwen4_sm70/kv_nvfp4.py. Read once per layer build.
+        "VLLM_SM70_QWEN4_KV_NVFP4": kill_switch("VLLM_SM70_QWEN4_KV_NVFP4"),
     },
     # Flint top-k candidate sampler.
     "sampler": {

@@ -49,12 +49,17 @@ def use_sdpa(num_rows: int, q: torch.Tensor) -> bool:
 
 
 def qsa_sparse_attention_sdpa(
-    q, k_cache, v_cache, packed, block_table, token_to_req, gate, scale
+    q, k_cache, v_cache, packed, block_table, token_to_req, gate, scale, layout=None
 ):
     """q, gate [T, Hq, D]; k_cache, v_cache [pages, page_size, Hkv, D];
-    packed from qsa_select; rows of one request are contiguous."""
+    packed from qsa_select; rows of one request are contiguous. With a
+    kv_nvfp4.PackedKV ``layout``, k_cache is the packed cache and v_cache
+    is unused: each request's pages are dequantized to fp16 first."""
+    from . import reference as ops
+
     T, num_heads, _ = q.shape
-    group = num_heads // k_cache.shape[2]
+    hkv = k_cache.shape[2] if layout is None else layout.hkv
+    group = num_heads // hkv
     page = k_cache.shape[1]
     out = torch.zeros_like(q)
     if T == 0:
@@ -71,8 +76,12 @@ def qsa_sparse_attention_sdpa(
         if length == 0:
             continue
         pages = block_table[req, : (length + page - 1) // page].long()
-        keys = k_cache[pages].flatten(0, 1)[:length]
-        values = v_cache[pages].flatten(0, 1)[:length]
+        if layout is None:
+            keys = k_cache[pages].flatten(0, 1)[:length]
+            values = v_cache[pages].flatten(0, 1)[:length]
+        else:
+            keys, values = ops.qsa_kv_gather_nvfp4(k_cache, pages, layout)
+            keys, values = keys[:length].to(q.dtype), values[:length].to(q.dtype)
         step = row_chunk(length)
         for c0 in range(rows.start, rows.stop, step):
             c1 = min(rows.stop, c0 + step)

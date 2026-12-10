@@ -8,7 +8,8 @@ reference here (``*_ref``). A GPU kernel (qsa_triton.py, loaded on the
 first CUDA call, or ``register_kernel(name, fn)``) has the same arguments
 and result; the entry point calls it when every tensor argument is on CUDA
 and VLLM_SM70_QWEN4_KERNELS is not 0. Shapes and semantics of each op are in
-the docstring of its reference.
+the docstring of its reference. The ``*_nvfp4`` ops take the packed NVFP4
+cache of kv_nvfp4.py instead of fp16 key and value caches.
 """
 
 from __future__ import annotations
@@ -32,11 +33,17 @@ __all__ = [
     "qsa_index_scores",
     "qsa_index_scores_ref",
     "qsa_index_select",
+    "qsa_kv_gather_nvfp4",
+    "qsa_kv_gather_nvfp4_ref",
     "qsa_prepare",
+    "qsa_prepare_nvfp4",
+    "qsa_prepare_nvfp4_ref",
     "qsa_prepare_ref",
     "qsa_select",
     "qsa_select_ref",
     "qsa_sparse_attention",
+    "qsa_sparse_attention_nvfp4",
+    "qsa_sparse_attention_nvfp4_ref",
     "qsa_sparse_attention_ref",
     "register_kernel",
     "rope_1d",
@@ -50,6 +57,9 @@ OP_NAMES = (
     "ple_gate",
     "ple_short_conv",
     "ngram_q51_gather",
+    "qsa_prepare_nvfp4",
+    "qsa_sparse_attention_nvfp4",
+    "qsa_kv_gather_nvfp4",
 )
 _KERNELS: dict[str, Callable[..., Any]] = {}
 _kernels_loaded = False
@@ -236,6 +246,66 @@ def qsa_prepare_ref(
     return q_idx
 
 
+def qsa_prepare_nvfp4_ref(
+    projected_qk, k, v, slots, positions, token_to_req, block_table, cache,
+    q_norm_w, k_norm_w, cos_sin_cache, eps, rot, neox, ratio, layout,
+) -> torch.Tensor:  # fmt: skip
+    """qsa_prepare_ref on the packed cache [pages, page_size, row_bytes] of
+    ``layout`` (kv_nvfp4.PackedKV): k, v and the raw key go to the token's
+    row, a completed block's pooled key to the R rows of that block.
+    Padding rows and tokens that complete no block write into page 0."""
+    n = projected_qk.shape[0]
+    di = k_norm_w.numel()
+    page = cache.shape[1]
+    pos = positions.long()
+    q_idx, raw_k = projected_qk.split([projected_qk.shape[1] - di, di], dim=-1)
+    q_idx = _rms_gemma(q_idx.reshape(n, -1, di), q_norm_w, eps).to(k.dtype)
+    q_idx = rope_1d(cos_sin_cache, rot, neox, pos, q_idx)
+
+    live = slots >= 0
+    slot = torch.where(live, slots.long(), 0)
+    pg, row = slot // page, slot % page
+    layout.write_kv(cache, pg, row, k, v)
+    layout.write_raw(cache, pg, row, raw_k)
+
+    done = live & ((pos + 1) % ratio == 0)
+    first = (pos - (ratio - 1)).clamp(min=0)
+    members = first[:, None] + torch.arange(ratio, device=pos.device)
+    req = token_to_req.long()
+    m_pg = block_table[req[:, None], members // page].long()
+    raw = layout.read_raw(cache, m_pg, members % page).to(k.dtype)
+    pooled = pool_block_keys(
+        raw,
+        k_norm_w,
+        eps,
+        lambda x, p: rope_1d(cos_sin_cache, rot, neox, p, x[:, None])[:, 0],
+        first,
+    )
+    dst_pg = torch.where(done, m_pg[:, 0], 0)
+    dst_row = torch.where(done, first % page, 0)
+    layout.write_pooled(cache, dst_pg, dst_row, pooled)
+    return q_idx
+
+
+def qsa_sparse_attention_nvfp4_ref(
+    q, cache, packed, block_table, token_to_req, gate, scale, layout
+) -> torch.Tensor:
+    """qsa_sparse_attention_ref over the K and V of the packed cache."""
+    k_cache, v_cache = layout.read_kv(cache, q.dtype)
+    return qsa_sparse_attention_ref(
+        q, k_cache, v_cache, packed, block_table, token_to_req, gate, scale
+    )
+
+
+def qsa_kv_gather_nvfp4_ref(
+    cache: torch.Tensor, pages: torch.Tensor, layout
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """K, V fp16 [len(pages) * page_size, hkv, d] of the given pages, in
+    order."""
+    rows = cache[pages.long()].flatten(0, 1)
+    return layout.read_kv(rows, torch.float16)
+
+
 def qsa_index_scores_ref(
     q: torch.Tensor,
     pooled_k_cache: torch.Tensor,
@@ -247,7 +317,7 @@ def qsa_index_scores_ref(
     """Score every complete block for every query row.
 
     q [T, Hi, Di] (normed, RoPE'd indexer queries); pooled_k_cache
-    [pages, page_size, Di], block j of request r at page block_table[r, j //
+    [pages, page_size, Di] or [pages, page_size, P, Di / P], block j of request r at page block_table[r, j //
     page_size]; visible_blocks [T]. Returns fp32 [T, width]:
     sum over heads of relu(q . k_block) for block < visible_blocks[t], -inf
     elsewhere.
@@ -262,6 +332,7 @@ def qsa_index_scores_ref(
     for req in torch.unique(token_to_req).tolist():
         rows = (token_to_req == req).nonzero().flatten()
         keys = _dense_pages(pooled_k_cache, block_table[req]).float()
+        keys = keys.reshape(keys.shape[0], -1)
         n = min(width, keys.shape[0])
         dots = torch.einsum("thd,bd->thb", q[rows].float(), keys[:n])
         part = dots.clamp_min(0.0).sum(1)
@@ -471,6 +542,20 @@ def qsa_index_select(
 
 def qsa_sparse_attention(*args: Any) -> torch.Tensor:
     return _pick("qsa_sparse_attention", qsa_sparse_attention_ref, args)(*args)
+
+
+def qsa_prepare_nvfp4(*args: Any) -> torch.Tensor:
+    return _pick("qsa_prepare_nvfp4", qsa_prepare_nvfp4_ref, args)(*args)
+
+
+def qsa_sparse_attention_nvfp4(*args: Any) -> torch.Tensor:
+    return _pick("qsa_sparse_attention_nvfp4", qsa_sparse_attention_nvfp4_ref, args)(
+        *args
+    )
+
+
+def qsa_kv_gather_nvfp4(*args: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    return _pick("qsa_kv_gather_nvfp4", qsa_kv_gather_nvfp4_ref, args)(*args)
 
 
 def ple_gate(*args: Any) -> tuple[torch.Tensor, torch.Tensor]:

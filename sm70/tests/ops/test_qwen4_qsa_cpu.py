@@ -207,11 +207,11 @@ def test_batched_select_width_below_budget():
 @pytest.mark.parametrize(
     "env, want",
     [
-        ({}, ["qsa_index_scores", "qsa_select", "qsa_sparse_attention"]),
-        ({INDEXER_SWITCH: "0"}, ["qsa_sparse_attention"]),
+        ({}, ["qsa_index_scores", "qsa_select", "qsa_sparse_attention", "qsa_sparse_attention_nvfp4", "qsa_kv_gather_nvfp4"]),
+        ({INDEXER_SWITCH: "0"}, ["qsa_sparse_attention", "qsa_sparse_attention_nvfp4", "qsa_kv_gather_nvfp4"]),
         ({ATTN_SWITCH: "0"}, ["qsa_index_scores", "qsa_select"]),
         ({INDEXER_SWITCH: "0", ATTN_SWITCH: "0"}, []),
-        ({INDEXER_SWITCH: "1", ATTN_SWITCH: "off"}, ["qsa_index_scores", "qsa_select", "qsa_sparse_attention"]),
+        ({INDEXER_SWITCH: "1", ATTN_SWITCH: "off"}, ["qsa_index_scores", "qsa_select", "qsa_sparse_attention", "qsa_sparse_attention_nvfp4", "qsa_kv_gather_nvfp4"]),
     ],
 )
 def test_register_honours_switches(monkeypatch, env, want):
@@ -306,13 +306,14 @@ def test_interp_sparse_attention_qwen4_heads():
 def test_kernels_compile_for_sm70(splits):
     tri = _tri()
     i32 = dict.fromkeys(
-        ("stride_q0", "stride_q1", "stride_cp", "stride_cs", "stride_bt", "stride_o0",
-         "T", "width", "page_size"), "i32",
+        ("stride_q0", "stride_q1", "stride_cp", "stride_cs", "stride_cr", "stride_bt",
+         "stride_o0", "T", "width", "page_size"), "i32",
     )  # fmt: skip
     scores = {
         "q_ptr": "*fp16", "cache_ptr": "*fp16", "table_ptr": "*i32", "req_ptr": "*i32",
         "vis_ptr": "*i32", "out_ptr": "*fp32", **i32,
-        "HI": 4, "DI": 128, "BLOCK_T": tri.SCORE_ROWS, "BLOCK_B": tri.SCORE_BLOCKS,
+        "HI": 4, "DI": 128, "DQ": 32, "BLOCK_T": tri.SCORE_ROWS,
+        "BLOCK_B": tri.SCORE_BLOCKS,
     }  # fmt: skip
     attn_i32 = (
         "stride_q0 stride_q1 stride_kp stride_ks stride_kh stride_vp stride_vs "
@@ -326,6 +327,7 @@ def test_kernels_compile_for_sm70(splits):
         **dict.fromkeys(attn_i32[:14], "i32"), "page_size": "i32", "scale": "fp32",
         "S": "i32", "chunk": "i32",
         "GROUP": 8, "GROUP_PAD": 16, "D": 256, "BLOCK_N": tri.ATTN_KEYS, "SPLITS": splits,
+        "k_scale": "fp32", "v_scale": "fp32", "FP4": False,
     }  # fmt: skip
     merge = {
         "part_ptr": "*fp32", "stat_ptr": "*fp32", "gate_ptr": "*fp16", "out_ptr": "*fp16",

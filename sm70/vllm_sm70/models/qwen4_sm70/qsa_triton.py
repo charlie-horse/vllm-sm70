@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen4 QSA kernels for sm_70: the indexer score kernel, the batched top-k
-select and split-KV sparse attention, with the signatures of the op boundary
-(references: qsa_torch.py). Triton runs fp16 loads with fp32 maths; on sm_70
+select and split-KV sparse attention, on the fp16 or the packed NVFP4 cache
+(kv_nvfp4.py), with the signatures of the op boundary (references:
+qsa_torch.py, reference.py). Triton runs fp16 loads with fp32 maths; on sm_70
 its tl.dot is fp32 FMA, never mma. Nothing reads the device back to the host,
 so the grids depend on tensor shapes alone and the calls can be captured in
 a CUDA graph.
@@ -20,12 +21,16 @@ import torch
 from vllm_sm70 import envs
 from vllm_sm70.models.inkling2_sm70.ops._compat import exp, tl, triton
 
+from .kv_nvfp4_triton import load_fp4, qsa_kv_gather_nvfp4
+
 __all__ = [
-    "INDEXER_SWITCH",
     "ATTN_SWITCH",
+    "INDEXER_SWITCH",
     "qsa_index_scores",
+    "qsa_kv_gather_nvfp4",
     "qsa_select",
     "qsa_sparse_attention",
+    "qsa_sparse_attention_nvfp4",
     "register",
     "split_count",
 ]
@@ -59,6 +64,7 @@ def _index_scores_kernel(
     stride_q1,
     stride_cp,
     stride_cs,
+    stride_cr,
     stride_bt,
     stride_o0,
     T,
@@ -66,14 +72,17 @@ def _index_scores_kernel(
     page_size,
     HI: tl.constexpr,
     DI: tl.constexpr,
+    DQ: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_B: tl.constexpr,
 ):
     """Rows [row0, row0 + BLOCK_T) x blocks [b0, b0 + BLOCK_B). The keys of the
-    first row's request load once; a row of another request loads its own."""
+    first row's request load once; a row of another request loads its own.
+    A key's value d is at (d // DQ) * stride_cr + d % DQ."""
     row0 = tl.program_id(0) * BLOCK_T
     b = tl.program_id(1) * BLOCK_B + tl.arange(0, BLOCK_B)
     d = tl.arange(0, DI)
+    dk = (d // DQ) * stride_cr + d % DQ
     rows = row0 + tl.arange(0, BLOCK_T)
     reqs = tl.load(req_ptr + rows, mask=rows < T, other=-1)
     viss = tl.load(vis_ptr + rows, mask=rows < T, other=0)
@@ -82,7 +91,7 @@ def _index_scores_kernel(
     k_mask = b < vis0
     page = tl.load(table_ptr + req0.to(tl.int64) * stride_bt + b // page_size, mask=k_mask, other=0)
     keys = cache_ptr + page.to(tl.int64) * stride_cp + (b % page_size) * stride_cs
-    k0 = tl.load(keys[:, None] + d[None, :], mask=k_mask[:, None], other=0.0).to(tl.float32)
+    k0 = tl.load(keys[:, None] + dk[None, :], mask=k_mask[:, None], other=0.0).to(tl.float32)
     for i in range(BLOCK_T):
         row = row0 + i
         if row < T:
@@ -91,7 +100,7 @@ def _index_scores_kernel(
             own = b < tl.where(req != req0, vis, 0)
             page = tl.load(table_ptr + req.to(tl.int64) * stride_bt + b // page_size, mask=own, other=0)
             keys = cache_ptr + page.to(tl.int64) * stride_cp + (b % page_size) * stride_cs
-            k = tl.load(keys[:, None] + d[None, :], mask=own[:, None], other=0.0).to(tl.float32)
+            k = tl.load(keys[:, None] + dk[None, :], mask=own[:, None], other=0.0).to(tl.float32)
             k = tl.where(own[:, None], k, k0)
             acc = tl.zeros([BLOCK_B], dtype=tl.float32)
             for h in tl.static_range(HI):
@@ -102,7 +111,8 @@ def _index_scores_kernel(
 
 
 def qsa_index_scores(q, pooled_k_cache, block_table, token_to_req, visible_blocks, width):
-    """Triton form of qsa_torch.qsa_index_scores_ref."""
+    """Triton form of qsa_torch.qsa_index_scores_ref. pooled_k_cache is
+    [pages, blocks, DI] or [pages, blocks, P, DI / P]."""
     T, HI, DI = q.shape
     scores = torch.empty((T, width), dtype=torch.float32, device=q.device)
     if T == 0 or width == 0:
@@ -110,13 +120,15 @@ def qsa_index_scores(q, pooled_k_cache, block_table, token_to_req, visible_block
     q = q.contiguous()
     cache = pooled_k_cache
     assert cache.stride(-1) == 1 and DI == triton.next_power_of_2(DI)
+    split = cache.dim() == 4
     grid = (triton.cdiv(T, SCORE_ROWS), triton.cdiv(width, SCORE_BLOCKS))
     _index_scores_kernel[grid](
         q, cache, block_table, token_to_req, visible_blocks, scores,
         q.stride(0), q.stride(1), cache.stride(0), cache.stride(1),
-        block_table.stride(0), scores.stride(0),
+        cache.stride(2) if split else 0, block_table.stride(0), scores.stride(0),
         T, width, cache.shape[1],
-        HI=HI, DI=DI, BLOCK_T=SCORE_ROWS, BLOCK_B=SCORE_BLOCKS,
+        HI=HI, DI=DI, DQ=cache.shape[-1] if split else DI,
+        BLOCK_T=SCORE_ROWS, BLOCK_B=SCORE_BLOCKS,
     )  # fmt: skip
     return scores
 
@@ -188,10 +200,15 @@ def _sparse_attention_kernel(
     D: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SPLITS: tl.constexpr,
+    k_scale=1.0,
+    v_scale=1.0,
+    FP4: tl.constexpr = False,
 ):
     """One row, one KV head and its GROUP query heads, packed entries
     [split * chunk, (split + 1) * chunk) of the row's count. With SPLITS 1 it
-    writes the gated output; otherwise fp32 partials (acc, max, sum)."""
+    writes the gated output; otherwise fp32 partials (acc, max, sum). With
+    FP4, k_ptr and v_ptr point at the NVFP4 data of each head's K and V in
+    the packed cache (strides in bytes)."""
     row = tl.program_id(0).to(tl.int64)
     kvh = tl.program_id(1)
     split = tl.program_id(2)
@@ -220,8 +237,12 @@ def _sparse_attention_kernel(
         slot = idx % page_size
         k_rows = k_ptr + page * stride_kp + slot * stride_ks + kvh * stride_kh
         v_rows = v_ptr + page * stride_vp + slot * stride_vs + kvh * stride_vh
-        k = tl.load(k_rows[:, None] + d[None, :], mask=valid[:, None], other=0.0)
-        v = tl.load(v_rows[:, None] + d[None, :], mask=valid[:, None], other=0.0)
+        if FP4:
+            k = load_fp4(k_rows, valid, k_scale, D)
+            v = load_fp4(v_rows, valid, v_scale, D)
+        else:
+            k = tl.load(k_rows[:, None] + d[None, :], mask=valid[:, None], other=0.0)
+            v = tl.load(v_rows[:, None] + d[None, :], mask=valid[:, None], other=0.0)
         s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee") * scale
         s = tl.where(valid[None, :], s, float("-inf"))
         top = tl.maximum(peak, tl.max(s, axis=1))
@@ -307,13 +328,33 @@ def split_count(rows: int, kv_heads: int, entries: int, sm_count: int) -> int:
 
 def qsa_sparse_attention(q, k_cache, v_cache, packed, block_table, token_to_req, gate, scale):
     """Triton form of qsa_torch.qsa_sparse_attention_ref."""
+    assert k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1
+    strides = (k_cache.stride(0), k_cache.stride(1), k_cache.stride(2))
+    strides += (v_cache.stride(0), v_cache.stride(1), v_cache.stride(2))
+    return _attend(
+        q, k_cache, v_cache, strides, k_cache.shape[1], k_cache.shape[2],
+        packed, block_table, token_to_req, gate, scale, {},
+    )  # fmt: skip
+
+
+def qsa_sparse_attention_nvfp4(q, cache, packed, block_table, token_to_req, gate, scale, layout):
+    """Triton form of reference.qsa_sparse_attention_nvfp4_ref."""
+    assert cache.dtype == torch.uint8 and cache.stride(-1) == 1
+    s = (cache.stride(0), cache.stride(1), layout.head_bytes)
+    fp4 = {"k_scale": layout.k_scale, "v_scale": layout.v_scale, "FP4": True}
+    return _attend(
+        q, cache, cache[..., layout.side_bytes :], s + s, cache.shape[1], layout.hkv,
+        packed, block_table, token_to_req, gate, scale, fp4,
+    )  # fmt: skip
+
+
+def _attend(q, k_cache, v_cache, strides, page_size, Hkv, packed, block_table, token_to_req, gate, scale, fp4):
     T, Hq, D = q.shape
-    Hkv = k_cache.shape[2]
     group = Hq // Hkv
     out = torch.empty_like(q)
     if T == 0:
         return out
-    assert k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1 and q.stride(-1) == 1
+    assert q.stride(-1) == 1
     assert gate.stride(-1) == 1 and D == triton.next_power_of_2(D)
     S = packed.shape[1] - 1
     sms = _sm_count(q.device.index or 0) if q.is_cuda else 80
@@ -326,14 +367,12 @@ def qsa_sparse_attention(q, k_cache, v_cache, packed, block_table, token_to_req,
         part = stat = out
     _sparse_attention_kernel[(T, Hkv, splits)](
         q, k_cache, v_cache, packed, block_table, token_to_req, gate, out, part, stat,
-        q.stride(0), q.stride(1),
-        k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
-        v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+        q.stride(0), q.stride(1), *strides,
         packed.stride(0), block_table.stride(0),
         gate.stride(0), gate.stride(1), out.stride(0), out.stride(1),
-        k_cache.shape[1], float(scale), S, chunk,
+        page_size, float(scale), S, chunk,
         GROUP=group, GROUP_PAD=max(16, triton.next_power_of_2(group)), D=D,
-        BLOCK_N=ATTN_KEYS, SPLITS=splits, num_warps=8,
+        BLOCK_N=ATTN_KEYS, SPLITS=splits, num_warps=8, **fp4,
     )  # fmt: skip
     if splits > 1:
         _merge_kernel[(T, Hq)](
@@ -355,6 +394,8 @@ def register(register_kernel: Callable[[str, Callable], None]) -> list[str]:
         kernels += [("qsa_index_scores", qsa_index_scores), ("qsa_select", qsa_select)]
     if on[ATTN_SWITCH]():
         kernels.append(("qsa_sparse_attention", qsa_sparse_attention))
+        kernels.append(("qsa_sparse_attention_nvfp4", qsa_sparse_attention_nvfp4))
+        kernels.append(("qsa_kv_gather_nvfp4", qsa_kv_gather_nvfp4))
     for name, fn in kernels:
         register_kernel(name, fn)
     return [name for name, _ in kernels]
