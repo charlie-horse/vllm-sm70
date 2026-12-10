@@ -49,6 +49,8 @@ def build(
     tokenizer: str | None = None,
     speculative_config: dict | None = None,
     model_weights: str = "",
+    kv_cache_dtype: str = "auto",
+    indexer_kv_dtype: str = "auto",
 ):
     """(vllm_config, model) for the tiny config, on CPU, TP 1. With a
     `tokenizer` folder the vision tower is built too."""
@@ -89,6 +91,8 @@ def build(
         block_size=BLOCK, max_num_batched_tokens=256, max_num_seqs=4,
         limit_mm_per_prompt={"image": int(tokenizer is not None), "video": 0},
         speculative_config=speculative_config, model_weights=model_weights,
+        kv_cache_dtype=kv_cache_dtype,
+        attention_config={"indexer_kv_dtype": indexer_kv_dtype},
     ).create_engine_config()  # fmt: skip
     cls, _ = ModelRegistry.resolve_model_cls(
         config.model_config.architectures, config.model_config
@@ -152,13 +156,15 @@ def check_gguf_table() -> None:
     assert owner.load_weights(weights) == set(buffers)
 
 
-def _oracle(layer, positions, hidden, budget, picked):
+def _oracle(layer, positions, hidden, budget, picked, layout=None):
     """Dense QSA of one request from position 0: indexer over pooled keys,
     top blocks plus the tail as a mask on gated causal attention. ``picked``
     holds the layer's blocks per row; they must be a top set of the oracle's
     scores (relu sums tie at 0), and the mask uses them. ``positions`` are
     the RoPE positions of the main attention ([T] or MRoPE [3, T]); the
-    mask and the indexer use each token's sequence index."""
+    mask and the indexer use each token's sequence index. With a PackedKV
+    ``layout``, K, V (and packed raw indexer keys) go through its NVFP4
+    round trip first."""
     from vllm_sm70.models.qwen4_sm70 import reference as ops
     from vllm_sm70.models.qwen4_sm70.qsa_layer import apply_rope_1d
 
@@ -171,6 +177,16 @@ def _oracle(layer, positions, hidden, budget, picked):
     k = k.view(n, layer.num_kv_heads, -1).float()
     v = v.view(n, layer.num_kv_heads, -1).float()
     q_idx, raw = pqk.split([ix.index_n_heads * di, di], -1)
+    if layout is not None:
+        from vllm_sm70.models.qwen4_sm70 import kv_nvfp4 as fp4
+
+        def trip(x, s):
+            return fp4.nvfp4_dequantize(*fp4.nvfp4_quantize(x, s), s)
+
+        k = trip(k, layout.k_scale).to(hidden.dtype).float()
+        v = trip(v, layout.v_scale).to(hidden.dtype).float()
+        if layout.index_fp4:
+            raw = trip(raw, layout.index_scale).to(hidden.dtype)
     q_idx = ops._rms_gemma(q_idx.view(n, -1, di), ix.q_layernorm.weight, 1e-6)
     seq = torch.arange(n)
     q_idx = apply_rope_1d(layer.rotary_emb, seq, q_idx.to(hidden.dtype)).float()
@@ -204,13 +220,18 @@ def _oracle(layer, positions, hidden, budget, picked):
     return o
 
 
-def check_layer_forward(dtype_name: str, budget: str, kind: str = "text") -> None:
+def check_layer_forward(
+    dtype_name: str, budget: str, kind: str = "text", cache: str = "auto"
+) -> None:
     """kind "image": MRoPE positions of text, a 2x4 image grid, then text,
-    so the RoPE positions fall behind the sequence index after the image."""
+    so the RoPE positions fall behind the sequence index after the image.
+    cache "nvfp4": packed K and V; "nvfp4-index": the raw indexer key too."""
     from vllm_sm70.models.qwen4_sm70 import qsa_layer
 
     dtype = getattr(torch, dtype_name)
-    _, model = build(dtype, int(budget))
+    kv = "auto" if cache == "auto" else "nvfp4"
+    index = "nvfp4" if cache == "nvfp4-index" else "auto"
+    _, model = build(dtype, int(budget), kv_cache_dtype=kv, indexer_kv_dtype=index)
     layer = model.language_model.model.layers[1].self_attn
     gen = torch.Generator().manual_seed(0)
     with torch.no_grad():
@@ -226,8 +247,16 @@ def check_layer_forward(dtype_name: str, budget: str, kind: str = "text") -> Non
         if method is not None:
             method.process_weights_after_loading(module)
     pages, total = 6, 19  # prefill 15 tokens, then 4 one-token decode steps
-    hkv = layer.num_kv_heads + 1
-    layer.kv_cache = torch.zeros(10, hkv, BLOCK, 2 * layer.head_dim, dtype=dtype)
+    layout = layer.kv_layout
+    assert (layout is None) == (cache == "auto")
+    if layout is None:
+        hkv = layer.num_kv_heads + 1
+        shape = (10, hkv, BLOCK, 2 * layer.head_dim)
+        layer.kv_cache = torch.zeros(shape, dtype=dtype)
+    else:
+        assert layout.index_fp4 == (cache == "nvfp4-index")
+        shape = (10, 1, BLOCK, layout.row_bytes)
+        layer.kv_cache = torch.zeros(shape, dtype=torch.uint8)
     table = torch.tensor([[7, 2, 9, 0, 4, 5, 1, 3][:pages]], dtype=torch.int32)
     hidden = (torch.randn(total, 64, generator=gen) * 0.5).to(dtype)
     positions = torch.arange(total)
@@ -286,12 +315,31 @@ def check_layer_forward(dtype_name: str, budget: str, kind: str = "text") -> Non
     untouched = [p for p in range(layer.kv_cache.shape[0]) if p not in (0, 7, 2, 9)]
     assert not layer.kv_cache[untouched].any()
     with torch.no_grad():
-        want = _oracle(layer, positions, hidden, int(budget), picked).float()
+        want = _oracle(layer, positions, hidden, int(budget), picked, layout)
+        want = want.float()
     tol = 1e-4 if dtype == torch.float32 else 2e-2
     err = (got - want).abs().max().item()
     assert torch.isfinite(got).all() and err <= tol * max(
         1.0, want.abs().max().item()
     ), err
+
+
+def check_kv_spec() -> None:
+    """With nvfp4 the QSA spec counts one packed row per token; with
+    VLLM_SM70_QWEN4_KV_NVFP4=0 it is the fp16 cache with the extra head."""
+    import os
+
+    config, model = build(torch.float16, kv_cache_dtype="nvfp4")
+    layer = model.language_model.model.layers[1].self_attn
+    spec = layer.get_kv_cache_config(config).spec
+    fp16_row = 2 * (layer.num_kv_heads + 1) * 2 * layer.head_dim
+    if os.environ.get("VLLM_SM70_QWEN4_KV_NVFP4") == "0":
+        assert layer.kv_layout is None and spec.dtype == torch.float16
+        assert spec.page_size_bytes == BLOCK * fp16_row
+        return
+    row = layer.kv_layout.row_bytes
+    assert spec.dtype == torch.uint8 and spec.page_size_bytes == BLOCK * row
+    assert row < fp16_row / 2, (row, fp16_row)
 
 
 MTP_SPEC = {"method": "mtp", "num_speculative_tokens": 1}
@@ -485,6 +533,7 @@ if __name__ == "__main__":
         "params": check_params,
         "gguf_table": check_gguf_table,
         "layer_forward": check_layer_forward,
+        "kv_spec": check_kv_spec,
         "mtp_config": check_mtp_config,
         "mtp_switch_off": check_mtp_switch_off,
         "mtp_gguf_paths": check_mtp_gguf_paths,

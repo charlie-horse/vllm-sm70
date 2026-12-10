@@ -4,10 +4,12 @@
 Same weights and names as upstream's ``Qwen4ExpQSAAttention``
 (UP models/qwen4_exp/nvidia/qsa.py:338-560), but one paged cache and the ops
 of reference.py instead of upstream's bf16/fp8 kernels and side caches.
-The cache has one extra KV head per layer: its K half holds each token's
-raw indexer key, its V half holds at the first token of each complete block
-of ``compress_ratio`` tokens that block's pooled key. Metadata comes from
-vLLM's Triton attention backend.
+The fp16 cache has one extra KV head per layer: its K half holds each
+token's raw indexer key, its V half holds at the first token of each
+complete block of ``compress_ratio`` tokens that block's pooled key. With
+``--kv-cache-dtype nvfp4`` the cache is packed rows instead (kv_nvfp4.py);
+``indexer_kv_dtype`` "nvfp4" also packs the raw indexer key. Metadata comes
+from vLLM's Triton attention backend.
 """
 
 from __future__ import annotations
@@ -36,8 +38,42 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from . import qsa_sdpa
 from . import reference as ops
+from .kv_nvfp4 import PackedKV
 
-__all__ = ["Qwen4Sm70QSAAttention", "apply_rope_1d", "sequence_positions"]
+__all__ = [
+    "Qwen4Sm70QSAAttention",
+    "apply_rope_1d",
+    "packed_kv_layout",
+    "sequence_positions",
+]
+
+_FP16_CACHE = ("auto", "float16", "half")
+
+
+def packed_kv_layout(vllm_config: VllmConfig, hkv: int, d: int, di: int, ratio: int):
+    """The PackedKV of the QSA cache, or None for the fp16 cache.
+
+    ``--kv-cache-dtype nvfp4`` packs K and V; VLLM_SM70_QWEN4_KV_NVFP4=0
+    keeps the fp16 cache instead. The attention config's indexer_kv_dtype
+    "nvfp4" also packs the raw indexer key; "auto" and "bf16" keep it fp16.
+    """
+    from vllm_sm70 import envs
+
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    if cache_dtype in _FP16_CACHE:
+        return None
+    if cache_dtype != "nvfp4":
+        raise NotImplementedError(
+            f"Qwen4 QSA on SM70 takes kv_cache_dtype auto or nvfp4, not {cache_dtype!r}"
+        )
+    if not envs.environment_variables()["VLLM_SM70_QWEN4_KV_NVFP4"]():
+        return None
+    index = vllm_config.attention_config.resolve_indexer_kv_dtype("bf16")
+    if index not in ("bf16", "nvfp4"):
+        raise NotImplementedError(
+            f"Qwen4 QSA on SM70 takes indexer_kv_dtype bf16 or nvfp4, not {index!r}"
+        )
+    return PackedKV(hkv, d, di, ratio, index_fp4=index == "nvfp4")
 
 
 def apply_rope_1d(
@@ -118,10 +154,6 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         model_config = vllm_config.model_config
         if vllm_config.cache_config is None:
             raise ValueError("Qwen4 QSA requires a paged KV cache")
-        if vllm_config.cache_config.cache_dtype not in ("auto", "float16", "half"):
-            raise NotImplementedError(
-                "Qwen4 QSA on SM70 needs a cache in the model dtype"
-            )
         if vllm_config.lora_config is not None:
             raise NotImplementedError("Qwen4 QSA on SM70 does not support LoRA")
         self.config = config
@@ -181,8 +213,15 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
 
         self.layer_name = f"{prefix}.attn"
         self.attn_type = AttentionType.DECODER
-        self.kv_cache_dtype = "auto"
-        self.kv_cache_torch_dtype = self.dtype
+        self.kv_layout = packed_kv_layout(
+            vllm_config,
+            self.num_kv_heads,
+            self.head_dim,
+            self.indexer.index_head_dim,
+            self.indexer.compress_ratio,
+        )
+        self.kv_cache_dtype = "auto" if self.kv_layout is None else "nvfp4"
+        self.kv_cache_torch_dtype = self.dtype if self.kv_layout is None else torch.uint8
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
         set_default_quant_scales(self, register_buffer=True)
@@ -196,6 +235,18 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         return TritonAttentionBackend
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        if self.kv_layout is not None:
+            # One packed row per token (kv_nvfp4.PackedKV).
+            spec = AttentionSpec(
+                block_size=vllm_config.cache_config.block_size,
+                num_kv_heads=self.num_kv_heads,
+                head_size=self.head_dim,
+                head_size_v=self.head_dim,
+                dtype=torch.uint8,
+                num_head_slots=1,
+                state_content_bytes=self.kv_layout.row_bytes,
+            )
+            return FullAttentionManager.layer_config(spec)
         # One extra KV head carries the indexer keys (module docstring).
         spec = AttentionSpec(
             block_size=vllm_config.cache_config.block_size,
@@ -233,11 +284,15 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         n = md.num_actual_tokens
         ix = self.indexer
         di, hkv, ratio = ix.index_head_dim, self.num_kv_heads, ix.compress_ratio
-
-        key_cache, value_cache = self.kv_cache.transpose(1, 2).split(
-            self.head_dim, dim=-1
-        )
-        page = key_cache.shape[1]
+        layout = self.kv_layout
+        if layout is None:
+            key_cache, value_cache = self.kv_cache.transpose(1, 2).split(
+                self.head_dim, dim=-1
+            )
+            page = key_cache.shape[1]
+        else:
+            cache = self.kv_cache[:, 0]
+            page = cache.shape[1]
         if page % ratio:
             raise ValueError("Qwen4 QSA needs a block size divisible by compress_ratio")
         block_table = md.block_table
@@ -247,45 +302,40 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         ).clamp_(max=block_table.shape[0] - 1)
         pos = sequence_positions(md.query_start_loc, md.seq_lens, token_to_req)
         rope = self.rotary_emb
-        q_idx = ops.qsa_prepare(
-            projected_qk[:n],
-            k[:n],
-            v[:n],
-            md.slot_mapping[:n],
-            pos,
-            token_to_req,
-            block_table,
-            key_cache,
-            value_cache,
-            ix.q_layernorm.weight,
-            ix.k_layernorm.weight,
-            rope.cos_sin_cache,
-            ix.q_layernorm.variance_epsilon,
-            int(rope.rotary_dim),
-            getattr(rope, "is_neox_style", True),
-            ratio,
-        )
+        step = (projected_qk[:n], k[:n], v[:n], md.slot_mapping[:n], pos)
+        step += (token_to_req, block_table)
+        norms = (ix.q_layernorm.weight, ix.k_layernorm.weight, rope.cos_sin_cache)
+        norms += (ix.q_layernorm.variance_epsilon, int(rope.rotary_dim))
+        norms += (getattr(rope, "is_neox_style", True), ratio)
+        if layout is None:
+            q_idx = ops.qsa_prepare(*step, key_cache, value_cache, *norms)
+            pooled_cache = value_cache[:, ::ratio, hkv, :di]
+        else:
+            q_idx = ops.qsa_prepare_nvfp4(*step, cache, *norms, layout)
+            pooled_cache = layout.pooled_view(cache)
 
         visible = ((pos + 1) // ratio).to(torch.int32)
         width = block_table.shape[1] * page // ratio
-        pooled_cache = value_cache[:, ::ratio, hkv, :di]
         t2r = token_to_req.to(torch.int32)
         packed = ops.qsa_index_select(
             q_idx, pooled_cache, block_table, t2r, visible, pos, width,
             ix.token_topk, ratio,
         )  # fmt: skip
         out = torch.zeros_like(q)
-        attend = ops.qsa_sparse_attention
-        if qsa_sdpa.use_sdpa(n, q):
-            attend = qsa_sdpa.qsa_sparse_attention_sdpa
-        out[:n] = attend(
-            q[:n].contiguous(),
-            key_cache[:, :, :hkv],
-            value_cache[:, :, :hkv],
-            packed,
-            block_table,
-            t2r,
-            gate[:n].contiguous(),
-            self.scaling,
-        )
+        sdpa = qsa_sdpa.use_sdpa(n, q)
+        rows = (packed, block_table, t2r, gate[:n].contiguous(), self.scaling)
+        if layout is None:
+            attend = ops.qsa_sparse_attention
+            if sdpa:
+                attend = qsa_sdpa.qsa_sparse_attention_sdpa
+            kv = (key_cache[:, :, :hkv], value_cache[:, :, :hkv])
+            out[:n] = attend(q[:n].contiguous(), *kv, *rows)
+        elif sdpa:
+            out[:n] = qsa_sdpa.qsa_sparse_attention_sdpa(
+                q[:n].contiguous(), cache, None, *rows, layout=layout
+            )
+        else:
+            out[:n] = ops.qsa_sparse_attention_nvfp4(
+                q[:n].contiguous(), cache, *rows, layout
+            )
         return out

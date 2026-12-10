@@ -173,7 +173,8 @@ def test_kernels_compile_for_sm70():
 def test_registers_qsa_prepare_unless_switched_off(monkeypatch):
     names = {}
     monkeypatch.delenv("VLLM_SM70_QWEN4_QSA_PREPARE", raising=False)
-    assert _tri().register(names.__setitem__) == ["qsa_prepare"]
+    assert _tri().register(names.__setitem__) == ["qsa_prepare", "qsa_prepare_nvfp4"]
     assert names["qsa_prepare"] is _tri().qsa_prepare
+    assert names["qsa_prepare_nvfp4"] is _tri().qsa_prepare_nvfp4
     monkeypatch.setenv("VLLM_SM70_QWEN4_QSA_PREPARE", "0")
     assert _tri().register({}.__setitem__) == []
