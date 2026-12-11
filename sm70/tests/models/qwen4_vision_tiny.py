@@ -75,10 +75,13 @@ _GGUF = {
 }  # fmt: skip
 
 
-def to_mmproj(sd: dict[str, torch.Tensor], path: pathlib.Path) -> None:
+def to_mmproj(
+    sd: dict[str, torch.Tensor], path: pathlib.Path, bf16: bool = False
+) -> None:
     """Write `sd` as llama.cpp's converter does: names, the temporal split of
     the patch kernel, and storage types (F16 matrices, F32 vectors, norms and
-    position table)."""
+    position table). With `bf16`, matrices are BF16 and the patch kernel
+    F32."""
     import gguf
     import numpy as np
 
@@ -103,7 +106,13 @@ def to_mmproj(sd: dict[str, torch.Tensor], path: pathlib.Path) -> None:
             out = {f"{g if g.startswith('mm.') else 'v.' + g}.{s}": x}
         for n, y in out.items():
             f16 = y.dim() > 1 and "position" not in n
-            w.add_tensor(n, y.numpy().astype(np.float16 if f16 else np.float32))
+            if bf16 and f16 and "patch_embd" not in n:
+                raw = y.to(torch.bfloat16).view(torch.int16).numpy().view(np.uint16)
+                w.add_tensor(n, raw, raw_dtype=gguf.GGMLQuantizationType.BF16)
+            elif bf16:
+                w.add_tensor(n, y.numpy().astype(np.float32))
+            else:
+                w.add_tensor(n, y.numpy().astype(np.float16 if f16 else np.float32))
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
@@ -120,23 +129,30 @@ def adapter_weights(files: list[str], hf_config, dtype: torch.dtype):
     )
 
 
-def _setup(dtype: torch.dtype):
+def _setup(dtype: torch.dtype, bf16: bool = False):
     tmp = pathlib.Path(tempfile.mkdtemp())
     write_tokenizer(tmp)
     config, model = qwen4_tiny.build(dtype, tokenizer=str(tmp))
     vc = config.model_config.hf_config.vision_config.to_dict()
     sd = hf_vision_state(vc)
-    to_mmproj(sd, tmp / "mmproj.gguf")
+    to_mmproj(sd, tmp / "mmproj.gguf", bf16)
+    if bf16:  # the values the file holds
+        f32 = ("patch_embed.proj.weight", "pos_embed.weight")
+        sd = {
+            n: x if x.dim() < 2 or n.endswith(f32) else x.bfloat16().float()
+            for n, x in sd.items()
+        }
     return config, model, sd, [str(tmp / "mmproj.gguf")]
 
 
-def check_load() -> None:
-    """Every vision parameter loads from the mmproj file, fp16-rounded."""
+def check_load(storage: str = "f16") -> None:
+    """Every vision parameter loads from the mmproj file (F16 or BF16
+    matrices), fp16-rounded."""
     from vllm.model_executor.layers.linear import LinearBase
 
     from vllm_sm70.models.qwen4_gguf import adapter, mapping
 
-    config, model, sd, files = _setup(torch.float16)
+    config, model, sd, files = _setup(torch.float16, storage == "bf16")
     hf_config = config.model_config.hf_config
     weights = adapter_weights(files, hf_config, torch.float16)
     assert {n for n, _ in weights} == set(sd)

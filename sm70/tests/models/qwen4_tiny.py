@@ -435,6 +435,22 @@ def check_mtp_gguf_paths() -> None:
     assert type(spec.speculator_config) is Qwen4Sm70MTPSpeculatorConfig
 
 
+def check_mtp_gguf_separate_file() -> None:
+    """With a GGUF target and a GGUF file as the speculative config's
+    `model`, the draft reads its config from the target's config folder and
+    its weights from that file, quantized like the target."""
+    weights = "/nonexistent/qwen4.gguf"
+    mtp = "/nonexistent/mtp-qwen4.gguf"
+    spec_cfg = dict(MTP_SPEC, model=mtp)
+    config, _ = build(torch.float16, speculative_config=spec_cfg, model_weights=weights)
+    spec = config.speculative_config
+    target, draft = config.model_config, spec.draft_model_config
+    assert target.model_weights == weights
+    assert draft.model == target.model and draft.model_weights == mtp
+    assert draft.architectures == ["Qwen4Sm70MTP"]
+    assert spec.quantization == target.quantization
+
+
 def check_mtp_switch_off() -> None:
     """VLLM_SM70_QWEN4_MTP=0 (set by the caller): the target refuses MTP."""
     try:
@@ -537,6 +553,7 @@ if __name__ == "__main__":
         "mtp_config": check_mtp_config,
         "mtp_switch_off": check_mtp_switch_off,
         "mtp_gguf_paths": check_mtp_gguf_paths,
+        "mtp_gguf_separate_file": check_mtp_gguf_separate_file,
         "mtp_load_and_step": check_mtp_load_and_step,
     }[sys.argv[1]](*sys.argv[2:])
     print("OK")

@@ -49,6 +49,18 @@ to serve that model with `vllmGguf`: `vllm` plus vllm-gguf-plugin and the
   config parser when vLLM loads its plugins, after `vllm_sm70`.
 - `VLLM_PLUGINS` without `gguf` turns the plugin off.
 
+### Qwen4 MTP draft from its own GGUF file
+
+**MTP** (multi-token prediction) is a small extra layer that guesses the
+next token, so vLLM can check several tokens in one step. Some Qwen4 GGUF
+releases keep it in a separate `mtp-*.gguf` file instead of the model file.
+
+- Give that file as `model` in the speculative config, e.g.
+  `''{"method":"mtp","model":"/path/mtp-model.gguf","num_speculative_tokens":1}''`.
+  The draft then reads its config from the `--hf-config-path` folder and its
+  weights from that file.
+- Without `model`, the draft reads its layer from the model's own GGUF file.
+
 ## Qwen4 NVFP4 KV cache
 
 The **KV cache** holds each past token's attention keys and values. For

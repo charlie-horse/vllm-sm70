@@ -41,8 +41,9 @@ def _run(*args: str) -> None:
     )
 
 
-def test_vision_weights_load_from_mmproj_unquantized_in_fp16():
-    _run("load")
+@pytest.mark.parametrize("storage", ["f16", "bf16"])
+def test_vision_weights_load_from_mmproj_unquantized_in_fp16(storage):
+    _run("load", storage)
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float16"])
