@@ -79,6 +79,17 @@ attention state stays fp16. The format and row layout are in
 - Back to the fp16 cache without changing `args`: set
   `VLLM_SM70_QWEN4_KV_NVFP4=0` in the model's `env`.
 
+## Qwen4 reasoning effort
+
+`reasoning_effort` sets how long the model thinks before it answers. The
+Qwen4 chat template and vLLM's API use different names for the levels; the
+plugin maps each API value to a template value
+(`sm70/vllm_sm70/models/qwen4_sm70/reasoning_effort.py`).
+
+- Turn thinking off: send `"reasoning_effort": "none"`.
+- The API refuses `"off"` as a top-level `reasoning_effort`. It works only
+  inside `chat_template_kwargs`: `{"chat_template_kwargs": {"reasoning_effort": "off"}}`.
+
 ## Kill switches
 
 Every `VLLM_SM70_*` runtime switch and its kind is in

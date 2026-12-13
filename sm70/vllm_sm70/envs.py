@@ -573,6 +573,13 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # cache instead of the packed NVFP4 rows of
         # models/qwen4_sm70/kv_nvfp4.py. Read once per layer build.
         "VLLM_SM70_QWEN4_KV_NVFP4": kill_switch("VLLM_SM70_QWEN4_KV_NVFP4"),
+        # "0": a Qwen4 chat template gets the request's reasoning_effort as
+        # sent, so none, minimal, medium and max are rejected. Otherwise they
+        # map to off, off, high and xhigh
+        # (models/qwen4_sm70/reasoning_effort.py). Read once at plugin load.
+        "VLLM_SM70_QWEN4_REASONING_EFFORT": kill_switch(
+            "VLLM_SM70_QWEN4_REASONING_EFFORT"
+        ),
     },
     # Flint top-k candidate sampler.
     "sampler": {
