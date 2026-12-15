@@ -566,6 +566,11 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # kernels for long batches too, instead of dequantizing to fp16 for
         # a cuBLAS GEMM (models/qwen4_gguf/plugin_compat.py). Read at load.
         "VLLM_SM70_QWEN4_GGUF_DEQUANT": kill_switch("VLLM_SM70_QWEN4_GGUF_DEQUANT"),
+        # "0": GGUF MoE experts keep the plugin's raw bytes and its kernels
+        # for every batch, instead of being repacked into planes for the
+        # tensor-core kernels of ops/gguf_tmq.py in batches of up to 32 rows
+        # (models/qwen4_gguf/moe_tmq.py). Read at load.
+        "VLLM_SM70_QWEN4_GGUF_TMQ": kill_switch("VLLM_SM70_QWEN4_GGUF_TMQ"),
         # "0": the GGUF n-gram table stays memory-mapped and its rows are
         # gathered on the CPU, which blocks CUDA graphs. Otherwise it is
         # copied once into pinned shared host memory and read by the GPU

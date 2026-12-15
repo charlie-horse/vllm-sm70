@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen4 GGUF loading through vllm-gguf-plugin: adapter.py, mapping.py,
-ngram_q51.py, plugin_compat.py."""
+moe_tmq.py, ngram_q51.py, plugin_compat.py."""
 
 from __future__ import annotations
 
