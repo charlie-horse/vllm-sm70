@@ -4,7 +4,7 @@
 TurboMind GEMMs (tm.py), Flash-V100 attention (fv100.py), top-k candidate
 sampler (sampler.py), QPN8 FP8 GEMV (qpn8.py), DFlash2 draft FP16 M<=8 GEMM
 and compact FP16 top-64 (dflash2.py), Flint NVFP4 MoE M<=2 decode
-(flint_moe.py).
+(flint_moe.py), GGUF Q4_K/Q6_K MoE M<=8 decode (gguf_tmq.py).
 """
 
 import logging
@@ -44,3 +44,4 @@ def register() -> None:
     from vllm_sm70.ops import qpn8  # noqa: F401  (QPN8 fakes + linear op)
     from vllm_sm70.ops import dflash2  # noqa: F401  (DFlash2 fakes)
     from vllm_sm70.ops import flint_moe  # noqa: F401  (Flint MoE decode fakes)
+    from vllm_sm70.ops import gguf_tmq  # noqa: F401  (GGUF MoE decode fakes)

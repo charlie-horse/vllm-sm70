@@ -2,7 +2,8 @@
 """CPU checks for the TurboMind op bindings (no GPU, no built _sm70_C).
 
 What: every `_sm70_C` schema registered by the TurboMind sources has a
-  register_fake in vllm_sm70/ops/tm.py; the prepare fakes return the shapes,
+  register_fake in vllm_sm70/ops/tm.py (GGUF MoE ops:
+  vllm_sm70/ops/gguf_tmq.py); the prepare fakes return the shapes,
   dtypes and devices the C++ ops return (meta on CPU); nothing references a
   `_C` namespace or `native_policy`.
 How: when `_sm70_C` is not built, the schemas parsed from the C++ sources
@@ -24,6 +25,8 @@ from _schemas import registration_sources, sm70_schemas  # noqa: E402
 
 PKG = pathlib.Path(__file__).resolve().parents[2] / "vllm_sm70"
 TM_PY = PKG / "ops" / "tm.py"
+# Python files that register fakes for csrc/turbomind ops.
+FAKE_PYS = [TM_PY, PKG / "ops" / "gguf_tmq.py"]
 
 
 def _has_tensor_arg(schema: str) -> bool:
@@ -40,15 +43,23 @@ def _needs_fake() -> dict[str, str]:
     }
 
 
+def _fakes() -> set[str]:
+    return {
+        name
+        for path in FAKE_PYS
+        for name in re.findall(r'register_fake\("_sm70_C::(\w+)"\)', path.read_text())
+    }
+
+
 def test_no_fake_for_ops_without_tensor_args():
-    fakes = set(re.findall(r'register_fake\("_sm70_C::(\w+)"\)', TM_PY.read_text()))
+    fakes = _fakes()
     no_tensor = set(sm70_schemas(area="turbomind")) - set(_needs_fake())
     assert no_tensor, "expected some ops without Tensor args"
     assert not (fakes & no_tensor), sorted(fakes & no_tensor)
 
 
 def test_every_schema_has_a_fake():
-    fakes = set(re.findall(r'register_fake\("_sm70_C::(\w+)"\)', TM_PY.read_text()))
+    fakes = _fakes()
     schemas = _needs_fake()
     assert schemas, "no _sm70_C schemas found"
     missing = sorted(set(schemas) - fakes)
@@ -238,15 +249,21 @@ def test_fake_signatures_match_schemas(tm):
     """Each fake takes the schema's arguments, with the schema's defaults."""
     import inspect
 
+    from vllm_sm70.ops import gguf_tmq
+
+    gguf_tmq = importlib.reload(gguf_tmq)
+
     problems = []
     for name, schema in _needs_fake().items():
         if not tm.has_op(name):
             # Not in this build (e.g. AWQ ops when the real .so is built
             # without VLLM_SM70_TM_AWQ): tm.py defines no fake for it.
             continue
-        fake = getattr(tm, f"_{name}_fake", None)
+        fake = getattr(tm, f"_{name}_fake", None) or getattr(
+            gguf_tmq, f"_{name}_fake", None
+        )
         if fake is None:
-            problems.append(f"{name}: no _{name}_fake in tm.py")
+            problems.append(f"{name}: no _{name}_fake in tm.py or gguf_tmq.py")
             continue
         args = torch._C.parse_schema(schema).arguments
         params = list(inspect.signature(fake).parameters.values())
