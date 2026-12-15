@@ -40,6 +40,12 @@ def registry(monkeypatch):
     from vllm.config import vllm as vllm_config_module
 
     saved_breakable = vllm_config_module.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES
+    # Another test in this process may have registered the plugin already.
+    vllm_config_module.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = saved_breakable - {
+        qwen4_sm70.ARCH,
+        mtp_config.MTP_ARCH,
+    }
+    vllm_config_module.default_breakable_cudagraph_architectures.cache_clear()
     monkeypatch.setattr(qwen4_sm70, "_registered", False)
     yield ModelRegistry, MODELS_CONFIG_MAP, _CONFIG_REGISTRY
     vllm_config_module.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = saved_breakable
