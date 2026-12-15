@@ -534,6 +534,13 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # models/qwen4_sm70/qsa_select_triton.py. Read once, on the first
         # CUDA call.
         "VLLM_SM70_QWEN4_QSA_SELECT": kill_switch("VLLM_SM70_QWEN4_QSA_SELECT"),
+        # "0": the QSA indexer scores every pooled block of the block table
+        # (max-model-len wide) in every batch, not only the pages of the
+        # batch's longest request (models/qwen4_sm70/qsa_layer.py). Read per
+        # call.
+        "VLLM_SM70_QWEN4_QSA_LIVE_WIDTH": kill_switch(
+            "VLLM_SM70_QWEN4_QSA_LIVE_WIDTH"
+        ),
         # "0": the qwen4_moe config classes and the architecture
         # Qwen4MoeForConditionalGeneration are not registered
         # (models/qwen4_sm70/__init__.py). Read once at plugin load.

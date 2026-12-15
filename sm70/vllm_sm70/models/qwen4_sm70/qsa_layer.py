@@ -93,6 +93,23 @@ def apply_rope_1d(
     )
 
 
+def index_width(table_cols: int, page: int, ratio: int, max_seq_len: int, q) -> int:
+    """Pooled blocks the indexer scores per row. Outside CUDA-graph capture
+    this covers only the pages of the batch's longest request, so a short
+    prompt does not pay for every slot up to max-model-len. A captured graph
+    is replayed for any length, so it keeps the whole block table. Kill
+    switch: VLLM_SM70_QWEN4_QSA_LIVE_WIDTH=0."""
+    from vllm_sm70 import envs
+
+    full = table_cols * page // ratio
+    if not envs.environment_variables()["VLLM_SM70_QWEN4_QSA_LIVE_WIDTH"]():
+        return full
+    if q.is_cuda and torch.cuda.is_current_stream_capturing():
+        return full
+    pages = -(-int(max_seq_len) // page)
+    return min(full, max(pages, 1) * page // ratio)
+
+
 def sequence_positions(
     query_start_loc: torch.Tensor, seq_lens: torch.Tensor, token_to_req: torch.Tensor
 ) -> torch.Tensor:
@@ -315,7 +332,7 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
             pooled_cache = layout.pooled_view(cache)
 
         visible = ((pos + 1) // ratio).to(torch.int32)
-        width = block_table.shape[1] * page // ratio
+        width = index_width(block_table.shape[1], page, ratio, md.max_seq_len, q)
         t2r = token_to_req.to(torch.int32)
         packed = ops.qsa_index_select(
             q_idx, pooled_cache, block_table, t2r, visible, pos, width,
