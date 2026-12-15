@@ -220,13 +220,40 @@ def _oracle(layer, positions, hidden, budget, picked, layout=None):
     return o
 
 
+def _fake_capture() -> list:
+    """Make every eager_break_during_capture call see a breakable CUDA graph
+    capture that records its eager segments (returned list) and runs them."""
+    from vllm.compilation import breakable_cudagraph as bc
+
+    segments: list = []
+
+    class Capture:
+        _capturing = True
+
+        def add_eager(self, fn):
+            segments.append(fn)
+            return fn()
+
+    bc.BreakableCUDAGraphCapture.current = staticmethod(lambda: Capture())
+    bc._weak_ref_capture_arg = lambda a: a  # needs vLLM's CUDA ops
+    return segments
+
+
 def check_layer_forward(
-    dtype_name: str, budget: str, kind: str = "text", cache: str = "auto"
+    dtype_name: str,
+    budget: str,
+    kind: str = "text",
+    cache: str = "auto",
+    capture: str = "none",
 ) -> None:
     """kind "image": MRoPE positions of text, a 2x4 image grid, then text,
     so the RoPE positions fall behind the sequence index after the image.
-    cache "nvfp4": packed K and V; "nvfp4-index": the raw indexer key too."""
+    cache "nvfp4": packed K and V; "nvfp4-index": the raw indexer key too.
+    capture "break": each step runs under a (fake) breakable graph capture,
+    where the attention must be one eager segment that fills the output."""
     from vllm_sm70.models.qwen4_sm70 import qsa_layer
+
+    segments = _fake_capture() if capture == "break" else None
 
     dtype = getattr(torch, dtype_name)
     kv = "auto" if cache == "auto" else "nvfp4"
@@ -311,6 +338,8 @@ def check_layer_forward(
             outs.append(
                 layer(pos, torch.cat([hidden[start:end], hidden[:pad]]))[: end - start]
             )
+        if segments is not None:
+            assert len(segments) == len(outs), (len(segments), len(outs))
         del picked[len(picked) - pad :]  # the padding row's selection
     got = torch.cat(outs).float()
     untouched = [p for p in range(layer.kv_cache.shape[0]) if p not in (0, 7, 2, 9)]

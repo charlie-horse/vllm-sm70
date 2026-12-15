@@ -55,6 +55,11 @@ def test_qsa_layer_prefill_and_decode_match_dense_oracle(dtype, budget, kind):
     _run("layer_forward", dtype, budget, kind)
 
 
+@pytest.mark.parametrize("cache", ["auto", "nvfp4"])
+def test_qsa_layer_attention_is_one_eager_break_under_graph_capture(cache):
+    _run("layer_forward", "float32", "8", "text", cache, "break")
+
+
 @pytest.mark.parametrize("dtype", ["float32", "float16"])
 @pytest.mark.parametrize("cache", ["nvfp4", "nvfp4-index"])
 def test_qsa_layer_with_nvfp4_cache_matches_oracle_on_rounded_kv(dtype, cache):

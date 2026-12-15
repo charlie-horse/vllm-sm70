@@ -4,11 +4,13 @@
 Registers the ``qwen4_moe*`` config classes (configs.py) and the architecture
 ``Qwen4MoeForConditionalGeneration`` as the SM70 model (model.py), on any
 device, and the ``qwen4_moe`` processor with transformers (processing.py).
-It also registers the MTP draft (mtp.py, mtp_config.py). reference.py holds
-the fp16 op boundary for QSA, its indexer and PLE.
+It also registers the MTP draft (mtp.py, mtp_config.py) and the CUDA
+graph defaults (graphs.py). reference.py holds the fp16 op boundary for
+QSA, its indexer and PLE.
 Kill switches: VLLM_SM70_QWEN4_ALIAS=0 registers nothing;
 VLLM_SM70_QWEN4_PROCESSOR=0 skips the processor registration;
-VLLM_SM70_QWEN4_MTP=0 skips the MTP draft.
+VLLM_SM70_QWEN4_MTP=0 skips the MTP draft;
+VLLM_SM70_QWEN4_MIXED_GRAPH=0 skips the graph defaults.
 """
 
 from __future__ import annotations
@@ -52,15 +54,29 @@ def register_configs() -> None:
             )
 
 
+def config_hook(upstream: type) -> type:
+    """`upstream` (the Qwen4Exp config hook) plus the mixed-step graph
+    sizes of graphs.py."""
+    from . import graphs
+
+    class Qwen4Sm70Config(upstream):
+        @staticmethod
+        def verify_and_update_config(vllm_config) -> None:
+            upstream.verify_and_update_config(vllm_config)
+            graphs.set_mixed_sizes(vllm_config)
+
+    return Qwen4Sm70Config
+
+
 def _register_arch() -> None:
     """Point ``ARCH`` at ``LAZY_TARGET``, replacing an entry vLLM has, and
-    give it the Qwen4Exp config hook."""
+    give it the Qwen4Exp config hook (``config_hook``)."""
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
     ModelRegistry.register_model(ARCH, LAZY_TARGET)
     if ARCH not in MODELS_CONFIG_MAP and TARGET_ARCH in MODELS_CONFIG_MAP:
-        MODELS_CONFIG_MAP[ARCH] = MODELS_CONFIG_MAP[TARGET_ARCH]
+        MODELS_CONFIG_MAP[ARCH] = config_hook(MODELS_CONFIG_MAP[TARGET_ARCH])
 
 
 def register() -> bool:
@@ -83,6 +99,10 @@ def register() -> bool:
         from . import mtp_config
 
         mtp_config.register()
+    if envs.VLLM_SM70_QWEN4_MIXED_GRAPH:
+        from . import graphs, mtp_config
+
+        graphs.register((ARCH, mtp_config.MTP_ARCH))
     if envs.VLLM_SM70_QWEN4_PROCESSOR:
         from .processing import register_processors
 
