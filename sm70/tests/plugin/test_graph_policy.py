@@ -162,6 +162,16 @@ def test_user_max_size_wins():
     assert cfg.compilation_config.max_cudagraph_capture_size == 8
 
 
+@pytest.mark.parametrize("field", gp._SPLIT_SIZE_FIELDS)
+def test_user_split_sizes_win(field):
+    """vLLM refuses the deprecated sizes together with prefill or decode sizes."""
+    cfg = _cfg()
+    setattr(cfg.compilation_config, field, 64)
+    assert gp.sizes_rejection(cfg) == f"{field} set by the user"
+    gp.apply(cfg)
+    assert cfg.compilation_config.cudagraph_capture_sizes is None
+
+
 @pytest.mark.parametrize(
     ("kwargs", "env", "reason"),
     [

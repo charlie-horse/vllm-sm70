@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import torch
 from torch import nn
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
@@ -281,22 +282,30 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         qkv, _ = self.qkv_proj(hidden_states)
         projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
-        out = self._attend(
+        q = q.view(num_tokens, self.num_heads, self.head_dim)
+        out = torch.empty_like(q)
+        self._attend(
             projected_qk,
-            q.view(num_tokens, self.num_heads, self.head_dim),
+            q,
             k.view(num_tokens, self.num_kv_heads, self.head_dim),
             v.view(num_tokens, self.num_kv_heads, self.head_dim),
             gate.view(num_tokens, self.num_heads, self.head_dim),
+            out,
         )
         output, _ = self.o_proj(out.view(num_tokens, -1))
         return output
 
-    def _attend(self, projected_qk, q, k, v, gate) -> torch.Tensor:
+    @eager_break_during_capture
+    def _attend(self, projected_qk, q, k, v, gate, out) -> None:
+        """Write the attention of the scheduled tokens into `out` (zeros in
+        padding rows). A breakable CUDA graph capture runs this eagerly
+        between graph segments, so it reads the batch's metadata each step."""
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
             metadata = metadata[0]
         if not isinstance(metadata, dict) or self.layer_name not in metadata:
-            return torch.zeros_like(q)  # profile run
+            out.zero_()  # profile run
+            return
         md = metadata[self.layer_name]
         n = md.num_actual_tokens
         ix = self.indexer
@@ -338,7 +347,7 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
             q_idx, pooled_cache, block_table, t2r, visible, pos, width,
             ix.token_topk, ratio,
         )  # fmt: skip
-        out = torch.zeros_like(q)
+        out[n:].zero_()
         sdpa = qsa_sdpa.use_sdpa(n, q)
         rows = (packed, block_table, t2r, gate[:n].contiguous(), self.scaling)
         if layout is None:
@@ -355,4 +364,3 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
             out[:n] = ops.qsa_sparse_attention_nvfp4(
                 q[:n].contiguous(), cache, *rows, layout
             )
-        return out

@@ -79,6 +79,23 @@ attention state stays fp16. The format and row layout are in
 - Back to the fp16 cache without changing `args`: set
   `VLLM_SM70_QWEN4_KV_NVFP4=0` in the model's `env`.
 
+## Qwen4 CUDA graphs
+
+A **CUDA graph** is a recording of the GPU work of one model step, replayed
+in one launch instead of thousands. Qwen4 uses **breakable** graphs: the
+recording stops around the parts that must run live each step (the QSA
+attention, and the GGUF expert path for long batches) and resumes after.
+
+- Decode steps replay one whole graph. Steps that read a prompt ("mixed"
+  steps) replay breakable graphs up to the largest SM70 capture size
+  (`sm70/vllm_sm70/graph_policy.py`); wider steps run without a graph.
+- Wider mixed graphs: set your own sizes with
+  `"--compilation-config" ''{"cudagraph_capture_sizes":[...]}''` in the
+  model's `args`. They take memory from the KV cache and make startup
+  longer.
+- Mixed steps without graphs: set `VLLM_SM70_QWEN4_MIXED_GRAPH=0` (or
+  `VLLM_USE_BREAKABLE_CUDAGRAPH=0`) in the model's `env`.
+
 ## Kill switches
 
 Every `VLLM_SM70_*` runtime switch and its kind is in

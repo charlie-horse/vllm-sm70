@@ -641,6 +641,58 @@ def test_moe_dequant_gemm_matches_per_token_experts(monkeypatch, group_rows):
     torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
 
 
+def test_long_moe_runs_as_one_eager_break_under_graph_capture(monkeypatch):
+    """From MOE_DEQUANT_ROWS rows the routed experts take moe_dequant_gemm,
+    which reads counts on the host: under a breakable CUDA graph capture
+    (faked here) it runs as one eager segment that writes the layer output,
+    and a short batch stays on the plugin's MoE inside the graph."""
+    pytest.importorskip("vllm_gguf_plugin")
+    from vllm.compilation import breakable_cudagraph as bc
+    from vllm_gguf_plugin.quantization import fused_moe
+
+    from vllm_sm70.models.qwen4_gguf import plugin_compat
+
+    segments = []
+
+    class Capture:
+        _capturing = True
+
+        def add_eager(self, fn):
+            segments.append(fn)
+            return fn()
+
+    monkeypatch.setattr(bc.BreakableCUDAGraphCapture, "current", lambda: Capture())
+    monkeypatch.setattr(bc, "_weak_ref_capture_arg", lambda a: a)
+    plain = []
+    monkeypatch.setattr(
+        fused_moe.GGUFMoEMethod, "apply", lambda self, layer, x, *a: plain.append(x)
+    )
+    monkeypatch.delenv("VLLM_SM70_QWEN4_GGUF_DEQUANT", raising=False)
+    monkeypatch.setattr(plugin_compat, "MOE_DEQUANT_ROWS", 6)
+    _fake_dequantize(monkeypatch)
+    plugin_compat.patch()
+    g = torch.Generator().manual_seed(1)
+    E, T, K, I, H, top_k = 3, 6, 32, 32, 32, 2
+    q1 = torch.stack([_q8(torch.randn(2 * I, K, generator=g) * 0.2) for _ in range(E)])
+    q2 = torch.stack([_q8(torch.randn(H, I, generator=g) * 0.2) for _ in range(E)])
+    kind = types.SimpleNamespace(weight_type=int(Q.Q8_0))
+    layer = types.SimpleNamespace(
+        w13_qweight=q1, w2_qweight=q2, w13_qweight_type=kind, w2_qweight_type=kind,
+        activation=types.SimpleNamespace(value="silu"),
+        apply_router_weight_on_input=False,
+    )  # fmt: skip
+    x = torch.randn(T, K, generator=g)
+    ids = torch.tensor([[0, 1], [1, 2], [2, 0], [0, 1], [1, 2], [2, 0]])
+    weights = torch.rand(T, top_k, generator=g)
+    method = fused_moe.GGUFMoEMethod.__new__(fused_moe.GGUFMoEMethod)
+    got = fused_moe.GGUFMoEMethod.apply(method, layer, x, weights, ids)
+    want = plugin_compat.moe_dequant_gemm(x, q1, q2, weights, ids, Q.Q8_0, Q.Q8_0)
+    assert len(segments) == 1 and not plain
+    torch.testing.assert_close(got, want)
+    fused_moe.GGUFMoEMethod.apply(method, layer, x[:5], weights[:5], ids[:5])
+    assert len(segments) == 1 and len(plain) == 1
+
+
 def test_expert_groups_bound_padded_rows(monkeypatch):
     """Runs cover every expert with tokens, in order; a run holds at most
     MOE_EXPERT_GROUP experts and MOE_GROUP_ROWS padded rows, unless it is a

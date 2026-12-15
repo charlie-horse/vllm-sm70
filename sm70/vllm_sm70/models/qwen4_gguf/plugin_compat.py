@@ -13,8 +13,9 @@ sends those rows to expert 0 with weight 0 before the plugin's MoE runs.
 Long batches (prefill): the plugin's integer GGUF matmul kernels use no
 tensor cores. From DEQUANT_ROWS rows a linear layer dequantizes its weight
 to fp16 and runs one cuBLAS GEMM; from MOE_DEQUANT_ROWS rows the routed
-experts do the same in groups (``moe_dequant_gemm``). Kill switch
-VLLM_SM70_QWEN4_GGUF_DEQUANT=0.
+experts do the same in groups (``moe_dequant_gemm``), which reads expert
+counts on the host, so a breakable CUDA graph capture runs it eagerly.
+Kill switch VLLM_SM70_QWEN4_GGUF_DEQUANT=0.
 
 Draft models: the plugin's load_model puts the loaded model's config on
 the vLLM config's model config. For a draft (speculative decoding) that is
@@ -27,6 +28,7 @@ from __future__ import annotations
 import functools
 
 import torch
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 
 __all__ = [
     "DEQUANT_ROWS",
@@ -149,6 +151,12 @@ def moe_dequant_gemm(x, w1, w2, topk_weights, topk_ids, type1, type2):
     return out.to(x.dtype)
 
 
+@eager_break_during_capture
+def _moe_dequant_into(out, x, w1, w2, topk_weights, topk_ids, type1, type2) -> None:
+    """``moe_dequant_gemm`` written into `out`."""
+    out.copy_(moe_dequant_gemm(x, w1, w2, topk_weights, topk_ids, type1, type2))
+
+
 def _dequant_long_linear(op):
     @functools.wraps(op)
     def fused_mul_mat(x, qweight, qweight_type):
@@ -177,9 +185,12 @@ def _dequant_long_moe(apply):
             and layer.activation.value == "silu"
             and not layer.apply_router_weight_on_input
         ):
-            return moe_dequant_gemm(
-                x, layer.w13_qweight, layer.w2_qweight, topk_weights, topk_ids, t1, t2
-            )
+            out = torch.empty_like(x)
+            _moe_dequant_into(
+                out, x, layer.w13_qweight, layer.w2_qweight, topk_weights, topk_ids,
+                t1, t2,
+            )  # fmt: skip
+            return out
         return apply(self, layer, x, topk_weights, topk_ids, *args, **kw)
 
     apply_dequant._sm70_dequant = True

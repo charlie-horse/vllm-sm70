@@ -4,11 +4,13 @@
 Registers the ``qwen4_moe*`` config classes (configs.py) and the architecture
 ``Qwen4MoeForConditionalGeneration`` as the SM70 model (model.py), on any
 device, and the ``qwen4_moe`` processor with transformers (processing.py).
-It also registers the MTP draft (mtp.py, mtp_config.py). reference.py holds
-the fp16 op boundary for QSA, its indexer and PLE.
+It also registers the MTP draft (mtp.py, mtp_config.py) and the CUDA
+graph defaults (graphs.py). reference.py holds the fp16 op boundary for
+QSA, its indexer and PLE.
 Kill switches: VLLM_SM70_QWEN4_ALIAS=0 registers nothing;
 VLLM_SM70_QWEN4_PROCESSOR=0 skips the processor registration;
-VLLM_SM70_QWEN4_MTP=0 skips the MTP draft.
+VLLM_SM70_QWEN4_MTP=0 skips the MTP draft;
+VLLM_SM70_QWEN4_MIXED_GRAPH=0 skips the graph defaults.
 """
 
 from __future__ import annotations
@@ -83,6 +85,10 @@ def register() -> bool:
         from . import mtp_config
 
         mtp_config.register()
+    if envs.VLLM_SM70_QWEN4_MIXED_GRAPH:
+        from . import graphs, mtp_config
+
+        graphs.register((ARCH, mtp_config.MTP_ARCH))
     if envs.VLLM_SM70_QWEN4_PROCESSOR:
         from .processing import register_processors
 

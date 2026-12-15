@@ -2,8 +2,9 @@
 """Tests for Qwen4 (qwen4_moe) registration (vllm_sm70/models/qwen4_sm70/).
 
 CPU only: the config classes in vLLM's _CONFIG_REGISTRY, the architecture
-alias and its config hook, the kill switch, and the Qwen4-35B-A3B
-config.json (data/qwen4_35b_a3b/) parsed through vLLM's get_config.
+alias and its config hook, the kill switches, the breakable CUDA graph
+default (graphs.py), and the Qwen4-35B-A3B config.json
+(data/qwen4_35b_a3b/) parsed through vLLM's get_config.
 """
 
 import pathlib
@@ -17,7 +18,7 @@ if not hasattr(transformers, "Qwen4ExpConfig"):
     pytest.skip("transformers has no Qwen4ExpConfig", allow_module_level=True)
 
 from vllm_sm70.models import qwen4_sm70
-from vllm_sm70.models.qwen4_sm70 import configs
+from vllm_sm70.models.qwen4_sm70 import configs, mtp_config
 
 DATA = pathlib.Path(__file__).resolve().parent / "data" / "qwen4_35b_a3b"
 
@@ -36,8 +37,19 @@ def registry(monkeypatch):
         for k in configs.CONFIG_CLASSES
         if k in _CONFIG_REGISTRY
     }
+    from vllm.config import vllm as vllm_config_module
+
+    saved_breakable = vllm_config_module.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES
+    # Another test in this process may have registered the plugin already.
+    vllm_config_module.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = saved_breakable - {
+        qwen4_sm70.ARCH,
+        mtp_config.MTP_ARCH,
+    }
+    vllm_config_module.default_breakable_cudagraph_architectures.cache_clear()
     monkeypatch.setattr(qwen4_sm70, "_registered", False)
     yield ModelRegistry, MODELS_CONFIG_MAP, _CONFIG_REGISTRY
+    vllm_config_module.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = saved_breakable
+    vllm_config_module.default_breakable_cudagraph_architectures.cache_clear()
     ModelRegistry.models.pop(qwen4_sm70.ARCH, None)
     MODELS_CONFIG_MAP.pop(qwen4_sm70.ARCH, None)
     for k in configs.CONFIG_CLASSES:
@@ -109,3 +121,24 @@ def test_checkpoint_config_parses_as_qwen4exp(registry):
     assert text.ple_layer_ids == [2]
     assert text.mtp_num_hidden_layers == 1
     assert config.vision_config.out_hidden_size == text.hidden_size
+
+
+def _breakable_archs() -> frozenset:
+    from vllm.config.vllm import default_breakable_cudagraph_architectures
+
+    return default_breakable_cudagraph_architectures()
+
+
+@pytest.mark.parametrize("switch", [None, "1", "0"])
+def test_qwen4_takes_breakable_graphs_unless_switched_off(
+    registry, monkeypatch, switch
+):
+    if switch is None:
+        monkeypatch.delenv("VLLM_SM70_QWEN4_MIXED_GRAPH", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_SM70_QWEN4_MIXED_GRAPH", switch)
+    _breakable_archs()  # a cached result from before register() is dropped
+    qwen4_sm70.register()
+    archs = {qwen4_sm70.ARCH, mtp_config.MTP_ARCH}
+    assert (archs <= _breakable_archs()) == (switch != "0")
+    assert qwen4_sm70.TARGET_ARCH in _breakable_archs()
