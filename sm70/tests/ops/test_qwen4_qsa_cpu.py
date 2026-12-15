@@ -105,6 +105,35 @@ def test_index_select_in_row_chunks(batch, chunk, monkeypatch):
     assert torch.equal(got, want)
 
 
+@pytest.mark.parametrize(
+    "reads, skips, want", [(True, True, False), (False, True, None), (True, False, None)]
+)
+def test_index_select_skips_empty_only_for_a_visible_only_select(
+    monkeypatch, reads, skips, want
+):
+    """fill_empty=False goes to the scores kernel only when the select reads
+    visible blocks alone and the scores kernel takes the flag."""
+    ops = importlib.import_module("vllm_sm70.models.qwen4_sm70.reference")
+    seen = []
+
+    def score(*args, **kw):
+        seen.append(kw.get("fill_empty"))
+        return torch.zeros(args[0].shape[0], args[-1])
+
+    def select(scores, *rest):
+        return torch.zeros(scores.shape[0], 2, dtype=torch.int32)
+
+    if skips:
+        score.skips_empty = True
+    if reads:
+        select.reads_visible_only = True
+    kernels = {"qsa_index_scores": score, "qsa_select": select}
+    monkeypatch.setattr(ops, "_pick", lambda name, ref, args: kernels[name])
+    one = torch.zeros(3, dtype=torch.int32)
+    ops.qsa_index_select(torch.zeros(3, 1, 1), None, None, one, one, one, 8, 4, 4)
+    assert seen == [want]
+
+
 @BATCHES
 def test_scores_ref_masks_incomplete_blocks(batch):
     c = _case(batch)
@@ -285,6 +314,21 @@ def test_interp_index_scores_wide_table(batch):
 
 @interpreted
 @BATCHES
+def test_interp_index_scores_skip_empty_keeps_visible(batch):
+    """With fill_empty False each row's visible blocks get the same scores;
+    the select that asks for it reads nothing else."""
+    c = _case(batch)
+    tri = _tri()
+    width = c.width + 3 * tri.SCORE_BLOCKS
+    args = (c.iq, c.pooled, c.table, c.token_to_req, c.visible, width)
+    want = tri.qsa_index_scores(*args)
+    got = tri.qsa_index_scores(*args, fill_empty=False)
+    for t, vis in enumerate(c.visible.tolist()):
+        assert torch.equal(got[t, :vis], want[t, :vis])
+
+
+@interpreted
+@BATCHES
 @pytest.mark.parametrize("splits", [1, 2, 4])
 def test_interp_sparse_attention(monkeypatch, batch, splits):
     c = _case(batch)
@@ -326,7 +370,7 @@ def test_kernels_compile_for_sm70(splits):
         "q_ptr": "*fp16", "cache_ptr": "*fp16", "table_ptr": "*i32", "req_ptr": "*i32",
         "vis_ptr": "*i32", "out_ptr": "*fp32", **i32,
         "HI": 4, "DI": 128, "DQ": 32, "BLOCK_T": tri.SCORE_ROWS,
-        "BLOCK_B": tri.SCORE_BLOCKS,
+        "BLOCK_B": tri.SCORE_BLOCKS, "FILL_EMPTY": splits == 1,
     }  # fmt: skip
     attn_i32 = (
         "stride_q0 stride_q1 stride_kp stride_ks stride_kh stride_vp stride_vs "
