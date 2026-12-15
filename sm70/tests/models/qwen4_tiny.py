@@ -301,6 +301,7 @@ def check_layer_forward(
             ),
             query_start_loc=torch.tensor([0, end - start], dtype=torch.int32),
             seq_lens=torch.tensor([end], dtype=torch.int32),
+            max_seq_len=end,
             block_table=table,
         )
         ctx = SimpleNamespace(attn_metadata={layer.layer_name: md})
