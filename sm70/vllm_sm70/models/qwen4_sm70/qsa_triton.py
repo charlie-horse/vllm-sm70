@@ -78,14 +78,23 @@ def _index_scores_kernel(
 ):
     """Rows [row0, row0 + BLOCK_T) x blocks [b0, b0 + BLOCK_B). The keys of the
     first row's request load once; a row of another request loads its own.
-    A key's value d is at (d // DQ) * stride_cr + d % DQ."""
+    A key's value d is at (d // DQ) * stride_cr + d % DQ. A tile past every
+    row's visible blocks only writes -inf, so a launch as wide as the block
+    table costs little beyond the live blocks."""
     row0 = tl.program_id(0) * BLOCK_T
     b = tl.program_id(1) * BLOCK_B + tl.arange(0, BLOCK_B)
+    rows = row0 + tl.arange(0, BLOCK_T)
+    viss = tl.load(vis_ptr + rows, mask=rows < T, other=0)
+    if tl.program_id(1) * BLOCK_B >= tl.max(viss, axis=0):
+        empty = tl.full([BLOCK_B], float("-inf"), tl.float32)
+        for i in range(BLOCK_T):
+            row = row0 + i
+            if row < T:
+                tl.store(out_ptr + row.to(tl.int64) * stride_o0 + b, empty, mask=b < width)
+        return
     d = tl.arange(0, DI)
     dk = (d // DQ) * stride_cr + d % DQ
-    rows = row0 + tl.arange(0, BLOCK_T)
     reqs = tl.load(req_ptr + rows, mask=rows < T, other=-1)
-    viss = tl.load(vis_ptr + rows, mask=rows < T, other=0)
     req0 = tl.load(req_ptr + row0)
     vis0 = tl.max(tl.where(reqs == req0, viss, 0), axis=0)
     k_mask = b < vis0

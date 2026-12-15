@@ -272,6 +272,19 @@ def test_interp_index_scores(batch):
 
 @interpreted
 @BATCHES
+def test_interp_index_scores_wide_table(batch):
+    """A width far past every visible block (the whole block table, as in a
+    CUDA graph): the extra columns are -inf, the rest unchanged."""
+    c = _case(batch)
+    width = c.width + 200
+    ref = _ref().qsa_index_scores_ref
+    want = ref(c.iq, c.pooled, c.table, c.token_to_req, c.visible, width)
+    got = _tri().qsa_index_scores(c.iq, c.pooled, c.table, c.token_to_req, c.visible, width)
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+
+@interpreted
+@BATCHES
 @pytest.mark.parametrize("splits", [1, 2, 4])
 def test_interp_sparse_attention(monkeypatch, batch, splits):
     c = _case(batch)
