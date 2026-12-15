@@ -173,6 +173,21 @@ def test_interp_wide_rows_match_oracle(monkeypatch, levels, pieces):
 
 
 @interpreted
+def test_interp_wide_rows_ignore_past_visible(monkeypatch):
+    """Scores past a row's visible blocks may be unwritten (qsa_index_scores
+    with fill_empty False): large values there change nothing, through
+    three piece levels with skipped pieces."""
+    sel = _sel()
+    monkeypatch.setattr(sel, "ROW_BLOCKS", 16)
+    monkeypatch.setattr(sel, "CHUNK", 16)
+    pos, vis = _rows([1199, 70, 9, 0, 130, 67])
+    scores = _scores(len(pos), 301, vis, 3, levels=3)
+    junk = torch.where(torch.isinf(scores), 1e30, scores)
+    got = sel.qsa_select(junk, vis, pos, 16, 4)
+    assert torch.equal(got, _oracle(scores, vis, pos, 16, 4))
+
+
+@interpreted
 @pytest.mark.parametrize("seed", [0, 1])
 def test_interp_one_program_rows_match_oracle(seed):
     pos, vis = _rows([0, 5, 31, 34, 130, 258])
@@ -188,7 +203,7 @@ def test_kernels_compile_for_sm70():
     sel = _sel()
     common = {
         "scores_ptr": "*fp32", "key_ptr": "*i32", "idx_ptr": "*i32", "vis_ptr": "*i32",
-        **dict.fromkeys(("stride_in", "width", "n_in", "K"), "i32"),
+        **dict.fromkeys(("stride_in", "width", "n_in", "K", "chunk"), "i32"),
     }  # fmt: skip
     piece = {
         **common, "key_out": "*i32", "idx_out": "*i32", "stride_out": "i32",
@@ -199,8 +214,8 @@ def test_kernels_compile_for_sm70():
         "R": 4, "BLOCK": 8192, "BLOCK_S": 4096,
     }  # fmt: skip
     for kernel, args in ((sel._piece_kernel, piece), (sel._select_kernel, final)):
-        for first in (True, False):
-            ptx = aot.compile_ptx(kernel, {**args, "FIRST": first}, num_warps=8)
+        for level in (0, 2):
+            ptx = aot.compile_ptx(kernel, {**args, "LEVEL": level}, num_warps=8)
             assert ".target sm_70" in ptx
             assert aot.banned_in(ptx) == []
 
