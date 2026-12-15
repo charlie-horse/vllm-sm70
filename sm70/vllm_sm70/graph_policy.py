@@ -6,7 +6,7 @@ capture sizes with the SM70 tables below (fewer sizes: less graph memory,
 shorter capture).
 Not applied (see the *_rejection functions) under enforce_eager,
 cudagraph_mode NONE, a disabled compile, a non-Flash-V100 attention
-backend, or explicit user capture sizes.
+backend, or explicit user capture sizes (either kind).
 
 Called from Sm70CudaPlatform.apply_config_platform_defaults, before
 upstream's _set_cudagraph_sizes, so the sizes still go through upstream's
@@ -32,6 +32,13 @@ SPEC_AUX_CAPTURE_SIZES = (1, 2, 4, 8, 9, 18)
 SPEC_MIXED_CAPTURE_SIZES = (64, 96, 128, 160, 192, 256)
 # Largest request count that gets SM70 graph sizes.
 MAX_GRAPH_REQS = 32
+# Upstream's separate prefill and decode graph sizes.
+_SPLIT_SIZE_FIELDS = (
+    "prefill_cudagraph_capture_token_sizes",
+    "max_prefill_cudagraph_capture_tokens",
+    "decode_cudagraph_capture_request_sizes",
+    "max_decode_cudagraph_capture_requests",
+)
 
 
 def _graph_reqs(max_num_seqs: int) -> int:
@@ -121,6 +128,10 @@ def sizes_rejection(vllm_config: Any) -> str | None:
         return "cudagraph_capture_sizes set by the user"
     if comp.max_cudagraph_capture_size is not None:
         return "max_cudagraph_capture_size set by the user"
+    # vLLM refuses these together with the sizes set here.
+    for name in _SPLIT_SIZE_FIELDS:
+        if getattr(comp, name, None) is not None:
+            return f"{name} set by the user"
     spec = getattr(vllm_config, "speculative_config", None)
     dynamic = getattr(spec, "uses_dynamic_speculative_decoding", None)
     if callable(dynamic) and dynamic():

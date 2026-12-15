@@ -573,9 +573,8 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         "VLLM_SM70_QWEN4_NGRAM_PIN": kill_switch("VLLM_SM70_QWEN4_NGRAM_PIN"),
         # "0": Qwen4 steps that read a prompt run eagerly (decode steps keep
         # their full CUDA graphs). Otherwise Qwen4 takes breakable CUDA
-        # graphs, as upstream's Qwen4Exp does, up to
-        # MIXED_GRAPH_MAX_TOKENS tokens (models/qwen4_sm70/graphs.py). Read
-        # once at plugin load and per model build.
+        # graphs, as upstream's Qwen4Exp does (models/qwen4_sm70/graphs.py).
+        # Read once at plugin load.
         "VLLM_SM70_QWEN4_MIXED_GRAPH": kill_switch("VLLM_SM70_QWEN4_MIXED_GRAPH"),
         # "0": Qwen4 refuses any --speculative-config, and a qwen4_moe draft
         # config keeps upstream's MTP rewrite. Otherwise method "mtp" drafts

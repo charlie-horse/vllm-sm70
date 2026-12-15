@@ -87,13 +87,12 @@ recording stops around the parts that must run live each step (the QSA
 attention, and the GGUF expert path for long batches) and resumes after.
 
 - Decode steps replay one whole graph. Steps that read a prompt ("mixed"
-  steps) replay breakable graphs up to the size in
-  `sm70/vllm_sm70/models/qwen4_sm70/graphs.py`; wider steps run without a
-  graph.
-- Change that size with
-  `"--compilation-config" ''{"max_prefill_cudagraph_capture_tokens":N}''`
-  in the model's `args`. Wider graphs take memory from the KV cache and
-  make startup longer.
+  steps) replay breakable graphs up to the largest SM70 capture size
+  (`sm70/vllm_sm70/graph_policy.py`); wider steps run without a graph.
+- Wider mixed graphs: set your own sizes with
+  `"--compilation-config" ''{"cudagraph_capture_sizes":[...]}''` in the
+  model's `args`. They take memory from the KV cache and make startup
+  longer.
 - Mixed steps without graphs: set `VLLM_SM70_QWEN4_MIXED_GRAPH=0` (or
   `VLLM_USE_BREAKABLE_CUDAGRAPH=0`) in the model's `env`.
 
