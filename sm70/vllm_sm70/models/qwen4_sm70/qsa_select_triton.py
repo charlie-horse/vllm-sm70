@@ -5,7 +5,9 @@ Blocks are ranked by score, then by lower block index; a row keeps its top
 min(visible, budget) blocks. A row of at most ROW_BLOCKS blocks takes one
 program. A wider row is cut into CHUNK-block pieces; each piece keeps its
 own top budget blocks (a superset of the row's top blocks there), and the
-pieces' picks are selected again, until one program holds them. A program
+pieces' picks are selected again, until one program holds them. A piece
+past the row's visible blocks is skipped, and so are its picks later on;
+the select reads only the scores of visible blocks. A program
 over budget finds its budget-th key by a 31-step bisection over the bits of
 the fp32 scores (all >= 0). Kept blocks are written in block order, then the
 tail tokens, then -1, then the count: the layout of qsa_torch.qsa_select_ref.
@@ -47,7 +49,8 @@ def _load_keys(
     BLOCK: tl.constexpr,
 ):
     """Keys (fp32 score bits, -1 for none) and block indices of candidates
-    [lo, lo + BLOCK) of a row: scores of visible blocks, or earlier picks."""
+    [lo, lo + BLOCK) of a row: scores of visible blocks, or earlier picks.
+    vis bounds the live candidates; nothing at or past it is read."""
     c = lo + tl.arange(0, BLOCK)
     if FIRST:
         live = c < vis
@@ -55,7 +58,7 @@ def _load_keys(
         key = tl.where(live, tl.maximum(s.to(tl.int32, bitcast=True), 0), -1)
         idx = c
     else:
-        inside = c < n
+        inside = c < tl.minimum(n, vis)
         key = tl.load(key_ptr + row * stride + c, mask=inside, other=-1)
         idx = tl.load(idx_ptr + row * stride + c, mask=inside, other=0)
     return key, idx
@@ -82,6 +85,16 @@ def _top(key, K):
 
 
 @triton.jit
+def _live(vis, chunk, K, LEVEL: tl.constexpr):
+    """Live candidates of a row at selection level LEVEL: a piece past the
+    row's live candidates keeps none, so each level holds at most
+    cdiv(live, chunk) * K."""
+    for _ in tl.static_range(LEVEL):
+        vis = tl.cdiv(vis, chunk) * K
+    return vis
+
+
+@triton.jit
 def _piece_kernel(
     scores_ptr,
     key_ptr,
@@ -94,15 +107,21 @@ def _piece_kernel(
     width,
     n_in,
     K,
-    FIRST: tl.constexpr,
+    chunk,
+    LEVEL: tl.constexpr,
     BLOCK: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     """Row program_id(0), piece program_id(1): writes the piece's top K
-    candidates in order, then key -1, to K slots of the output."""
+    candidates in order, then key -1, to K slots of the output. A piece with
+    no live candidates writes nothing: the next level does not read it."""
+    FIRST: tl.constexpr = LEVEL == 0
     row = tl.program_id(0).to(tl.int64)
     piece = tl.program_id(1)
     vis = tl.minimum(tl.load(vis_ptr + row).to(tl.int32), width)
+    vis = _live(vis, chunk, K, LEVEL)
+    if piece * BLOCK >= vis:
+        return
     key, idx = _load_keys(
         scores_ptr,
         key_ptr,
@@ -144,14 +163,17 @@ def _select_kernel(
     n_in,
     K,
     S,
+    chunk,
     R: tl.constexpr,
-    FIRST: tl.constexpr,
+    LEVEL: tl.constexpr,
     BLOCK: tl.constexpr,
     BLOCK_S: tl.constexpr,
 ):
     """Row program_id(0): keeps the top K candidates, writes S + 1 entries."""
+    FIRST: tl.constexpr = LEVEL == 0
     row = tl.program_id(0).to(tl.int64)
     vis = tl.minimum(tl.load(vis_ptr + row).to(tl.int32), width)
+    vis = _live(vis, chunk, K, LEVEL)
     pos = tl.load(pos_ptr + row).to(tl.int32)
     key, idx = _load_keys(
         scores_ptr, key_ptr, idx_ptr, row, stride_in, 0, vis, n_in, FIRST, BLOCK
@@ -183,24 +205,30 @@ def qsa_select(scores, visible_blocks, positions, token_topk, compress_ratio):
     assert scores.dtype == torch.float32 and scores.stride(-1) == 1
     chunk = max(CHUNK, triton.next_power_of_2(4 * K))
     src = (scores, scores, scores)
-    n, first, stride = width, True, scores.stride(0)
+    n, level, stride = width, 0, scores.stride(0)
     while n > max(ROW_BLOCKS, chunk):
         pieces = triton.cdiv(n, chunk)
         keys = torch.empty((T, pieces * K), dtype=torch.int32, device=dev)
         idx = torch.empty_like(keys)
         _piece_kernel[(T, pieces)](
             *src, visible_blocks, keys, idx, stride, keys.stride(0), width, n, K,
-            FIRST=first, BLOCK=chunk, BLOCK_K=triton.next_power_of_2(K), num_warps=8,
+            chunk, LEVEL=level, BLOCK=chunk, BLOCK_K=triton.next_power_of_2(K),
+            num_warps=8,
         )  # fmt: skip
-        src, n, first, stride = (scores, keys, idx), pieces * K, False, keys.stride(0)
+        src, n, stride = (scores, keys, idx), pieces * K, keys.stride(0)
+        level += 1
     S = token_topk + R - 1
     block = triton.next_power_of_2(max(n, 16))
     _select_kernel[(T,)](
         *src, visible_blocks, positions, packed, stride, packed.stride(0), width, n, K, S,
-        R=R, FIRST=first, BLOCK=block, BLOCK_S=triton.next_power_of_2(S),
+        chunk, R=R, LEVEL=level, BLOCK=block, BLOCK_S=triton.next_power_of_2(S),
         num_warps=8 if block >= 4096 else 4,
     )  # fmt: skip
     return packed
+
+
+# Reads only the scores of visible blocks (reference.qsa_index_select).
+qsa_select.reads_visible_only = True
 
 
 def register(register_kernel: Callable[[str, Callable], None]) -> list[str]:
