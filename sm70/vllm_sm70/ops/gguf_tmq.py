@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GGUF Q4_K / Q6_K routed-expert MoE decode ops on SM70 (tensor cores).
+"""GGUF Q4_K / Q6_K small-batch ops on SM70 tensor cores: routed-expert MoE
+decode and dense projections.
 
 Wrappers and fake impls over the `_sm70_C` ops in
-sm70/csrc/turbomind/ops/gguf_tmq_moe_sm70.cu. The expert weights are the
-lossless planes of vllm_sm70/quant/gguf_planes.py. One call takes at most
-MAX_TOKENS token rows. Every launch grid depends only on the tensor shapes,
+sm70/csrc/turbomind/ops/gguf_tmq_moe_sm70.cu and gguf_tmq_dense_sm70.cu.
+The weights are the lossless planes of vllm_sm70/quant/gguf_planes.py. One
+call takes at most MAX_TOKENS token rows. Every launch grid depends only on the tensor shapes,
 so the calls can be captured in a CUDA graph. Wrappers raise ValueError on
 bad arguments and RuntimeError when the op is missing.
 """
@@ -24,11 +25,20 @@ _MAX_ROUTES = 256
 _MAX_EXPERTS = 512
 _GATE_UP = "gguf_tmq_moe_gate_up_sm70_out"
 _DOWN = "gguf_tmq_moe_down_sm70_out"
+_DENSE = "gguf_tmq_dense_sm70_out"
+# Dense op: K slices per call at most, and the CTA count dense_split aims at.
+DENSE_MAX_SPLIT = 8
+DENSE_TARGET_CTAS = 160
 
 
 def has_ops() -> bool:
     """True if both MoE ops are in the loaded `_sm70_C`."""
     return has_op(_GATE_UP) and has_op(_DOWN)
+
+
+def has_dense_op() -> bool:
+    """True if the dense op is in the loaded `_sm70_C`."""
+    return has_op(_DENSE)
 
 
 def _op(name: str):
@@ -136,6 +146,52 @@ def moe_down_out(
     _op(_DOWN)(out, hidden, ids, weights, w2, gtype, ws, cnt)
 
 
+def dense_split(n: int, k: int) -> int:
+    """K slices of a dense call: enough CTAs to fill the GPU, at least four
+    128-weight groups per slice, at most DENSE_MAX_SPLIT."""
+    ctas = n // 64 if n % 64 == 0 else n // 32
+    want = -(-DENSE_TARGET_CTAS // max(ctas, 1))
+    return max(1, min(DENSE_MAX_SPLIT, k // 512, want))
+
+
+def dense_workspace(n: int, split: int, device) -> tuple[torch.Tensor, torch.Tensor]:
+    """(ws, cnt) for one dense call: slice partials and zeroed tile counters."""
+    if split == 1:
+        empty = torch.empty(0, dtype=torch.float32, device=device)
+        return empty, torch.empty(0, dtype=torch.int32, device=device)
+    ws = torch.empty(n * split * 8, dtype=torch.float32, device=device)
+    return ws, torch.zeros(n // 32, dtype=torch.int32, device=device)
+
+
+def dense_out(
+    out: torch.Tensor, x: torch.Tensor, w: torch.Tensor, gtype: int, split: int = 0
+) -> None:
+    """out[m, :n] = fp16(x[m] @ W.T) (fp32 sum) for the planes w of W [n, K].
+    out may be a column slice of a wider tensor. split 0 picks dense_split."""
+    _check(x.dtype == torch.float16 and x.dim() == 2, "x must be fp16 [M, K]")
+    m, k = x.shape
+    _check(1 <= m <= MAX_TOKENS, f"M must be in 1..{MAX_TOKENS}, got {m}")
+    _check(x.stride(1) == 1 and x.stride(0) % 8 == 0, "x rows must be contiguous")
+    _check(k > 0 and k % 256 == 0, f"K must be a multiple of 256, got {k}")
+    _check(
+        out.dtype == torch.float16 and out.dim() == 2 and out.shape[0] == m,
+        f"out must be fp16 [{m}, n]",
+    )
+    _check(out.stride(1) == 1, "out columns must be contiguous")
+    n = out.shape[1]
+    _check(n > 0 and n % 32 == 0, f"n must be a multiple of 32, got {n}")
+    _check(gtype in PLANE_TYPES, f"GGUF type must be in {sorted(PLANE_TYPES)}")
+    want = plane_bytes(gtype, n, k)
+    _check(
+        w.dtype == torch.uint8 and w.numel() == want and w.is_contiguous(),
+        f"planes must be {want} contiguous uint8, got {w.dtype} {w.numel()}",
+    )
+    split = split or dense_split(n, k)
+    _check(1 <= split <= min(DENSE_MAX_SPLIT, k // 128), f"bad split {split}")
+    ws, cnt = dense_workspace(n, split, x.device)
+    _op(_DENSE)(out, x, w, gtype, split, ws, cnt)
+
+
 if has_op(_GATE_UP):
 
     @register_fake("_sm70_C::gguf_tmq_moe_gate_up_sm70_out")
@@ -160,6 +216,21 @@ if has_op(_DOWN):
         weights: torch.Tensor,
         w2: torch.Tensor,
         gtype: int,
+        ws: torch.Tensor,
+        cnt: torch.Tensor,
+    ) -> None:
+        return None
+
+
+if has_op(_DENSE):
+
+    @register_fake("_sm70_C::gguf_tmq_dense_sm70_out")
+    def _gguf_tmq_dense_sm70_out_fake(
+        out: torch.Tensor,
+        x: torch.Tensor,
+        w: torch.Tensor,
+        gtype: int,
+        split: int,
         ws: torch.Tensor,
         cnt: torch.Tensor,
     ) -> None:

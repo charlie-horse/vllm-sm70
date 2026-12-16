@@ -571,6 +571,13 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # tensor-core kernels of ops/gguf_tmq.py in batches of up to 32 rows
         # (models/qwen4_gguf/moe_tmq.py). Read at load.
         "VLLM_SM70_QWEN4_GGUF_TMQ": kill_switch("VLLM_SM70_QWEN4_GGUF_TMQ"),
+        # "0": GGUF linear layers keep the plugin's raw bytes and its kernels
+        # for every batch, instead of being repacked into planes for the
+        # tensor-core dense op of ops/gguf_tmq.py in batches of up to 32
+        # rows (models/qwen4_gguf/dense_tmq.py). Read at load.
+        "VLLM_SM70_QWEN4_GGUF_TMQ_DENSE": kill_switch(
+            "VLLM_SM70_QWEN4_GGUF_TMQ_DENSE"
+        ),
         # "0": the GGUF n-gram table stays memory-mapped and its rows are
         # gathered on the CPU, which blocks CUDA graphs. Otherwise it is
         # copied once into pinned shared host memory and read by the GPU

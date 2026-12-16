@@ -8,6 +8,7 @@
 // (Q4_K: one fp16 fma q * s + m; Q6_K: one fp16 multiply (q - 32) * s) and
 // feed mma with FP32 accumulation. The per-step coefficients s and m are
 // built from the raw GGUF block scale bytes.
+#include <c10/util/Exception.h>
 #include <cuda_fp16.h>
 
 #include <cstdint>
@@ -16,8 +17,8 @@ namespace gguf_tmq {
 
 enum Fmt { Q4K = 0, Q6K = 2 };
 
-// One projection of one expert. G = K / 128 groups of 4 steps; a 256-weight
-// GGUF block is 2 groups.
+// One projection (of one expert, or a dense weight). G = K / 128 groups of 4
+// steps; a 256-weight GGUF block is 2 groups.
 struct Seg {
   const uint4* codes;       // [T, 4G, 32 lanes] uint4: 4-bit codes
   const uint4* high;        // Q6_K: [T, G, 2, 32] uint4: high 2 bits
@@ -25,6 +26,45 @@ struct Seg {
   const unsigned short* d;  // Q6_K: [T, G/2, 32] fp16 super-scale
   int n;
 };
+
+// Byte offsets of the planes inside one projection's run.
+struct PlaneOff {
+  int64_t high, scale, d, bytes;
+};
+
+inline PlaneOff plane_offsets(int fmt, int64_t n, int64_t k) {
+  const int64_t codes = n * k / 2, nb = k / 256;
+  if (fmt == Q4K) return {0, codes, 0, codes + 16 * n * nb};
+  const int64_t scale = codes + n * k / 4, d = scale + 16 * n * nb;
+  return {codes, scale, d, d + 2 * n * nb};
+}
+
+__device__ __forceinline__ Seg make_seg(const uint8_t* base,
+                                        const PlaneOff& off, int n) {
+  Seg s{};
+  s.codes = reinterpret_cast<const uint4*>(base);
+  s.high = reinterpret_cast<const uint4*>(base + off.high);
+  s.scale = reinterpret_cast<const uint4*>(base + off.scale);
+  s.d = reinterpret_cast<const unsigned short*>(base + off.d);
+  s.n = n;
+  return s;
+}
+
+// Where accumulator value v (lane * 8 + i, of one warp's 8 x 32 tile) lands:
+// activation row `token` and weight row `row` (0..31) of the tile.
+__device__ __forceinline__ void acc_slot(int v, int& token, int& row) {
+  const int lv = v >> 3, i = v & 7;
+  token = (i & 2) | ((lv & 16) ? 4 : 0) | (lv & 1);
+  row = ((lv >> 2) & 3) * 8 +
+        ((i & 1) | (((lv >> 1) & 1) << 1) | ((i >> 2) << 2));
+}
+
+inline int fmt_of(int64_t gtype) {
+  TORCH_CHECK(gtype == 12 || gtype == 14,
+              "gguf_tmq: GGUF type must be 12 (Q4_K) or 14 (Q6_K), got ",
+              gtype);
+  return gtype == 12 ? Q4K : Q6K;
+}
 
 __device__ __forceinline__ void mma(float (&d)[8], uint32_t a0, uint32_t a1,
                                     uint32_t b0, uint32_t b1) {
@@ -154,20 +194,22 @@ __device__ __forceinline__ void decode(const Ld<FMT>& L, int st, int hb,
   }
 }
 
-// One 32-row tile over all K for up to 8 activation rows: warp (kslot, pid)
-// takes groups kslot, kslot + KW, ...; the TN warps of a kslot share the
-// activations, double buffered in shared memory (xs: KW * 256 uint4). Row i
-// of the mma is activation row rmap[i] (i < M), zero otherwise.
+// One 32-row tile over groups [g0, g1) of K (G groups in all) for up to 8
+// activation rows: warp (kslot, pid) takes groups g0 + kslot, g0 + kslot +
+// KW, ...; the TN warps of a kslot share the activations, double buffered in
+// shared memory (xs: KW * 256 uint4). Row i of the mma is activation row
+// rmap[i] (i < M), zero otherwise.
 template <int FMT, int KW, int TN>
 __device__ __forceinline__ void body6(const Seg& sg, int t, int kslot, int pid,
-                                      int G, const half* __restrict__ x,
-                                      int ldx, int M, uint4* xs,
-                                      float (&acc)[8], const int* rmap) {
+                                      int g0, int g1, int G,
+                                      const half* __restrict__ x, int ldx,
+                                      int M, uint4* xs, float (&acc)[8],
+                                      const int* rmap) {
   constexpr int PARTS = 4 / TN;
   const int lane = threadIdx.x % 32;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   Ld<FMT> A;
-  int g = kslot;
+  int g = g0 + kslot;
   uint4* slot = xs + kslot * 256;
   uint4 X[PARTS];
   auto xload = [&](int gg) {
@@ -192,19 +234,19 @@ __device__ __forceinline__ void body6(const Seg& sg, int t, int kslot, int pid,
     else
       __syncwarp();
   };
-  if (g < G) {
+  if (g < g1) {
     load<FMT>(A, sg, t, g, G, lane);
     xload(g);
   }
   __syncthreads();
-  if (g >= G) return;
+  if (g >= g1) return;
   xstore(0);
   xsync();
   int cur = 0;
   while (true) {
     Ld<FMT> B;
     const int gn = g + KW;
-    const bool more = gn < G;
+    const bool more = gn < g1;
     if (more) {
       load<FMT>(B, sg, t, gn, G, lane);
       xload(gn);
