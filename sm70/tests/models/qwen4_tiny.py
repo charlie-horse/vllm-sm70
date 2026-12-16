@@ -130,19 +130,11 @@ def check_params() -> None:
     assert not bf16, bf16
     hc = [p.dtype for n, p in model.named_parameters() if "hyper_connection" in n]
     assert hc and set(hc) == {torch.float16}
+    # The swaps are undone after the build.
     from vllm.models.qwen4_exp.nvidia import model as up_model
-    from vllm.models.qwen4_exp.nvidia import mtp as up_mtp
-    from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
     from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAAttention
 
-    from vllm_sm70.models.qwen4_sm70.hc_layer import Qwen4Sm70GatedResidual
-
-    mixers = [m for m in model.modules() if isinstance(m, GatedResidual)]
-    assert mixers and {type(m) for m in mixers} == {Qwen4Sm70GatedResidual}
-    # The swaps are undone after the build.
     assert up_model.Qwen4ExpQSAAttention is Qwen4ExpQSAAttention
-    assert up_model.GatedResidual is GatedResidual
-    assert up_mtp.GatedResidual is GatedResidual
 
 
 def check_gguf_table() -> None:
@@ -517,14 +509,6 @@ def check_mtp_load_and_step() -> None:
     assert up_mtp.HyperConnectionConfig is hc_config  # swaps undone
     assert up_model.Qwen4ExpQSAAttention is not Qwen4Sm70QSAAttention
     assert isinstance(draft.model.layers[0].self_attn, Qwen4Sm70QSAAttention)
-    from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
-
-    from vllm_sm70.models.qwen4_sm70.hc_layer import Qwen4Sm70GatedResidual
-
-    mixers = [m for m in draft.modules() if isinstance(m, GatedResidual)]
-    assert type(draft.model.hyper_connection_mixer) is Qwen4Sm70GatedResidual
-    assert {type(m) for m in mixers} == {Qwen4Sm70GatedResidual}, mixers
-    assert up_mtp.GatedResidual is GatedResidual  # swaps undone
     dtypes = {p.dtype for p in draft.parameters()}
     assert dtypes == {torch.float16}, dtypes
 

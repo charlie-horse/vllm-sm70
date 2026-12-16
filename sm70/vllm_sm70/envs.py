@@ -598,11 +598,6 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # cache instead of the packed NVFP4 rows of
         # models/qwen4_sm70/kv_nvfp4.py. Read once per layer build.
         "VLLM_SM70_QWEN4_KV_NVFP4": kill_switch("VLLM_SM70_QWEN4_KV_NVFP4"),
-        # "0": the hyper-connection down and up projections of up to MAX_M
-        # tokens run as upstream's linear modules and HC kernels instead of
-        # the Triton kernels of models/qwen4_sm70/hc_triton.py
-        # (models/qwen4_sm70/hc_layer.py). Read per call.
-        "VLLM_SM70_QWEN4_HC_FUSED": kill_switch("VLLM_SM70_QWEN4_HC_FUSED"),
     },
     # Flint top-k candidate sampler.
     "sampler": {

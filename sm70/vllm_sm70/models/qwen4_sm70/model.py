@@ -4,9 +4,8 @@
 Upstream's ``Qwen4ExpForConditionalGeneration`` (UP models/qwen4_exp/nvidia/
 model.py:937) built with swaps: QSA layers are ``Qwen4Sm70QSAAttention``
 (qsa_layer.py), hyper-connection weights take the model dtype instead of
-bf16 (UP model.py:267, 457), hyper-connection mixers, also the MTP
-draft's, are ``Qwen4Sm70GatedResidual`` (hc_layer.py), and the MoE shared
-expert is moe_glue.py's ``Qwen4Sm70SharedMLP``. From a GGUF checkpoint the
+bf16 (UP model.py:267, 457), and the MoE shared expert is moe_glue.py's
+``Qwen4Sm70SharedMLP``. From a GGUF checkpoint the
 n-gram table is swapped for ngram_table.py's memory-mapped Q5_1 table. Each
 swap replaces a name in an upstream module only while this class is built.
 Speculative decoding takes only method "mtp" (mtp.py). The model is never
@@ -24,10 +23,8 @@ import torch
 from vllm.config import VllmConfig
 from vllm.model_executor.models import qwen3_next as up_qwen3_next
 from vllm.models.qwen4_exp.nvidia import model as up_model
-from vllm.models.qwen4_exp.nvidia import mtp as up_mtp
 from vllm.models.qwen4_exp.nvidia import ngram_embedding as up_ngram
 
-from .hc_layer import Qwen4Sm70GatedResidual
 from .ngram_table import Qwen4Sm70NGramTable, attach_ngram_tables
 from .qsa_layer import Qwen4Sm70QSAAttention
 
@@ -60,8 +57,6 @@ def _sm70_build(dtype: torch.dtype, gguf: bool, extra: tuple = ()) -> Iterator[N
     swaps = [
         (up_model, "Qwen4ExpQSAAttention", Qwen4Sm70QSAAttention),
         (up_model, "HyperConnectionConfig", hc_config_in(dtype)),
-        (up_model, "GatedResidual", Qwen4Sm70GatedResidual),
-        (up_mtp, "GatedResidual", Qwen4Sm70GatedResidual),
         *extra,
     ]
     from vllm_sm70 import envs
