@@ -574,6 +574,96 @@ def check_mtp_load_and_step() -> None:
     torch.testing.assert_close(seen["hidden_states"], want_h)
 
 
+def _dflash_spec(path: pathlib.Path) -> dict:
+    """A DFlash2 speculative config whose draft (the Qwen4 DFlash2 config at
+    the tiny size) reads target layer 0, which vLLM takes as layer 1."""
+    cfg = json.loads((DATA / "dflash2_config.json").read_text())
+    cfg.update(
+        hidden_size=64, num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+        intermediate_size=128, num_hidden_layers=1, vocab_size=256,
+        draft_vocab_size=256, layer_types=["sliding_attention"],
+        max_position_embeddings=4096,
+    )  # fmt: skip
+    cfg["dflash_config"].update(target_layer_ids=[0], mask_token_id=255)
+    draft = path / "tiny-dflash2"
+    draft.mkdir()
+    (draft / "config.json").write_text(json.dumps(cfg))
+    return {
+        "method": "dflash", "model": str(draft), "num_speculative_tokens": 7,
+        "kv_cache_dtype": "auto",
+    }  # fmt: skip
+
+
+def check_dflash_taps() -> None:
+    """With method dflash the target takes upstream's aux layers from the
+    draft config and its forward returns (hidden, [attention input of each
+    aux layer]), copies made as the attention sublayer is called."""
+    from vllm.model_executor.models.interfaces import supports_eagle3
+    from vllm.models.qwen4_exp.nvidia import model as up_model
+    from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+        get_eagle3_aux_layers_from_config,
+        set_eagle3_aux_hidden_state_layers,
+    )
+
+    spec_cfg = _dflash_spec(pathlib.Path(tempfile.mkdtemp()))
+    config, model = build(torch.float16, speculative_config=spec_cfg)
+    spec = config.speculative_config
+    assert spec.method == "dflash" and spec.uses_aux_hidden_states
+    assert spec.draft_model_config.architectures == ["DFlash2DraftModel"]
+    assert get_eagle3_aux_layers_from_config(spec) == (1,)
+    assert supports_eagle3(model)
+    from vllm_sm70.models.qwen4_sm70.dflash import attention_sublayer
+
+    layers = model.language_model.model.layers
+
+    def stub(self, hidden_states, **kwargs):
+        hidden_states.add_(1)  # the copy must not see later in-place writes
+        return hidden_states
+
+    for layer in layers:
+        sub = attention_sublayer(layer)
+        sub.forward = stub.__get__(sub)
+    final = torch.zeros(3, 64)
+    inputs = [torch.full((3, 64), 10.0 + i) for i in range(len(layers))]
+
+    def up_forward(self, *args, **kwargs):
+        for layer, x in zip(layers, inputs):
+            attention_sublayer(layer)(hidden_states=x, positions=None)
+        return final
+
+    up_model.Qwen4ExpForConditionalGeneration.forward = up_forward
+    assert model(None, torch.arange(3)) is final  # no aux layers yet
+    set_eagle3_aux_hidden_state_layers(model, spec)
+    assert model.aux_taps.layer_ids == (1,)
+    inputs = [torch.full((3, 64), 10.0 + i) for i in range(len(layers))]
+    hidden, aux = model(None, torch.arange(3))
+    assert hidden is final and len(aux) == 1
+    torch.testing.assert_close(aux[0], torch.full((3, 64), 11.0))
+    model.set_aux_hidden_state_layers((0, 1, 1))
+    inputs = [torch.full((3, 64), 10.0 + i) for i in range(len(layers))]
+    _, aux = model(None, torch.arange(3))
+    assert [float(a[0, 0]) for a in aux] == [10.0, 11.0]
+    try:
+        model.set_aux_hidden_state_layers((2,))
+    except ValueError as e:
+        assert "outside" in str(e), e
+    else:
+        raise AssertionError("an aux layer past the last layer was accepted")
+
+
+def check_dflash_switch_off() -> None:
+    """VLLM_SM70_QWEN4_DFLASH=0 (set by the caller): the target refuses dflash."""
+    try:
+        build(
+            torch.float16,
+            speculative_config=_dflash_spec(pathlib.Path(tempfile.mkdtemp())),
+        )
+    except NotImplementedError as e:
+        assert "VLLM_SM70_QWEN4_DFLASH=0" in str(e), e
+    else:
+        raise AssertionError("dflash was not refused")
+
+
 if __name__ == "__main__":
     {
         "params": check_params,
@@ -585,5 +675,7 @@ if __name__ == "__main__":
         "mtp_gguf_paths": check_mtp_gguf_paths,
         "mtp_gguf_separate_file": check_mtp_gguf_separate_file,
         "mtp_load_and_step": check_mtp_load_and_step,
+        "dflash_taps": check_dflash_taps,
+        "dflash_switch_off": check_dflash_switch_off,
     }[sys.argv[1]](*sys.argv[2:])
     print("OK")

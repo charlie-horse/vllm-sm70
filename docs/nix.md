@@ -61,6 +61,22 @@ releases keep it in a separate `mtp-*.gguf` file instead of the model file.
   weights from that file.
 - Without `model`, the draft reads its layer from the model's own GGUF file.
 
+### Qwen4 DFlash2 draft
+
+A **DFlash2 draft** is a separate small model that guesses up to 7 tokens
+at once from the main model's inner states, which the main model then
+checks in one step. It replaces MTP; only one draft runs at a time.
+
+- Download the safetensors draft (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`)
+  to a folder whose name contains `dflash`.
+- Speculative config:
+  `''{"method":"dflash","model":"<draft dir>","num_speculative_tokens":7,"kv_cache_dtype":"auto"}''`.
+  `kv_cache_dtype` `auto` keeps the draft's cache in fp16 when the main
+  model uses `--kv-cache-dtype nvfp4`.
+- The draft reads the attention input of the layer after each one its
+  config lists (`sm70/vllm_sm70/models/qwen4_sm70/dflash.py`).
+- Refuse it without changing `args`: set `VLLM_SM70_QWEN4_DFLASH=0`.
+
 ## Qwen4 NVFP4 KV cache
 
 The **KV cache** holds each past token's attention keys and values. For

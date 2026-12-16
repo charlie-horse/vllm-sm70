@@ -5,7 +5,8 @@ qsa_layer.py, mtp.py) on a tiny config, CPU only.
 Each check runs qwen4_tiny.py in its own process: the registered class
 builds at fp16 with no bf16 weights, the QSA layer's paged prefill and
 decode steps match a dense oracle (torch reference ops), and the MTP draft
-builds, loads and runs a step.
+builds, loads and runs a step, and the DFlash taps return the
+attention input of the chosen layers.
 """
 
 import os
@@ -91,6 +92,30 @@ def test_mtp_draft_loads_its_layer_and_runs_a_step():
 
 def test_mtp_switch_off_refuses_speculative_decoding():
     _run("mtp_switch_off", env={"VLLM_SM70_QWEN4_MTP": "0"})
+
+
+def test_dflash_target_returns_the_attention_input_of_each_aux_layer():
+    _run("dflash_taps")
+
+
+def test_dflash_switch_off_refuses_dflash():
+    _run("dflash_switch_off", env={"VLLM_SM70_QWEN4_DFLASH": "0"})
+
+
+def test_dflash_draft_of_qwen4_reads_layers_after_its_target_ids():
+    """The Qwen4 DFlash2 draft's target_layer_ids reach the target as the
+    next layer's ids (vLLM's convention; dflash.py taps that layer's input)."""
+    import json
+    from types import SimpleNamespace
+
+    from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+        get_eagle3_aux_layers_from_config,
+    )
+
+    data = SCRIPT.parent / "data" / "qwen4_35b_a3b" / "dflash2_config.json"
+    hf = SimpleNamespace(**json.loads(data.read_text()))
+    spec = SimpleNamespace(draft_model_config=SimpleNamespace(hf_config=hf))
+    assert get_eagle3_aux_layers_from_config(spec) == (20, 24, 28, 32, 36)
 
 
 @pytest.mark.parametrize(
