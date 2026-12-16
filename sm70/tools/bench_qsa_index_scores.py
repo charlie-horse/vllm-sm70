@@ -86,7 +86,9 @@ def make_batch(users: int, context: int, seed: int = 0):
 
 
 def _load(path):
-    spec = importlib.util.spec_from_file_location("qsa_triton_baseline", path)
+    """Another qsa_triton.py, imported inside the plugin's package."""
+    name = "vllm_sm70.models.qwen4_sm70.qsa_triton_baseline"
+    spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
