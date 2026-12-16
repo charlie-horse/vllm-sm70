@@ -5,7 +5,7 @@ torch references (qsa_torch.py) on the same GPU.
 - the small cases of test_qwen4_qsa_cpu.py (_qwen4_qsa.py);
 - Qwen4 sizes: 16 query and 2 KV heads of dim 256, 4 indexer heads of dim
   128, budget 2048 tokens in blocks of 4; a prefill chunk past the budget
-  and a decode batch with contexts up to 24K tokens;
+  and decode batches (1 or 2 rows per request) with contexts up to 24K tokens;
 - scores within 1e-4 relative, selections that differ only among blocks
   of equal score, attention within 2e-3 of the reference;
 - select and attention captured in a CUDA graph and replayed on new inputs.
@@ -30,6 +30,7 @@ pytestmark = pytest.mark.gpu
 QWEN4_BATCHES = {
     "prefill-chunk": [(6000, 256)],
     "decode": [(24000, 1), (9000, 1), (2100, 1), (300, 1), (16384, 1), (5, 1)],
+    "mtp-decode": [(24000, 2), (9000, 2), (300, 2), (16384, 2)],
     "mixed": [(4100, 64), (12000, 1), (40, 40)],
 }
 

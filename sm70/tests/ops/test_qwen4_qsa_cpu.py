@@ -266,6 +266,19 @@ def test_split_count_bounds():
         assert s & (s - 1) == 0 and 1 <= s <= tri.MAX_SPLITS
 
 
+@pytest.mark.parametrize(("env", "tiled"), [(None, True), ("1", True), ("0", False)])
+def test_score_tile_honours_switch(monkeypatch, env, tiled):
+    tri = _tri()
+    if env is None:
+        monkeypatch.delenv(tri.SCORE_TILE_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(tri.SCORE_TILE_SWITCH, env)
+    legacy = (tri.SCORE_ROWS, tri.SCORE_BLOCKS, 4)
+    most, tile = tri.SCORE_TILES[0]
+    assert tri.score_tile(most) == (tile if tiled else legacy)
+    assert tri.score_tile(tri.SCORE_TILES[-1][0] + 1) == legacy
+
+
 # --- Triton kernels, interpreted ------------------------------------------------
 
 
@@ -309,6 +322,20 @@ def test_interp_index_scores_wide_table(batch):
     ref = _ref().qsa_index_scores_ref
     want = ref(c.iq, c.pooled, c.table, c.token_to_req, c.visible, width)
     got = _tri().qsa_index_scores(c.iq, c.pooled, c.table, c.token_to_req, c.visible, width)
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+
+@interpreted
+@BATCHES
+@pytest.mark.parametrize("tile", [(1, 16, 4), (2, 64, 4), (4, 32, 8), (16, 32, 4)])
+def test_interp_index_scores_tiles(batch, tile):
+    """Every tile gives the reference scores, with rows of several requests
+    in one program and tiles that end past the last row."""
+    c = _case(batch)
+    width = c.width + 70
+    want = _ref().qsa_index_scores_ref(c.iq, c.pooled, c.table, c.token_to_req, c.visible, width)
+    args = (c.iq, c.pooled, c.table, c.token_to_req, c.visible, width)
+    got = _tri().qsa_index_scores(*args, tile=tile)
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
 
 
@@ -391,8 +418,13 @@ def test_kernels_compile_for_sm70(splits):
         **dict.fromkeys(("stride_g0", "stride_g1", "stride_o0", "stride_o1"), "i32"),
         "D": 256, "SPLITS": 8,
     }  # fmt: skip
+    tiles = {(tri.SCORE_ROWS, tri.SCORE_BLOCKS, 4)} | {t for _, t in tri.SCORE_TILES}
+    for rows, blocks, warps in sorted(tiles):
+        tile = {"BLOCK_T": rows, "BLOCK_B": blocks}
+        ptx = aot.compile_ptx(tri._index_scores_kernel, {**scores, **tile}, num_warps=warps)
+        assert ".target sm_70" in ptx
+        assert aot.banned_in(ptx) == []
     for kernel, args, warps in (
-        (tri._index_scores_kernel, scores, 4),
         (tri._sparse_attention_kernel, attn, 8),
         (tri._merge_kernel, merge, 4),
     ):

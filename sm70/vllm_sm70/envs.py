@@ -534,6 +534,12 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # models/qwen4_sm70/qsa_select_triton.py. Read once, on the first
         # CUDA call.
         "VLLM_SM70_QWEN4_QSA_SELECT": kill_switch("VLLM_SM70_QWEN4_QSA_SELECT"),
+        # "0": the QSA score kernel runs 16-row, 32-block programs at every
+        # batch size instead of the per-size tiles of
+        # models/qwen4_sm70/qsa_triton.py (SCORE_TILES). Read per call.
+        "VLLM_SM70_QWEN4_QSA_SCORE_TILE": kill_switch(
+            "VLLM_SM70_QWEN4_QSA_SCORE_TILE"
+        ),
         # "0": the QSA indexer scores every pooled block of the block table
         # (max-model-len wide) in every batch, not only the pages of the
         # batch's longest request (models/qwen4_sm70/qsa_layer.py). Read per

@@ -26,21 +26,27 @@ from .kv_nvfp4_triton import load_fp4, qsa_kv_gather_nvfp4
 __all__ = [
     "ATTN_SWITCH",
     "INDEXER_SWITCH",
+    "SCORE_TILE_SWITCH",
     "qsa_index_scores",
     "qsa_kv_gather_nvfp4",
     "qsa_select",
     "qsa_sparse_attention",
     "qsa_sparse_attention_nvfp4",
     "register",
+    "score_tile",
     "split_count",
 ]
 
 INDEXER_SWITCH = "VLLM_SM70_QWEN4_QSA_INDEXER"
 ATTN_SWITCH = "VLLM_SM70_QWEN4_QSA_ATTN"
 
+SCORE_TILE_SWITCH = "VLLM_SM70_QWEN4_QSA_SCORE_TILE"
+
 # Score kernel tile: rows per program, pooled blocks per program.
 SCORE_ROWS = 16
 SCORE_BLOCKS = 32
+# (most rows, (rows, blocks, warps)): the first entry whose bound T meets.
+SCORE_TILES = ((64, (2, 64, 4)),)
 # Attention: keys per step; fewest keys per split-KV chunk; most chunks.
 ATTN_KEYS = 16
 MIN_SPLIT_KEYS = 128
@@ -50,6 +56,25 @@ _PROGRAMS_PER_SM = 4
 
 
 # --- qsa_index_scores -----------------------------------------------------------
+
+
+@triton.jit
+def _block_keys(cache_ptr, table_ptr, req, b, live, dk, stride_cp, stride_cs, stride_bt, page_size):
+    """fp16 keys [BLOCK_B, DI] of blocks b of request req; 0 where not live."""
+    page = tl.load(table_ptr + req.to(tl.int64) * stride_bt + b // page_size, mask=live, other=0)
+    keys = cache_ptr + page.to(tl.int64) * stride_cp + (b % page_size) * stride_cs
+    return tl.load(keys[:, None] + dk[None, :], mask=live[:, None], other=0.0)
+
+
+@triton.jit
+def _block_scores(k, q_ptr, row, stride_q0, stride_q1, d, HI: tl.constexpr):
+    """Sum over heads of relu(q_h . k) for every key row of k, in fp32."""
+    kf = k.to(tl.float32)
+    acc = tl.zeros([k.shape[0]], dtype=tl.float32)
+    for h in tl.static_range(HI):
+        qh = tl.load(q_ptr + row.to(tl.int64) * stride_q0 + h * stride_q1 + d)
+        acc += tl.maximum(tl.sum(kf * qh.to(tl.float32)[None, :], axis=1), 0.0)
+    return acc
 
 
 @triton.jit
@@ -100,35 +125,47 @@ def _index_scores_kernel(
     reqs = tl.load(req_ptr + rows, mask=rows < T, other=-1)
     req0 = tl.load(req_ptr + row0)
     vis0 = tl.max(tl.where(reqs == req0, viss, 0), axis=0)
-    k_mask = b < vis0
-    page = tl.load(table_ptr + req0.to(tl.int64) * stride_bt + b // page_size, mask=k_mask, other=0)
-    keys = cache_ptr + page.to(tl.int64) * stride_cp + (b % page_size) * stride_cs
-    k0 = tl.load(keys[:, None] + dk[None, :], mask=k_mask[:, None], other=0.0).to(tl.float32)
+    k0 = _block_keys(
+        cache_ptr, table_ptr, req0, b, b < vis0, dk, stride_cp, stride_cs, stride_bt, page_size
+    )
     for i in range(BLOCK_T):
         row = row0 + i
         if row < T:
             req = tl.load(req_ptr + row)
             vis = tl.load(vis_ptr + row)
-            own = b < tl.where(req != req0, vis, 0)
-            page = tl.load(table_ptr + req.to(tl.int64) * stride_bt + b // page_size, mask=own, other=0)
-            keys = cache_ptr + page.to(tl.int64) * stride_cp + (b % page_size) * stride_cs
-            k = tl.load(keys[:, None] + dk[None, :], mask=own[:, None], other=0.0).to(tl.float32)
-            k = tl.where(own[:, None], k, k0)
-            acc = tl.zeros([BLOCK_B], dtype=tl.float32)
-            for h in tl.static_range(HI):
-                qh = tl.load(q_ptr + row.to(tl.int64) * stride_q0 + h * stride_q1 + d)
-                acc += tl.maximum(tl.sum(k * qh.to(tl.float32)[None, :], axis=1), 0.0)
+            if req == req0:
+                acc = _block_scores(k0, q_ptr, row, stride_q0, stride_q1, d, HI)
+            else:
+                k = _block_keys(
+                    cache_ptr, table_ptr, req, b, b < vis, dk, stride_cp, stride_cs,
+                    stride_bt, page_size,
+                )  # fmt: skip
+                acc = _block_scores(k, q_ptr, row, stride_q0, stride_q1, d, HI)
             acc = tl.where(b < vis, acc, float("-inf"))
             tl.store(out_ptr + row.to(tl.int64) * stride_o0 + b, acc, mask=b < width)
 
 
+def score_tile(T: int) -> tuple[int, int, int]:
+    """(rows, blocks, warps) of a score program for T query rows. Kill
+    switch VLLM_SM70_QWEN4_QSA_SCORE_TILE=0 keeps (SCORE_ROWS, SCORE_BLOCKS,
+    4) for every T."""
+    if not envs.environment_variables()[SCORE_TILE_SWITCH]():
+        return SCORE_ROWS, SCORE_BLOCKS, 4
+    for most, tile in SCORE_TILES:
+        if T <= most:
+            return tile
+    return SCORE_ROWS, SCORE_BLOCKS, 4
+
+
 def qsa_index_scores(
-    q, pooled_k_cache, block_table, token_to_req, visible_blocks, width, fill_empty=True
-):
+    q, pooled_k_cache, block_table, token_to_req, visible_blocks, width, fill_empty=True,
+    tile=None,
+):  # fmt: skip
     """Triton form of qsa_torch.qsa_index_scores_ref. pooled_k_cache is
     [pages, blocks, DI] or [pages, blocks, P, DI / P]. With fill_empty
     False, tiles past every row's visible blocks stay unwritten: only for a
-    select that reads visible blocks alone."""
+    select that reads visible blocks alone. tile (rows, blocks, warps)
+    overrides score_tile(T)."""
     T, HI, DI = q.shape
     scores = torch.empty((T, width), dtype=torch.float32, device=q.device)
     if T == 0 or width == 0:
@@ -137,14 +174,15 @@ def qsa_index_scores(
     cache = pooled_k_cache
     assert cache.stride(-1) == 1 and DI == triton.next_power_of_2(DI)
     split = cache.dim() == 4
-    grid = (triton.cdiv(T, SCORE_ROWS), triton.cdiv(width, SCORE_BLOCKS))
+    rows, blocks, warps = tile or score_tile(T)
+    grid = (triton.cdiv(T, rows), triton.cdiv(width, blocks))
     _index_scores_kernel[grid](
         q, cache, block_table, token_to_req, visible_blocks, scores,
         q.stride(0), q.stride(1), cache.stride(0), cache.stride(1),
         cache.stride(2) if split else 0, block_table.stride(0), scores.stride(0),
         T, width, cache.shape[1],
         HI=HI, DI=DI, DQ=cache.shape[-1] if split else DI,
-        BLOCK_T=SCORE_ROWS, BLOCK_B=SCORE_BLOCKS, FILL_EMPTY=fill_empty,
+        BLOCK_T=rows, BLOCK_B=blocks, FILL_EMPTY=fill_empty, num_warps=warps,
     )  # fmt: skip
     return scores
 
