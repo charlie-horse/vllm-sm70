@@ -51,6 +51,7 @@ def build(
     model_weights: str = "",
     kv_cache_dtype: str = "auto",
     indexer_kv_dtype: str = "auto",
+    config_format: str = "auto",
 ):
     """(vllm_config, model) for the tiny config, on CPU, TP 1. With a
     `tokenizer` folder the vision tower is built too."""
@@ -93,6 +94,7 @@ def build(
         speculative_config=speculative_config, model_weights=model_weights,
         kv_cache_dtype=kv_cache_dtype,
         attention_config={"indexer_kv_dtype": indexer_kv_dtype},
+        config_format=config_format,
     ).create_engine_config()  # fmt: skip
     cls, _ = ModelRegistry.resolve_model_cls(
         config.model_config.architectures, config.model_config
@@ -651,6 +653,19 @@ def check_dflash_taps() -> None:
         raise AssertionError("an aux layer past the last layer was accepted")
 
 
+def check_dflash_gguf_target() -> None:
+    """With the GGUF plugin's config format on the target (as for a GGUF
+    file), the draft still reads its own config.json and architecture."""
+    from vllm.plugins import load_general_plugins
+
+    load_general_plugins()  # the caller sets VLLM_PLUGINS=sm70,gguf
+    spec_cfg = _dflash_spec(pathlib.Path(tempfile.mkdtemp()))
+    config, _ = build(torch.float16, speculative_config=spec_cfg, config_format="gguf")
+    assert config.model_config.config_format == "gguf"
+    draft = config.speculative_config.draft_model_config
+    assert draft.architectures == ["DFlash2DraftModel"], draft.architectures
+
+
 def check_dflash_switch_off() -> None:
     """VLLM_SM70_QWEN4_DFLASH=0 (set by the caller): the target refuses dflash."""
     try:
@@ -676,6 +691,7 @@ if __name__ == "__main__":
         "mtp_gguf_separate_file": check_mtp_gguf_separate_file,
         "mtp_load_and_step": check_mtp_load_and_step,
         "dflash_taps": check_dflash_taps,
+        "dflash_gguf_target": check_dflash_gguf_target,
         "dflash_switch_off": check_dflash_switch_off,
     }[sys.argv[1]](*sys.argv[2:])
     print("OK")

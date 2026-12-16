@@ -587,8 +587,9 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # Read once at plugin load and per model build.
         "VLLM_SM70_QWEN4_MTP": kill_switch("VLLM_SM70_QWEN4_MTP"),
         # "0": Qwen4 refuses speculative method "dflash". Otherwise a DFlash
-        # draft reads the target's attention inputs at its layers
-        # (models/qwen4_sm70/dflash.py). Read per model build.
+        # draft reads the target's attention inputs at its layers, and its
+        # own config.json next to a GGUF target (models/qwen4_sm70/dflash.py).
+        # Read once at plugin load and per model build.
         "VLLM_SM70_QWEN4_DFLASH": kill_switch("VLLM_SM70_QWEN4_DFLASH"),
         # "0": with --kv-cache-dtype nvfp4 the QSA layers keep their fp16
         # cache instead of the packed NVFP4 rows of

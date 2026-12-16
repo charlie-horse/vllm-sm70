@@ -9,6 +9,9 @@ same tap as SGLang's Qwen4 model. vLLM passes ids in its own "+1" form (target_l
 layers 20, 24), so layer L is read directly.
 
 ``with_dflash`` lets upstream's Qwen4Exp config hook pass method "dflash".
+``register`` makes a DFlash draft of a GGUF Qwen4 target read its own
+config.json: vLLM gives the draft the target's config format, and the GGUF
+plugin's format renames the draft's architecture.
 ``AuxTaps`` hooks the attention sublayer of each listed layer and clones its
 input into the list of the running forward. The hooks run inside CUDA graph
 capture, so a replay rewrites the same tensors.
@@ -21,7 +24,45 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
-__all__ = ["AuxTaps", "attention_sublayer", "with_dflash"]
+__all__ = ["AuxTaps", "attention_sublayer", "register", "with_dflash"]
+
+QWEN4_TYPES = ("qwen4_moe", "qwen4_moe_text")
+
+
+def own_config_format(configure):
+    """`configure` (a speculator config's classmethod body), run with the
+    target's config format "auto" while it builds the draft config, when
+    the target is a Qwen4 GGUF model and the draft is not a GGUF file."""
+
+    def wrapped(cls, spec) -> None:
+        target = spec.target_model_config
+        text = getattr(target, "hf_text_config", None)
+        switch = (
+            getattr(target, "config_format", None) == "gguf"
+            and getattr(text, "model_type", None) in QWEN4_TYPES
+            and isinstance(spec.model, str)
+            and not spec.model.endswith(".gguf")
+        )
+        if not switch:
+            return configure(cls, spec)
+        target.config_format = "auto"
+        try:
+            return configure(cls, spec)
+        finally:
+            target.config_format = "gguf"
+
+    wrapped._sm70_own_config_format = True
+    return wrapped
+
+
+def register() -> None:
+    """Wrap the "dflash" speculator config's ``configure`` with
+    ``own_config_format``. Idempotent."""
+    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+
+    configure = DFlashSpeculatorConfig.configure.__func__
+    if not getattr(configure, "_sm70_own_config_format", False):
+        DFlashSpeculatorConfig.configure = classmethod(own_config_format(configure))
 
 
 def with_dflash(hook: type) -> type:

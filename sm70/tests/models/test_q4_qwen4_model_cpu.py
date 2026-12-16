@@ -98,6 +98,11 @@ def test_dflash_target_returns_the_attention_input_of_each_aux_layer():
     _run("dflash_taps")
 
 
+def test_dflash_draft_of_a_gguf_target_keeps_its_own_config():
+    pytest.importorskip("vllm_gguf_plugin")
+    _run("dflash_gguf_target", env={"VLLM_PLUGINS": "sm70,gguf"})
+
+
 def test_dflash_switch_off_refuses_dflash():
     _run("dflash_switch_off", env={"VLLM_SM70_QWEN4_DFLASH": "0"})
 
