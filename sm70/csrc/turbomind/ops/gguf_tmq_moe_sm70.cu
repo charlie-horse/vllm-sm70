@@ -30,29 +30,6 @@ constexpr int kGateUpSlots = 4;
 // sizes the workspace with the same value (DOWN_WARPS).
 constexpr int kDownWarps = 4;
 
-// Byte offsets of the planes inside one projection's run.
-struct PlaneOff {
-  int64_t high, scale, d, bytes;
-};
-
-inline PlaneOff plane_offsets(int fmt, int64_t n, int64_t k) {
-  const int64_t codes = n * k / 2, nb = k / 256;
-  if (fmt == Q4K) return {0, codes, 0, codes + 16 * n * nb};
-  const int64_t scale = codes + n * k / 4, d = scale + 16 * n * nb;
-  return {codes, scale, d, d + 2 * n * nb};
-}
-
-__device__ __forceinline__ Seg make_seg(const uint8_t* base,
-                                        const PlaneOff& off, int n) {
-  Seg s{};
-  s.codes = reinterpret_cast<const uint4*>(base);
-  s.high = reinterpret_cast<const uint4*>(base + off.high);
-  s.scale = reinterpret_cast<const uint4*>(base + off.scale);
-  s.d = reinterpret_cast<const unsigned short*>(base + off.d);
-  s.n = n;
-  return s;
-}
-
 struct EArgs {
   const uint8_t* w;   // [E, estride] bytes
   long long estride;  // bytes per expert (gate + up)
@@ -131,8 +108,8 @@ __global__ void __launch_bounds__(32 * KW * TN) moe_gu(EArgs a) {
   for (int c0 = 0; c0 < cnt; c0 += MAXT) {
     const int cc = cnt - c0 < MAXT ? cnt - c0 : MAXT;
     float acc[8] = {};
-    body6<FMT, KW, TN>(sg, blockIdx.x, kslot, tin, G, a.x, a.ldx, cc, xs, acc,
-                       s_tok + c0);
+    body6<FMT, KW, TN>(sg, blockIdx.x, kslot, tin, 0, G, G, a.x, a.ldx, cc, xs,
+                       acc, s_tok + c0);
     __syncthreads();
     float* red = reinterpret_cast<float*>(smem);
 #pragma unroll
@@ -287,13 +264,6 @@ __global__ void __launch_bounds__(32 * W)
       out[static_cast<int64_t>(token) * n + col] = __float2half_rn(sum);
   }
   if (t == 0) cnt[blockIdx.x] = 0;
-}
-
-int fmt_of(int64_t gtype) {
-  TORCH_CHECK(gtype == 12 || gtype == 14,
-              "gguf_tmq: GGUF type must be 12 (Q4_K) or 14 (Q6_K), got ",
-              gtype);
-  return gtype == 12 ? Q4K : Q6K;
 }
 
 void check_common(const torch::Tensor& ids, const torch::Tensor& w,

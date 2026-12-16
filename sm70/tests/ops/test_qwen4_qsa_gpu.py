@@ -96,6 +96,20 @@ def test_small_index_scores_wide_table(mods, batch):
 
 
 @pytest.mark.parametrize("batch", sorted(cases.SMALL_BATCHES))
+def test_small_index_scores_skip_empty_keeps_visible(mods, batch):
+    """With fill_empty False each row's visible blocks get the same scores;
+    the select that asks for it reads nothing else."""
+    _, tri = mods
+    c = cases.make_case(cases.SMALL_BATCHES[batch], device="cuda")
+    width = c.width + 3 * tri.SCORE_BLOCKS
+    args = (c.iq, c.pooled, c.table, c.token_to_req, c.visible, width)
+    want = tri.qsa_index_scores(*args)
+    got = tri.qsa_index_scores(*args, fill_empty=False)
+    for t, vis in enumerate(c.visible.tolist()):
+        assert torch.equal(got[t, :vis], want[t, :vis])
+
+
+@pytest.mark.parametrize("batch", sorted(cases.SMALL_BATCHES))
 @pytest.mark.parametrize("splits", [1, 2, 4])
 def test_small_sparse_attention_splits(mods, monkeypatch, batch, splits):
     ref, tri = mods

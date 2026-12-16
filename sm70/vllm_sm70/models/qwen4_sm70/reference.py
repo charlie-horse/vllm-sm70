@@ -521,17 +521,25 @@ def qsa_index_select(
 
     Same result as the two ops on the whole batch; the scores of only one
     chunk exist at once. The chunks follow the row count alone, so the call
-    can be captured in a CUDA graph.
+    can be captured in a CUDA graph. When the select reads only visible
+    blocks (``reads_visible_only``) and the scores kernel can skip the rest
+    (``skips_empty``), the scores past every row's visible blocks are not
+    written.
     """
+    args = (q, pooled_k_cache, block_table, token_to_req, visible_blocks, width)
+    score = _pick("qsa_index_scores", qsa_index_scores_ref, args)
+    select = _pick("qsa_select", qsa_select_ref, (visible_blocks, positions))
+    skip = getattr(select, "reads_visible_only", False)
+    kw = {"fill_empty": False} if skip and getattr(score, "skips_empty", False) else {}
     packed = []
     for s in range(0, max(q.shape[0], 1), SELECT_ROW_CHUNK):
         rows = slice(s, s + SELECT_ROW_CHUNK)
-        scores = qsa_index_scores(
+        scores = score(
             q[rows], pooled_k_cache, block_table, token_to_req[rows],
-            visible_blocks[rows], width,
+            visible_blocks[rows], width, **kw,
         )  # fmt: skip
         packed.append(
-            qsa_select(
+            select(
                 scores, visible_blocks[rows], positions[rows], token_topk,
                 compress_ratio,
             )  # fmt: skip

@@ -251,6 +251,20 @@ def test_small_wide_rows_match_oracle(mods, monkeypatch, levels, pieces):
     assert torch.equal(got.cpu(), _small_oracle(scores, vis, pos, 16, 4))
 
 
+def test_small_wide_rows_ignore_past_visible(mods, monkeypatch):
+    """Scores past a row's visible blocks may be unwritten (qsa_index_scores
+    with fill_empty False): large values there change nothing, through
+    three piece levels with skipped pieces."""
+    _, _, sel = mods
+    monkeypatch.setattr(sel, "ROW_BLOCKS", 16)
+    monkeypatch.setattr(sel, "CHUNK", 16)
+    pos, vis = _small_rows([1199, 70, 9, 0, 130, 67])
+    scores = _small_scores(len(pos), 301, vis, 3, levels=3)
+    junk = torch.where(torch.isinf(scores), 1e30, scores)
+    got = sel.qsa_select(junk, vis, pos, 16, 4)
+    assert torch.equal(got.cpu(), _small_oracle(scores, vis, pos, 16, 4))
+
+
 @pytest.mark.parametrize("seed", [0, 1])
 def test_small_one_program_rows_match_oracle(mods, seed):
     _, _, sel = mods

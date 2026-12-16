@@ -131,8 +131,9 @@ contributors to the vLLM project). Line counts are `wc -l`. Check with
 | `sm70/csrc/turbomind/lmdeploy/src/turbomind/utils/string_utils.h` | `csrc/sm70_turbomind/lmdeploy/src/turbomind/utils/string_utils.h` | verbatim | 84 | `7caae49d69950416a3c227150d73490fc70abe77ea660f873f95275ec3b3befe` |
 | `sm70/csrc/turbomind/ops/gemm_runtime.cpp` | `csrc/sm70_turbomind/ops/gemm_runtime.cpp` | rewritten | 896 | `1565fddf8f22f26f2f935a0af2eba0535d60556752412f53f1639de7040ad9d9` |
 | `sm70/csrc/turbomind/ops/gemm_runtime.h` | `csrc/sm70_turbomind/ops/gemm_runtime.h` | trimmed | 86 | `1082262db91911f54016bbdb4cd2626bb5b3c810154ef794eea840be33250021` |
-| `sm70/csrc/turbomind/ops/gguf_dmv13_core.cuh` | `csrc/sm70_turbomind/ops/gguf_dmv13_core.cuh` | rewritten | 235 | `c8619b3a77ee89bad96ab3a468c8ef5446b327b6ea24e06d71d50eb2eb88bac8` |
-| `sm70/csrc/turbomind/ops/gguf_tmq_moe_sm70.cu` | `csrc/sm70_turbomind/ops/gguf_moe_gu_sm70.cu` | rewritten | 441 | `d8820f3a23f3eee791309d32ca266aa5fceb31a787346b49b95c66b03cc07ae5` |
+| `sm70/csrc/turbomind/ops/gguf_dmv13_core.cuh` | `csrc/sm70_turbomind/ops/gguf_dmv13_core.cuh` | rewritten | 277 | `1c5c34e722519bc42a6d4347985a0029d639169d6df1fc2fe596a5f0753b4ad7` |
+| `sm70/csrc/turbomind/ops/gguf_tmq_dense_sm70.cu` | `csrc/sm70_turbomind/ops/gguf_dmv13_core.cuh` | rewritten | 174 | `16c65f0c7902237f6cb83a0069dc84c2498c4d68c5ede9053d04b9b6915f239b` |
+| `sm70/csrc/turbomind/ops/gguf_tmq_moe_sm70.cu` | `csrc/sm70_turbomind/ops/gguf_moe_gu_sm70.cu` | rewritten | 411 | `3594ad888418d87c0d97374128f457339c4d64494058c4fdf041990aca184c8b` |
 | `sm70/csrc/turbomind/ops/nvfp4_tm_gemv_sm70.cu` | `-` | new | 481 | `a9a711968588d0c936351b8cbfee1e220c0aead2dcaef91526fb5eb918fa331e` |
 | `sm70/csrc/turbomind/ops/packed_gemm.h` | `csrc/sm70_turbomind/ops/packed_gemm.h` | verbatim | 76 | `da56a140b05e0c21baa37400110871a0600236b536102997ef86f1ac155b5b1f` |
 | `sm70/csrc/turbomind/ops/qwen38_prefill_cutlass.cu` | `csrc/sm70_turbomind/ops/qwen38_prefill_cutlass.cu` | rewritten | 127 | `c99a0a489487d381a9809dde7c1ce54a6f966c02f56eb94e3b6f3af41ba39e92` |
@@ -146,7 +147,7 @@ contributors to the vLLM project). Line counts are `wc -l`. Check with
 | `sm70/csrc/turbomind/ops/tm_nvfp4_sm70.cu` | `csrc/sm70_turbomind/ops/awq_sm70_gemm.cu` | rewritten | 284 | `768704c984b8b0c0f58edb9bf76199f2938417059d592477d5acb47d1abce55a` |
 | `sm70/csrc/turbomind/ops/tm_ops_common_sm70.cuh` | `csrc/sm70_turbomind/ops/awq_sm70_gemm.cu` | rewritten | 115 | `d971e58836fbf1ec04c62855eee581d795295d99f7bb718e07316ff3f43469b7` |
 | `sm70/csrc/turbomind/ops/tm_registry_sm70.cu` | `csrc/sm70_turbomind/ops/tm_registry_sm70.cu` | verbatim | 38 | `9025732862826d2bd1322da9be4157578c7e3db45b13cde725f88f3f57af73d8` |
-| `sm70/csrc/turbomind/sources.cmake` | `-` | new | 93 | `31ffd6930efa36cd51f2fa86981141c3b9c4667854a1490c3620441657923cea` |
+| `sm70/csrc/turbomind/sources.cmake` | `-` | new | 95 | `e2a67d47e93d7ea1035d7c0fd8daa0b1127f5fa5cd5d70a2a29c8c05ca480594` |
 | `sm70/csrc/sm70_tile_runtime_signal.cuh` | `csrc/sm70_tile_runtime_signal.cuh` | verbatim | 49 | `91f2977cbdd206c7bbf37f40330fcd99a1266f04da585b713f1c4e514982c350` |
 
 ## Changes from the source
@@ -381,7 +382,7 @@ Adaptations:
 
 New: original to vllm-sm70.
 
-### GGUF MoE decode (`ops/gguf_dmv13_core.cuh`, `ops/gguf_tmq_moe_sm70.cu`)
+### GGUF decode (`ops/gguf_dmv13_core.cuh`, `ops/gguf_tmq_moe_sm70.cu`, `ops/gguf_tmq_dense_sm70.cu`)
 
 - `ops/gguf_dmv13_core.cuh` (rewritten): kept `mma`, `lop_or`, `h2`, `u32`,
   `word`, `Ld`, `load`, `decode` and `body6` for the Q4_K and Q6_K formats
@@ -391,16 +392,26 @@ New: original to vllm-sm70.
   256-weight block (and the Q6_K fp16 `d`) instead of a precomputed fp16
   scale plane; `decode` takes the half-block index and builds the step
   coefficients (Q4_K `fp16(d * sc)`, `fp16(-dmin * mn)`; Q6_K
-  `fp16(d * sc)`). `body6` always reads full K and takes no lookup table.
-  Namespace `gguf_tmq` instead of an anonymous one.
+  `fp16(d * sc)`). `body6` takes a group range `[g0, g1)` and the group
+  count `G`, and no lookup table or `on` flag. Namespace `gguf_tmq`
+  instead of an anonymous one. New: `PlaneOff`, `plane_offsets`,
+  `make_seg`, `acc_slot` and `fmt_of`.
 - `ops/gguf_tmq_moe_sm70.cu` (rewritten): `moe_gu` and `moe_down2` kept,
   for Q4_K and Q6_K, reading gate, up and down planes from one uint8 run
   per expert. `moe_gu` lost the Q8_1 output and lookup-table paths.
   `moe_down2` loops over every 128-weight group of K (source: at most two).
   Deleted `moe_down`, `quantize_q8_warp` and `gguf_moe_gate_up_sm70_out`.
-  New: `plane_offsets`, the launchers `gguf_tmq_moe_gate_up_sm70_out` and
+  New: the launchers `gguf_tmq_moe_gate_up_sm70_out` and
   `gguf_tmq_moe_down_sm70_out` (fixed launch configuration, argument
   checks) and their `_sm70_C` registration.
+- `ops/gguf_tmq_dense_sm70.cu` (rewritten from the source's `dense_mv` and
+  `launch` in `gguf_dmv13_core.cuh`): one weight per launch, Q4_K or Q6_K
+  planes. Kept the K split across CTAs with the last CTA of a tile adding
+  the partials in order, and the shared-memory sizing. Deleted segments,
+  mixed formats, the `ab_row`, pair, gate and argmax epilogues and the
+  dynamic shared-memory attribute. New: the launcher
+  `gguf_tmq_dense_sm70_out` (two fixed warp layouts, argument checks), its
+  `_sm70_C` registration, and output into a column slice (`ldo`).
 - `vllm_sm70/ops/gguf_tmq.py`: new.
 
 ### Python (`vllm_sm70/ops/tm.py`)

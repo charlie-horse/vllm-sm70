@@ -75,17 +75,20 @@ def _index_scores_kernel(
     DQ: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_B: tl.constexpr,
+    FILL_EMPTY: tl.constexpr,
 ):
     """Rows [row0, row0 + BLOCK_T) x blocks [b0, b0 + BLOCK_B). The keys of the
     first row's request load once; a row of another request loads its own.
     A key's value d is at (d // DQ) * stride_cr + d % DQ. A tile past every
-    row's visible blocks only writes -inf, so a launch as wide as the block
-    table costs little beyond the live blocks."""
+    row's visible blocks only writes -inf (nothing without FILL_EMPTY), so a
+    launch as wide as the block table costs little beyond the live blocks."""
     row0 = tl.program_id(0) * BLOCK_T
     b = tl.program_id(1) * BLOCK_B + tl.arange(0, BLOCK_B)
     rows = row0 + tl.arange(0, BLOCK_T)
     viss = tl.load(vis_ptr + rows, mask=rows < T, other=0)
     if tl.program_id(1) * BLOCK_B >= tl.max(viss, axis=0):
+        if not FILL_EMPTY:
+            return
         empty = tl.full([BLOCK_B], float("-inf"), tl.float32)
         for i in range(BLOCK_T):
             row = row0 + i
@@ -119,9 +122,13 @@ def _index_scores_kernel(
             tl.store(out_ptr + row.to(tl.int64) * stride_o0 + b, acc, mask=b < width)
 
 
-def qsa_index_scores(q, pooled_k_cache, block_table, token_to_req, visible_blocks, width):
+def qsa_index_scores(
+    q, pooled_k_cache, block_table, token_to_req, visible_blocks, width, fill_empty=True
+):
     """Triton form of qsa_torch.qsa_index_scores_ref. pooled_k_cache is
-    [pages, blocks, DI] or [pages, blocks, P, DI / P]."""
+    [pages, blocks, DI] or [pages, blocks, P, DI / P]. With fill_empty
+    False, tiles past every row's visible blocks stay unwritten: only for a
+    select that reads visible blocks alone."""
     T, HI, DI = q.shape
     scores = torch.empty((T, width), dtype=torch.float32, device=q.device)
     if T == 0 or width == 0:
@@ -137,9 +144,13 @@ def qsa_index_scores(q, pooled_k_cache, block_table, token_to_req, visible_block
         cache.stride(2) if split else 0, block_table.stride(0), scores.stride(0),
         T, width, cache.shape[1],
         HI=HI, DI=DI, DQ=cache.shape[-1] if split else DI,
-        BLOCK_T=SCORE_ROWS, BLOCK_B=SCORE_BLOCKS,
+        BLOCK_T=SCORE_ROWS, BLOCK_B=SCORE_BLOCKS, FILL_EMPTY=fill_empty,
     )  # fmt: skip
     return scores
+
+
+# Takes fill_empty (reference.qsa_index_select).
+qsa_index_scores.skips_empty = True
 
 
 # --- qsa_select -----------------------------------------------------------------

@@ -40,6 +40,7 @@ def test_schemas():
     assert set(schemas) == {
         "gdn_forward_vlk_varlen_out",
         "gdn_decode_mixed_qkv_global_state",
+        "gdn_decode_spec",
         "gdn_resolve_column_groups_per_block",
     }
     for name, schema in schemas.items():
@@ -48,9 +49,10 @@ def test_schemas():
     s = schemas["gdn_forward_vlk_varlen_out"]
     assert "Tensor(a!) output" in s and "Tensor(b!) final_state" in s
     assert s.endswith("-> ()")
-    s = schemas["gdn_decode_mixed_qkv_global_state"]
-    assert "Tensor(a!) state" in s and "Tensor(b!) output" in s
-    assert s.endswith("-> ()")
+    for name in ("gdn_decode_mixed_qkv_global_state", "gdn_decode_spec"):
+        s = schemas[name]
+        assert "Tensor(a!) state" in s and "Tensor(b!) output" in s
+        assert s.endswith("-> ()")
     for name, schema in _tensor_ops().items():
         torch._C.parse_schema(schema)  # well-formed
 
@@ -112,6 +114,7 @@ def test_kill_switches_registered():
     for name in (
         "VLLM_SM70_GDN_FLASHQLA_PREFILL",
         "VLLM_SM70_GDN_DECODE_FLASHQLA",
+        "VLLM_SM70_GDN_SPEC_DECODE_FLASHQLA",
         "VLLM_SM70_FLA_RECURRENT_SCHED",
     ):
         assert name in gdn
@@ -123,6 +126,7 @@ def test_kill_switch_values(monkeypatch, gdn_stub):
         for var, fn in (
             (gdn_stub.PREFILL_KILL_SWITCH, gdn_stub.prefill_enabled),
             (gdn_stub.DECODE_KILL_SWITCH, gdn_stub.decode_enabled),
+            (gdn_stub.SPEC_DECODE_KILL_SWITCH, gdn_stub.spec_decode_enabled),
         ):
             if value is None:
                 monkeypatch.delenv(var, raising=False)
@@ -259,6 +263,79 @@ def test_prefill_admission(monkeypatch, gdn_stub, dtype, head_dim, reason):
     v = _meta(1, 4, HV, head_dim, dtype=dtype)
     g = _meta(1, 4, HV, dtype=torch.float32)
     assert gdn_stub.prefill_rejection(q, q, v, g, g, None) == reason
+
+
+def _spec_args(seqs=2, width=2, slots=5, dtype=torch.float16):
+    """Spec decode inputs as upstream's pure-spec branch passes them: a and b
+    are column views of the packed ba projection."""
+    T = seqs * width
+    ba = _meta(T, 2 * HV, dtype=dtype)
+    return dict(
+        mixed_qkv=_meta(T, 2 * H * D + 2 * HV * D, dtype=dtype)[
+            :, : 2 * H * D + HV * D
+        ],
+        a=ba[:, HV:],
+        b=ba[:, :HV],
+        A_log=_meta(HV, dtype=torch.float32),
+        dt_bias=_meta(HV, dtype=dtype),
+        ssm_state=_meta(slots, HV, D, D, dtype=torch.float32),
+        state_indices=_meta(seqs + 1, width, dtype=torch.int32)[:seqs],
+        num_accepted=_meta(seqs, dtype=torch.int32),
+        cu_seqlens=_meta(seqs + 1, dtype=torch.int32),
+        out=_meta(T, HV, D, dtype=dtype),
+    )
+
+
+def _spec_admit(monkeypatch, gdn_stub):
+    monkeypatch.delenv(gdn_stub.SPEC_DECODE_KILL_SWITCH, raising=False)
+    monkeypatch.setattr(gdn_stub, "_is_sm70", lambda device: True)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+
+
+def test_spec_decode_admits_strided_inputs_and_runs_the_fake(monkeypatch, gdn_stub):
+    _spec_admit(monkeypatch, gdn_stub)
+    args = _spec_args()
+    assert gdn_stub.spec_decode_rejection(**args) is None
+    gdn_stub.gdn_decode_spec(*args.values(), D**-0.5, 1.0, True)
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        (lambda d: d.update(a=d["a"].float()), "dtype"),
+        (lambda d: d.update(num_accepted=d["num_accepted"].long()), "index_dtype"),
+        (lambda d: d.update(state_indices=d["state_indices"][:, 0]), "state_indices"),
+        (lambda d: d.update(cu_seqlens=_meta(4, dtype=torch.int32)), "cu_seqlens"),
+        (lambda d: d.update(cu_seqlens=_meta(1, dtype=torch.int32)), "cu_seqlens"),
+        (lambda d: d.update(b=_meta(HV, 4, dtype=torch.float16).t()), "gate_layout"),
+        (lambda d: d.update(a=_meta(4, HV + 1, dtype=torch.float16)), "gate_shape"),
+        (
+            lambda d: d.update(out=_meta(8, HV, D, dtype=torch.float16)[::2]),
+            "contiguity",
+        ),
+        (lambda d: d.update(out=_meta(4, HV, 64, dtype=torch.float16)), "out_shape"),
+        (
+            lambda d: d.update(ssm_state=_meta(5, HV, D, D).transpose(2, 3)),
+            "state_layout",
+        ),
+        (
+            lambda d: d.update(mixed_qkv=_meta(4, 3 * D + HV * D, dtype=torch.float16)),
+            "heads",
+        ),
+    ],
+)
+def test_spec_decode_rejections(monkeypatch, gdn_stub, change, reason):
+    _spec_admit(monkeypatch, gdn_stub)
+    args = _spec_args()
+    change(args)
+    assert gdn_stub.spec_decode_rejection(**args) == reason
+
+
+def test_spec_decode_kill_switch_and_cpu(monkeypatch, gdn_stub):
+    monkeypatch.setenv(gdn_stub.SPEC_DECODE_KILL_SWITCH, "0")
+    assert gdn_stub.spec_decode_rejection(**_spec_args()) == "kill_switch"
+    monkeypatch.delenv(gdn_stub.SPEC_DECODE_KILL_SWITCH)
+    assert gdn_stub.spec_decode_rejection(**_spec_args()) == "device"
 
 
 # ------------------------------------------------------ area registration
