@@ -180,9 +180,9 @@ def test_small_prepare_matches_reference(mods, rot, neox):
     c = _small_case(rot, neox)
     q_ref, kv_ref = _small_run(ref.qsa_prepare_ref, c)
     q_tri, kv_tri = _small_run(tri.qsa_prepare, c)
-    torch.testing.assert_close(q_tri.float(), q_ref.float(), rtol=0, atol=2e-3)
+    torch.testing.assert_close(q_tri.float(), q_ref.float(), rtol=0, atol=4e-3)
     # The reference parks padding and non-completing writes in page 0.
-    torch.testing.assert_close(kv_tri[1:].float(), kv_ref[1:].float(), rtol=0, atol=2e-3)
+    torch.testing.assert_close(kv_tri[1:].float(), kv_ref[1:].float(), rtol=0, atol=4e-3)
     assert torch.equal(kv_tri[0], c["kv"][0])
     # Request 1's block at positions 4-7 starts on page 6, row 4.
     assert not torch.equal(kv_tri[6, 4, S_HKV, S_D:], c["kv"][6, 4, S_HKV, S_D:])

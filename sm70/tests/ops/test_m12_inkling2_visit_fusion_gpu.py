@@ -118,7 +118,8 @@ def test_router_in_the_route_launch(tokens, size, dispatch, pad_id):
         dispatch=got_buf,
     )  # fmt: skip
     assert torch.equal(got.ids, want.ids)
-    assert torch.equal(got.weights, want.weights)
+    # The fused launch sums the logits in another order: last-bit differences.
+    torch.testing.assert_close(got.weights, want.weights, rtol=1e-5, atol=1e-6)
     if dispatch:
         assert torch.equal(got.pos, want.pos)
         for got_t, want_t in zip(got_buf[1:], want_buf[1:]):
