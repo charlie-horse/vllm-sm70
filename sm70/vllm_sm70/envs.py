@@ -254,6 +254,11 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # "0": non-spec GDN decode stays on upstream's packed Triton decode
         # (read on each flashqla_decode() call).
         "VLLM_SM70_GDN_DECODE_FLASHQLA": kill_switch("VLLM_SM70_GDN_DECODE_FLASHQLA"),
+        # "0": spec (MTP) GDN decode stays on upstream's Triton spec path
+        # (read on each step by the GDN layer, vllm_sm70/gdn/layer.py).
+        "VLLM_SM70_GDN_SPEC_DECODE_FLASHQLA": kill_switch(
+            "VLLM_SM70_GDN_SPEC_DECODE_FLASHQLA"
+        ),
         # "0": the FLA recurrent kernels keep upstream's BV block size on
         # sm_70 (read by the patched fused_recurrent.py).
         "VLLM_SM70_FLA_RECURRENT_SCHED": kill_switch("VLLM_SM70_FLA_RECURRENT_SCHED"),
