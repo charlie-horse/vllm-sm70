@@ -327,7 +327,7 @@ def test_interp_index_scores_wide_table(batch):
 
 @interpreted
 @BATCHES
-@pytest.mark.parametrize("tile", [(1, 16, 4), (2, 64, 4), (4, 32, 8), (16, 32, 4)])
+@pytest.mark.parametrize("tile", [(1, 16, 4), (1, 128, 8), (4, 64, 8), (4, 32, 8), (16, 32, 4)])
 def test_interp_index_scores_tiles(batch, tile):
     """Every tile gives the reference scores, with rows of several requests
     in one program and tiles that end past the last row."""

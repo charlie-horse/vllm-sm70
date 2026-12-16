@@ -6,8 +6,8 @@ Builds a Qwen4-shaped NVFP4 cache (2112-token pages, pooled keys spread over
 4 rows), one request per user at the given context, 2 query rows per user
 (an MTP decode step), and a score width of the whole 1M block table (as in a
 captured decode graph). Times each (rows, blocks, warps) tile of
-models/qwen4_sm70/qsa_triton.py under CUDA-graph replay, checks it against
-the first tile on every visible block, and prints µs per call, effective
+models/qwen4_sm70/qsa_triton.py under CUDA-graph replay, counts visible-block
+scores that differ from the first tile's (bad), and prints µs per call, effective
 GB/s of key traffic and the best tile per row count (the entries for
 qsa_triton.SCORE_TILES). --baseline times another qsa_triton.py file's
 qsa_index_scores (default tile) as one more row. Needs an SM70 GPU.
@@ -95,7 +95,7 @@ def _load(path):
 
 
 def run(contexts, users_list, iters=20, tiles=TILES, baseline=None):
-    """One dict per (context, users, tile): us, GB/s, max abs diff."""
+    """One dict per (context, users, tile): us, GB/s, scores that differ."""
     from vllm_sm70.models.qwen4_sm70 import qsa_triton as tri
 
     base = _load(baseline) if baseline else None
@@ -110,10 +110,12 @@ def run(contexts, users_list, iters=20, tiles=TILES, baseline=None):
         if base is not None:
             candidates.append(("baseline", lambda: base.qsa_index_scores(*args)))
         for name, fn in candidates:
-            diff = (fn()[:, :vis] - ref).abs().max().item()
+            got = fn()[:, :vis]
+            same = (got == ref) | (got - ref).abs().le(1e-3 * ref.abs().clamp(min=1))
+            diff = float((~same).sum().item())
             us = timed(fn, iters)
             out.append(dict(context=context, users=users, tile=name, us=us,
-                            gbps=key_bytes / us / 1e3, max_diff=diff))  # fmt: skip
+                            gbps=key_bytes / us / 1e3, bad=diff))  # fmt: skip
         del q, pooled, table
         torch.cuda.empty_cache()
     return out
@@ -135,7 +137,7 @@ def main():
     )
     for r in rows:
         print(f"ctx {r['context']:>7} users {r['users']} {r['tile']:>10}: "
-              f"{r['us']:9.1f} us {r['gbps']:7.1f} GB/s diff {r['max_diff']:.2e}")  # fmt: skip
+              f"{r['us']:9.1f} us {r['gbps']:7.1f} GB/s bad {r['bad']:.0f}")  # fmt: skip
     print("best per (context, users):")
     for key, group in itertools.groupby(rows, key=lambda r: (r["context"], r["users"])):
         best = min(group, key=lambda r: r["us"])

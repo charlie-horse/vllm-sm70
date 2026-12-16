@@ -46,7 +46,7 @@ SCORE_TILE_SWITCH = "VLLM_SM70_QWEN4_QSA_SCORE_TILE"
 SCORE_ROWS = 16
 SCORE_BLOCKS = 32
 # (most rows, (rows, blocks, warps)): the first entry whose bound T meets.
-SCORE_TILES = ((64, (2, 64, 4)),)
+SCORE_TILES = ((2, (1, 128, 8)), (16, (4, 64, 8)))
 # Attention: keys per step; fewest keys per split-KV chunk; most chunks.
 ATTN_KEYS = 16
 MIN_SPLIT_KEYS = 128
