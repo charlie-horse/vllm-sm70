@@ -10,8 +10,9 @@ layers 20, 24), so layer L is read directly.
 
 ``with_dflash`` lets upstream's Qwen4Exp config hook pass method "dflash".
 ``register`` makes a DFlash draft of a GGUF Qwen4 target read its own
-config.json: vLLM gives the draft the target's config format, and the GGUF
-plugin's format renames the draft's architecture.
+config.json and weights: vLLM gives the draft the target's config and load
+format, and the GGUF plugin's ones rename the draft's architecture and take
+its folder for a GGUF file.
 ``AuxTaps`` hooks the attention sublayer of each listed layer and clones its
 input into the list of the running forward. The hooks run inside CUDA graph
 capture, so a replay rewrites the same tensors.
@@ -32,7 +33,8 @@ QWEN4_TYPES = ("qwen4_moe", "qwen4_moe_text")
 def own_config_format(configure):
     """`configure` (a speculator config's classmethod body), run with the
     target's config format "auto" while it builds the draft config, when
-    the target is a Qwen4 GGUF model and the draft is not a GGUF file."""
+    the target is a Qwen4 GGUF model and the draft is not a GGUF file. The
+    draft then also gets load format "auto" unless it has a load config."""
 
     def wrapped(cls, spec) -> None:
         target = spec.target_model_config
@@ -45,6 +47,10 @@ def own_config_format(configure):
         )
         if not switch:
             return configure(cls, spec)
+        from vllm.config import LoadConfig
+
+        if spec.draft_load_config is None:
+            spec.draft_load_config = LoadConfig(load_format="auto")
         target.config_format = "auto"
         try:
             return configure(cls, spec)
