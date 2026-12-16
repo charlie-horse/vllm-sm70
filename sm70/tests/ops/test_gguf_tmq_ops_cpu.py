@@ -272,10 +272,10 @@ def test_dense_limits_match_kernel(tmq):
 @pytest.mark.parametrize(
     "n,k,want",
     [
-        (2048, 4096, 5),  # 32 CTAs -> 5 slices
-        (512, 2048, 4),  # 8 CTAs, capped at k // 512
-        (16384, 2048, 1),  # 256 CTAs
-        (96, 8192, 8),  # n % 64 != 0: 3 one-tile CTAs, capped at 8
+        (2048, 4096, 1),  # 32 CTAs
+        (256, 2048, 4),  # 4 CTAs -> 4 slices
+        (128, 4096, 8),  # 2 CTAs, capped at 8
+        (96, 8192, 6),  # n % 64 != 0: 3 one-tile CTAs
         (256, 256, 1),  # k // 512 == 0 -> 1
     ],
 )

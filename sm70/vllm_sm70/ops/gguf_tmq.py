@@ -28,7 +28,7 @@ _DOWN = "gguf_tmq_moe_down_sm70_out"
 _DENSE = "gguf_tmq_dense_sm70_out"
 # Dense op: K slices per call at most, and the CTA count dense_split aims at.
 DENSE_MAX_SPLIT = 8
-DENSE_TARGET_CTAS = 160
+DENSE_TARGET_CTAS = 16
 
 
 def has_ops() -> bool:
@@ -147,7 +147,7 @@ def moe_down_out(
 
 
 def dense_split(n: int, k: int) -> int:
-    """K slices of a dense call: enough CTAs to fill the GPU, at least four
+    """K slices of a dense call: aim for DENSE_TARGET_CTAS CTAs, at least four
     128-weight groups per slice, at most DENSE_MAX_SPLIT."""
     ctas = n // 64 if n % 64 == 0 else n // 32
     want = -(-DENSE_TARGET_CTAS // max(ctas, 1))
