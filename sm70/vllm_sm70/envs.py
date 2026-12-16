@@ -571,6 +571,14 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # tensor-core kernels of ops/gguf_tmq.py in batches of up to 32 rows
         # (models/qwen4_gguf/moe_tmq.py). Read at load.
         "VLLM_SM70_QWEN4_GGUF_TMQ": kill_switch("VLLM_SM70_QWEN4_GGUF_TMQ"),
+        # "0": the TMQ MoE path prepares its expert ids and weights with torch
+        # (a compare, two masked fills, their copies) instead of one Triton
+        # kernel (models/qwen4_sm70/moe_glue.py). Read per call.
+        "VLLM_SM70_QWEN4_GGUF_ROUTES": kill_switch("VLLM_SM70_QWEN4_GGUF_ROUTES"),
+        # "0": the MoE shared expert's gate runs as a GEMV, a sigmoid and a
+        # multiply instead of one Triton kernel (models/qwen4_sm70/
+        # moe_glue.py). Read once per model build.
+        "VLLM_SM70_QWEN4_SHARED_GATE": kill_switch("VLLM_SM70_QWEN4_SHARED_GATE"),
         # "0": the GGUF n-gram table stays memory-mapped and its rows are
         # gathered on the CPU, which blocks CUDA graphs. Otherwise it is
         # copied once into pinned shared host memory and read by the GPU
