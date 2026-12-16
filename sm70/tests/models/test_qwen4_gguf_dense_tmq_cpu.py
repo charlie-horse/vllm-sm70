@@ -238,6 +238,14 @@ def test_load_leaves_raw_bytes(plugin, monkeypatch, case):
     assert plugin.seen and not plugin.ops.calls
 
 
+@pytest.mark.parametrize("merged", [False, True])
+def test_repack_reuses_the_raw_memory(plugin, merged):
+    layer, _ = _qkv() if merged else _layer()
+    storage = layer.qweight.data.untyped_storage().data_ptr()
+    _load(plugin, layer)
+    assert layer.qweight.untyped_storage().data_ptr() == storage
+
+
 def test_short_batches_run_tmq_in_chunks(plugin):
     layer, (q, k, v) = _qkv()
     _load(plugin, layer)

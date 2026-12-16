@@ -139,17 +139,16 @@ def convert(method, layer) -> bool:
         return False
     from vllm_sm70.quant import gguf_planes
 
-    raw = layer.qweight.data
-    planes = torch.empty(
-        sum(s.nbytes for s in meta.segments), dtype=torch.uint8, device=raw.device
-    )
+    # Planes go into the raw tensor's own memory, segment by segment: a
+    # segment's planes end before the next segment's raw rows begin.
+    raw = layer.qweight.data.contiguous()
+    flat = raw.view(-1)
     for s in meta.segments:
-        rows = raw[s.row : s.row + s.n, : s.size].contiguous().unsqueeze(0)
-        planes[s.off : s.off + s.nbytes].copy_(
-            gguf_planes.pack_planes(rows, s.gtype).view(-1)
-        )
-        del rows
-    layer.qweight.data = planes
+        rows = raw[s.row : s.row + s.n, : s.size].unsqueeze(0)
+        planes = gguf_planes.pack_planes(rows, s.gtype).view(-1)
+        flat[s.off : s.off + s.nbytes].copy_(planes)
+        del planes
+    layer.qweight.data = flat[: sum(s.nbytes for s in meta.segments)]
     layer._sm70_tmq_dense = meta
     logger.info_once(
         "Qwen4 GGUF linear: batches of up to %d rows run the TMQ dense op", MAX_ROWS
