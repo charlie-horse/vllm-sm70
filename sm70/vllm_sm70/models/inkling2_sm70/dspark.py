@@ -12,7 +12,7 @@ layer owns an ``Inkling2AttentionCache``; a local layer's window is
 fold into the LM head is fp64, stored in the model dtype. Logits are fp32.
 With a TP-sharded target LM head the ranks all-gather the fold once at load
 and the base logits each draft step. Kernels (ops/dspark.py) run on CUDA
-tensors and in Triton's interpreter unless VLLM_SM70_INKLING_DSPARK_KERNELS=0.
+tensors unless VLLM_SM70_INKLING_DSPARK_KERNELS=0.
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ FOLD_ROWS = 4096
 
 def kernels_on(x: torch.Tensor) -> bool:
     """Whether the ops on `x` run the Triton kernels."""
-    if not (_compat.INTERPRET or (x.is_cuda and _compat.AVAILABLE)):
+    if not (x.is_cuda and _compat.AVAILABLE):
         return False
     return _enabled()
 

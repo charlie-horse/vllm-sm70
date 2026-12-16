@@ -10,7 +10,7 @@ Triton kernel each:
 
 The short convs (layers.py) then skip their padding-row mask: their inputs
 are zero there. VLLM_SM70_INKLING_FUSED_SMALL_OPS=0 keeps the torch ops.
-Tensors off the GPU take the torch ops, except in Triton's interpreter. The
+Tensors off the GPU take the torch ops. The
 switch is read on every eager call; a replayed CUDA graph keeps its route.
 
 Other batches (``on_mixed``) run query_rel, the gate and the expert router
@@ -39,7 +39,7 @@ def on_fused(x: torch.Tensor, decode_only: bool) -> bool:
     the kernels (module docstring)."""
     if not decode_only:
         return False
-    if not (_compat.INTERPRET or (x.is_cuda and _compat.AVAILABLE)):
+    if not (x.is_cuda and _compat.AVAILABLE):
         return False
     return _enabled()
 

@@ -9,18 +9,15 @@ context step rewrites. Its fp32 logits match a dense fp32 reference (1e-4 in
 fp32, 1e-2 of the largest logit in fp16, no inf/NaN) at TP1 and TP2, with
 contexts past the window. Rounds that verify no drafts leave later rounds as
 in a run that drafted every round. Also: the loader's checks, the fold,
-f_rnn after rejected tokens, the registered class names; the fp16 TP1 cases
-run again with TRITON_INTERPRET=1 through the Triton kernels.
+f_rnn after rejected tokens, the registered class names. The fp16 TP1 case
+through the Triton kernels: test_m12_inkling2_dspark_gpu.py.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import math
-import os
 import pathlib
-import re
-import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -42,7 +39,6 @@ def _have_vllm() -> bool:
 
 pytestmark = pytest.mark.skipif(not _have_vllm(), reason="vLLM not importable")
 
-INTERPRETED = os.environ.get("TRITON_INTERPRET") == "1"
 H, HEADS, KV_HEADS, D, INTER = 64, 4, 2, 16, 128
 LAYERS, LOCAL, WINDOW, BLOCK, RANK = 3, (0, 2), 6, 8, 8
 VOCAB, PADDED_VOCAB, TAPS = 50, 56, 3
@@ -248,11 +244,19 @@ def _head(rank: int, tp_size: int, dtype: torch.dtype, target, sharded: bool):
 
 
 def _build(
-    tp_size: int, dtype: torch.dtype, checkpoint, target, *, sharded: bool = False
+    tp_size: int,
+    dtype: torch.dtype,
+    checkpoint,
+    target,
+    *,
+    sharded: bool = False,
+    device: str = "cpu",
 ):
     from vllm_sm70.models.inkling2_sm70.dspark import Inkling2DSparkSm70Model
 
-    harness = hx.PagedHarness(tp_size, block_size=PAGE, dtype=dtype, num_blocks=96)
+    harness = hx.PagedHarness(
+        tp_size, block_size=PAGE, dtype=dtype, num_blocks=96, device=device
+    )
     hf_config = _config()
     models = []
     for rank in range(tp_size):
@@ -263,14 +267,19 @@ def _build(
             loaded = model.load_weights(checkpoint.items())
             assert loaded == {name for name, _ in model.named_parameters()}
             model.lm_head = _head(rank, tp_size, dtype, target, sharded)
-            models.append(model)
+            models.append(model.to(device))
+    on_device = {name: t.to(device) for name, t in target.items()}
     # A sharded head's fold is a collective.
-    harness.lockstep(lambda rank: models[rank].attach_target(_Target(target, dtype)))
+    harness.lockstep(
+        lambda rank: models[rank].attach_target(_Target(on_device, dtype))
+    )
     harness.bind()
     return harness, models
 
 
-def _speculator(model, num_reqs: int, max_tokens: int, dtype: torch.dtype):
+def _speculator(
+    model, num_reqs: int, max_tokens: int, dtype: torch.dtype, device: str = "cpu"
+):
     """The speculator's state that its context-anchor and sampling steps read,
     without the v0.33 runner around it; it samples greedily."""
     from vllm_sm70.models.inkling2_sm70.speculator import Inkling2DSparkSm70Speculator
@@ -279,14 +288,16 @@ def _speculator(model, num_reqs: int, max_tokens: int, dtype: torch.dtype):
     steps = BLOCK - 1
     spec.model = model
     spec.num_speculative_steps = steps
-    spec.hidden_states = torch.zeros(max_tokens, TAPS * H, dtype=dtype)
-    spec.f_rnn = torch.zeros(num_reqs, H, dtype=dtype)
-    spec.draft_tokens = torch.zeros(num_reqs, steps, dtype=torch.int64)
-    spec._anchor_idx = torch.arange(num_reqs) * BLOCK
+    spec.hidden_states = torch.zeros(max_tokens, TAPS * H, dtype=dtype, device=device)
+    spec.f_rnn = torch.zeros(num_reqs, H, dtype=dtype, device=device)
+    spec.draft_tokens = torch.zeros(num_reqs, steps, dtype=torch.int64, device=device)
+    spec._anchor_idx = torch.arange(num_reqs, device=device) * BLOCK
     rows = torch.arange(num_reqs)[:, None] * BLOCK + torch.arange(1, BLOCK)
-    spec.sample_indices = rows.flatten()
-    spec.sample_idx_mapping = torch.arange(num_reqs).repeat_interleave(steps)
-    spec.sample_pos = torch.zeros(num_reqs * steps, dtype=torch.int64)
+    spec.sample_indices = rows.flatten().to(device)
+    spec.sample_idx_mapping = (
+        torch.arange(num_reqs).repeat_interleave(steps).to(device)
+    )
+    spec.sample_pos = torch.zeros(num_reqs * steps, dtype=torch.int64, device=device)
     spec.logits = []
 
     def sample(logits, idx_map, sample_pos, step):
@@ -305,22 +316,26 @@ def run_rounds(
     *,
     sharded: bool = False,
     skip: frozenset[int] = frozenset(),
+    device: str = "cpu",
 ):
     """Per drafted round and request: (ctx_len, anchor, tokens, logits
-    [7, V]) of every rank, and the fp32 features. Rounds in `skip` verify no
-    drafts, as the speculator's propose with num_speculative_tokens 0: the
-    context step stores the K/V only and there is no block step."""
+    [7, V]) of every rank, on the CPU, and the fp32 features. Rounds in
+    `skip` verify no drafts, as the speculator's propose with
+    num_speculative_tokens 0: the context step stores the K/V only and there
+    is no block step. The models run on `device`."""
     from vllm.forward_context import get_forward_context
 
     checkpoint, target = _checkpoint(seed), _target_weights(seed + 1)
-    harness, models = _build(tp_size, dtype, checkpoint, target, sharded=sharded)
+    harness, models = _build(
+        tp_size, dtype, checkpoint, target, sharded=sharded, device=device
+    )
     g = torch.Generator().manual_seed(seed + 2)
     total = {r: sum(rnd[r] for rnd in ROUNDS) for r in ROUNDS[0]}
     features = {r: torch.randn(n, TAPS * H, generator=g) for r, n in total.items()}
     anchors = torch.randint(1, VOCAB, (len(ROUNDS), 2), generator=g)
     for req in ROUNDS[0]:
         harness.add_request(req)
-    specs = [_speculator(m, 2, 64, dtype) for m in models]
+    specs = [_speculator(m, 2, 64, dtype, device) for m in models]
     results = []
     for index, schedule in enumerate(ROUNDS):
         ctx = {r: harness.requests[r].computed + n for r, n in schedule.items()}
@@ -328,16 +343,20 @@ def run_rounds(
         def store(rank, batch, index=index):
             model, spec = models[rank], specs[rank]
             feats = batch.take({r: f.to(dtype) for r, f in features.items()})
+            feats = feats.to(device)
             md = get_forward_context().attn_metadata
             names = model.get_draft_kv_cache_layer_names()
             slots = [md[name].slot_mapping for name in names]
-            model.precompute_and_store_context_kv(feats, batch.positions, slots)
+            positions = batch.positions.to(device)
+            model.precompute_and_store_context_kv(feats, positions, slots)
             spec.hidden_states[: feats.shape[0]] = feats
             if index in skip:
                 return list(batch.req_ids)
             rejected = torch.zeros(len(batch.req_ids), dtype=torch.int32)
             spec.prepare_context_anchor(
-                len(batch.req_ids), batch.query_start_loc, rejected
+                len(batch.req_ids),
+                batch.query_start_loc.to(device),
+                rejected.to(device),
             )
             return list(batch.req_ids)
 
@@ -351,16 +370,17 @@ def run_rounds(
             ids = torch.full((batch.num_tokens,), MASK_ID, dtype=torch.int64)
             for r in batch.req_ids:
                 ids[batch.rows(r).start] = anchors[index, "ab".index(r)]
-            hidden = model(ids, batch.positions)
+            ids = ids.to(device)
+            hidden = model(ids, batch.positions.to(device))
             assert hidden.dtype == dtype and hidden.shape == (batch.num_tokens, H)
             # f_rnn rows follow the context step's request order.
             spec.f_rnn = spec.f_rnn[[f_rows[r] for r in batch.req_ids]]
             spec.input_buffers = SimpleNamespace(input_ids=ids)
             spec.logits = []
             spec._sample_sequential(len(batch.req_ids), hidden)
-            logits = torch.stack(spec.logits, 1)
+            logits = torch.stack(spec.logits, 1).cpu()
             return {
-                r: (spec.draft_tokens[i].clone(), logits[i])
+                r: (spec.draft_tokens[i].clone().cpu(), logits[i])
                 for i, r in enumerate(batch.req_ids)
             }
 
@@ -389,9 +409,12 @@ def fp32_run():
     ],
 )
 def test_draft_logits_match_the_dense_reference(tp_size, dtype, sharded):
-    if INTERPRETED and (tp_size, dtype) != (1, torch.float16):
-        pytest.skip("the interpreted child runs the fp16 TP1 case")
-    results, features, checkpoint, target = run_rounds(tp_size, dtype, sharded=sharded)
+    check_against_the_reference(run_rounds(tp_size, dtype, sharded=sharded), dtype)
+
+
+def check_against_the_reference(run, dtype: torch.dtype) -> None:
+    """The drafts of `run` (run_rounds) against the dense fp32 reference."""
+    results, features, checkpoint, target = run
     assert max(ctx for _, ctx, _, _ in results) > WINDOW + BLOCK + PAGE
     worst = 0.0
     for req, ctx_len, anchor, per_rank in results:
@@ -410,8 +433,6 @@ def test_draft_logits_match_the_dense_reference(tp_size, dtype, sharded):
 
 
 def test_the_fp16_draft_tokens_mostly_agree_with_fp32(fp32_run):
-    if INTERPRETED:
-        pytest.skip("covered by the parent run")
     fp16, *_ = run_rounds(1, torch.float16)
     same = total = 0
     for (_, _, _, a), (_, _, _, b) in zip(fp32_run[0], fp16, strict=True):
@@ -425,8 +446,6 @@ def test_rounds_without_drafts_keep_the_draft_in_sync(fp32_run, skip):
     """A step that verifies no drafts (spec_policy.py) stores the context
     K/V only; a later drafting round gives the drafts and logits of a run
     that drafted every round."""
-    if INTERPRETED:
-        pytest.skip("covered by the parent run")
     got, *_ = run_rounds(1, torch.float32, skip=skip)
     want = [
         result
@@ -445,45 +464,10 @@ def test_rounds_without_drafts_keep_the_draft_in_sync(fp32_run, skip):
 # --- pieces -------------------------------------------------------------------------
 
 
-@pytest.mark.integration
-def test_interpreted_suite():
-    """Run the fp16 TP1 case again with TRITON_INTERPRET=1: every draft op
-    through its Triton kernel."""
-    if INTERPRETED:
-        pytest.skip("this is the interpreted child run")
-    env = dict(os.environ, TRITON_INTERPRET="1")
-    env.pop("VLLM_SM70_INKLING_DSPARK_KERNELS", None)
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            __file__,
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            "-m",
-            "not gpu",
-            "-k",
-            "tp1-fp16 or kernels_are_on",
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=1800,
-        check=False,
-    )
-    tail = proc.stdout[-4000:] + proc.stderr[-2000:]
-    assert proc.returncode == 0, tail
-    summary = proc.stdout.strip().splitlines()[-1]
-    assert re.search(r"\b2 passed", summary), summary
-    assert "skipped" not in summary, summary
-
-
-def test_kernels_are_on_in_the_interpreter():
+def test_kernels_are_off_on_the_cpu():
     from vllm_sm70.models.inkling2_sm70 import dspark
 
-    assert dspark.kernels_on(torch.zeros(1)) is INTERPRETED
+    assert dspark.kernels_on(torch.zeros(1)) is False
 
 
 def test_prepare_context_anchor_reads_the_last_accepted_row():

@@ -1,29 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inkling 2 Triton norm kernels (vendored ops/norm.py, attn_res.py, loop.py,
 and the gate and residual kernels of ops/fused.py) and their route
-(inkling2_sm70/norms.py), on CPU.
+(inkling2_sm70/norms.py), on the CPU.
 
 - provenance: each vendored file, with its stored patch reverse-applied, is
   the upstream file of the recorded sha256;
 - the sources hold nothing sm_70 rejects or runs slowly: PDL only behind
   USE_GDC, no tanh.approx, no tl.dot, no bfloat16, no SM100/SM120 import;
 - the switch VLLM_SM70_INKLING_TRITON_NORMS and the route choice;
-- the kernels through Triton's interpreter against the torch reference ops
-  (fp32 within 1e-5, fp16 within 2e-3), and the route against the torch one.
+- on CPU tensors the route runs the torch reference ops and calls no kernel.
 
-The interpreted cases run in a child pytest with TRITON_INTERPRET=1
-(test_interpreted_suite). GPU version: test_m12_inkling2_triton_norms_gpu.py.
+The kernels themselves: test_m12_inkling2_triton_norms_gpu.py.
 """
 
 from __future__ import annotations
 
 import hashlib
 import importlib.util
-import os
 import pathlib
 import re
-import subprocess
-import sys
 
 import pytest
 
@@ -45,49 +40,6 @@ OPS = PKG / "ops"
 VENDORED = ("norm.py", "attn_res.py", "loop.py")
 COMMIT = "c32251b5d192f0f72f9ca8c5595d1d43f1dd37b8"
 SWITCH = "VLLM_SM70_INKLING_TRITON_NORMS"
-INTERPRETED = os.environ.get("TRITON_INTERPRET") == "1"
-FP32_TOL = 1e-5
-FP16_TOL = 2e-3
-DTYPES = [
-    pytest.param(torch.float32, FP32_TOL, id="fp32"),
-    pytest.param(torch.float16, FP16_TOL, id="fp16"),
-]
-
-
-@pytest.mark.integration
-def test_interpreted_suite():
-    """Run this module again with TRITON_INTERPRET=1 (Triton reads it at
-    import) and require the interpreted cases to pass, none skipped."""
-    if INTERPRETED:
-        pytest.skip("this is the interpreted child run")
-    env = dict(os.environ, TRITON_INTERPRET="1")
-    env.pop(SWITCH, None)
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            __file__,
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            "-m",
-            "not gpu",
-            "-k",
-            "not test_interpreted_suite",
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=1800,
-        check=False,
-    )
-    tail = proc.stdout[-4000:] + proc.stderr[-2000:]
-    assert proc.returncode == 0, tail
-    summary = proc.stdout.strip().splitlines()[-1]
-    passed = re.search(r"(\d+) passed", summary)
-    assert passed and int(passed.group(1)) >= 60, summary
-    assert "skipped" not in summary, summary
 
 
 # --- provenance ---------------------------------------------------------------
@@ -188,9 +140,6 @@ def test_pdl_follows_the_compute_capability(monkeypatch):
     assert source.count("USE_GDC=use_gdc()") == 1
     assert source.count("launch_pdl=use_gdc()") == 1
     assert source.count("gdc_wait()") == 2 == source.count("    if USE_GDC:\n")
-    if INTERPRETED:
-        assert _compat.use_gdc() is False
-        return
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     for capability, expected in (((7, 0), False), ((8, 9), False), ((9, 0), True)):
         monkeypatch.setattr(
@@ -224,65 +173,26 @@ def test_switch_sets_the_route(monkeypatch, value, mode):
     gpu = type("Gpu", (), {"is_cuda": True})()
     for decode_only in (False, True):
         want = decode_only if mode is None else mode
-        assert norms.on_triton(x, decode_only) is (INTERPRETED and want)
+        assert norms.on_triton(x, decode_only) is False
         bank = norms.Bank(x, 1, decode_only=decode_only)
-        assert bank.triton is (INTERPRETED and want)
+        assert bank.triton is False
         # A GPU tensor follows the route when Triton is there.
         monkeypatch.setattr(_compat, "AVAILABLE", True)
         assert norms.on_triton(gpu, decode_only) is want
         monkeypatch.setattr(_compat, "AVAILABLE", False)
-        assert norms.on_triton(gpu, decode_only) is (INTERPRETED and want)
-    assert norms.on_triton(x) is (INTERPRETED and bool(mode))
-
-
-FUSED = ("gate_down", "gate_up", "residual_add")
-
-
-def _forbid_kernels(monkeypatch):
-    from vllm_sm70.models.inkling2_sm70 import norms
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("a Triton kernel wrapper was called")
-
-    monkeypatch.setattr(norms.norm_ops, "rms_norm", forbidden)
-    monkeypatch.setattr(norms.attn_res_ops, "attn_res", forbidden)
-    monkeypatch.setattr(norms.loop_ops, "pair_rms_norm", forbidden)
-    monkeypatch.setattr(norms.loop_ops, "blend_rms_norm", forbidden)
-    for name in FUSED:
-        monkeypatch.setattr(norms.fused_ops, name, forbidden)
-
-
-def _counted(calls: dict[str, int], name: str, real):
-    def wrapper(*args, **kwargs):
-        calls[name] = calls.get(name, 0) + 1
-        return real(*args, **kwargs)
-
-    return wrapper
-
-
-def _count_kernels(monkeypatch) -> dict[str, int]:
-    from vllm_sm70.models.inkling2_sm70 import norms
-
-    calls: dict[str, int] = {}
-    for module, name in (
-        (norms.norm_ops, "rms_norm"),
-        (norms.attn_res_ops, "attn_res"),
-        (norms.loop_ops, "pair_rms_norm"),
-        (norms.loop_ops, "blend_rms_norm"),
-        *((norms.fused_ops, name) for name in FUSED),
-    ):
-        monkeypatch.setattr(module, name, _counted(calls, name, getattr(module, name)))
-    return calls
+        assert norms.on_triton(gpu, decode_only) is False
+    assert norms.on_triton(x) is False
 
 
 def test_torch_route_matches_the_reference_ops_and_calls_no_kernel(monkeypatch):
-    """The route off the GPU, and with the switch at 0 in the interpreter."""
+    """The route on CPU tensors, with the switch at 0."""
     import _inkling2_norms as cases
+    import _inkling2_norms_calls
 
     from vllm_sm70.models.inkling2_sm70.ops import torch_ref
 
     monkeypatch.setenv(SWITCH, "0")
-    _forbid_kernels(monkeypatch)
+    _inkling2_norms_calls.forbid_kernels(monkeypatch)
     for case in cases.ROUTE_CASES:
         out = cases.route_outputs(cases.Inputs("cpu", torch.float32), case, 5, 48, 2)
         assert len(out) - 2 == (case[3] or max(case[1], case[2])), case[0]
@@ -302,15 +212,16 @@ def test_torch_route_matches_the_reference_ops_and_calls_no_kernel(monkeypatch):
             cases.residual_outputs(inputs, 5, 48, 1, start=start, gated=gated)
 
 
-def test_default_route_takes_the_kernels_on_decode_only_batches(monkeypatch):
-    """Switch unset: a forward that is not decode-only calls no kernel; in
-    the interpreter a decode-only one does."""
+def test_default_route_off_the_gpu_calls_no_kernel(monkeypatch):
+    """Switch unset: on CPU tensors no forward calls a kernel, decode-only
+    or not."""
     import _inkling2_norms as cases
+    import _inkling2_norms_calls
 
     from vllm_sm70.models.inkling2_sm70 import norms
 
     monkeypatch.delenv(SWITCH, raising=False)
-    calls = _count_kernels(monkeypatch)
+    calls = _inkling2_norms_calls.count_kernels(monkeypatch)
     inputs = cases.Inputs("cpu", torch.float32, seed=4)
     state, query, weight = (
         inputs.randn(3, 48),
@@ -324,134 +235,4 @@ def test_default_route_takes_the_kernels_on_decode_only_batches(monkeypatch):
         residual = norms.Residual(state, inputs.randn(3, 48), bank.triton)
         norms.sublayer_inputs(bank, residual, query, weight, cases.EPS, state.dtype)
         residual.add(inputs.randn(3, 48), state.dtype)
-        if decode_only and INTERPRETED:
-            assert calls == {"rms_norm": 1, "attn_res": 1, "residual_add": 1}
-        else:
-            assert calls == {}
-
-
-# --- interpreted kernels --------------------------------------------------------
-
-
-@pytest.fixture
-def cases():
-    if not INTERPRETED:
-        pytest.skip("runs in the TRITON_INTERPRET=1 child (test_interpreted_suite)")
-    import _inkling2_norms
-
-    return _inkling2_norms
-
-
-@pytest.mark.parametrize(("dtype", "tol"), DTYPES)
-@pytest.mark.parametrize(("tokens", "hidden"), [(1, 48), (5, 64), (3, 600)])
-def test_rms_norm_kernel(cases, dtype, tol, tokens, hidden):
-    assert cases.check_rms_norm(cases.Inputs("cpu", dtype), tokens, hidden) <= tol
-
-
-@pytest.mark.parametrize(("dtype", "tol"), DTYPES)
-@pytest.mark.parametrize("stack_normed", [False, True], ids=["raw", "normed"])
-@pytest.mark.parametrize("norm", [False, True], ids=["mix", "mix_norm"])
-@pytest.mark.parametrize("case", range(6))
-def test_attn_res_kernels(cases, dtype, tol, stack_normed, norm, case):
-    tokens, blocks, queries = cases.ATTN_RES_CASES[case]
-    err = cases.check_attn_res(
-        cases.Inputs("cpu", dtype, seed=case),
-        tokens,
-        48,
-        blocks,
-        queries,
-        norm=norm,
-        addend=case % 2 == 1,
-        stack_normed=stack_normed,
-    )
-    assert err <= tol
-
-
-@pytest.mark.parametrize("norm", [False, True], ids=["mix", "mix_norm"])
-def test_attn_res_blocked_kernel_walks_a_wide_row(cases, norm):
-    """H above the 1024-wide block of the large-batch kernel."""
-    err = cases.check_attn_res(
-        cases.Inputs("cpu", torch.float32),
-        257,
-        1100,
-        2,
-        1,
-        norm=norm,
-        addend=True,
-        stack_normed=True,
-    )
-    assert err <= FP32_TOL
-
-
-@pytest.mark.parametrize(("dtype", "tol"), DTYPES)
-@pytest.mark.parametrize(("streams", "tokens"), [(1, 1), (3, 5), (2, 17)])
-def test_loop_kernels(cases, dtype, tol, streams, tokens):
-    """Up to fused.MAX_TOKENS tokens the gate kernels, above it the pair
-    norm and torch.bmm."""
-    inputs = cases.Inputs("cpu", dtype, seed=streams)
-    assert cases.check_pair_rms_norm(inputs, streams, tokens, 48) <= tol
-    assert cases.check_blend(inputs, streams, tokens, 48) <= tol
-
-
-@pytest.mark.parametrize(("dtype", "tol"), DTYPES)
-@pytest.mark.parametrize(("streams", "tokens", "hidden"), [(1, 1, 48), (3, 4, 600)])
-def test_gate_kernels(cases, dtype, tol, streams, tokens, hidden):
-    inputs = cases.Inputs("cpu", dtype, seed=tokens)
-    assert cases.check_gate_kernels(inputs, streams, tokens, hidden) <= tol
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16], ids=["fp32", "fp16"])
-def test_residual_add_kernel_is_exact(cases, dtype):
-    assert cases.check_residual_add(cases.Inputs("cpu", dtype), 3, 1100) == 0.0
-
-
-@pytest.mark.parametrize(("dtype", "tol"), DTYPES)
-@pytest.mark.parametrize("gated", [False, True], ids=["first_pass", "gated"])
-@pytest.mark.parametrize("start", [False, True], ids=["inside", "block_start"])
-def test_residual_route_matches_the_torch_route(
-    cases, monkeypatch, dtype, tol, gated, start
-):
-    calls = _count_kernels(monkeypatch)
-    monkeypatch.setenv(SWITCH, "1")
-    inputs = cases.Inputs("cpu", dtype, seed=7)
-    got = cases.residual_outputs(inputs, 3, 48, 2, start=start, gated=gated)
-    assert calls["residual_add"] == calls["attn_res"] - gated == 1
-    assert calls.get("gate_down", 0) == calls.get("gate_up", 0) == int(gated)
-    used = dict(calls)
-    monkeypatch.setenv(SWITCH, "0")
-    inputs = cases.Inputs("cpu", dtype, seed=7)
-    want = cases.residual_outputs(inputs, 3, 48, 2, start=start, gated=gated)
-    assert calls == used, "the torch route launched a kernel"
-    assert cases.rel_err(got[0], want[0]) <= tol
-    assert torch.equal(got[1], want[1])
-
-
-@pytest.mark.parametrize(("dtype", "tol"), DTYPES)
-@pytest.mark.parametrize("case", range(8))
-@pytest.mark.parametrize("blocks", [0, 2])
-def test_triton_route_matches_the_torch_route(
-    cases, monkeypatch, dtype, tol, case, blocks
-):
-    case = cases.ROUTE_CASES[case]
-    if case[3] and not blocks:
-        blocks = 1
-    calls = _count_kernels(monkeypatch)
-    monkeypatch.setenv(SWITCH, "1")
-    got = cases.route_outputs(cases.Inputs("cpu", dtype), case, 5, 48, blocks)
-    assert calls.get("rms_norm", 0) >= 1 + blocks
-    if case[1]:
-        assert calls["attn_res"] == 1 + bool(case[3])
-    if case[3]:
-        # Five tokens: the gate kernels, not the pair norm and torch.bmm.
-        assert calls["gate_down"] == calls["gate_up"] == calls["blend_rms_norm"] == 1
-        assert "pair_rms_norm" not in calls
-    if case[0] in ("local_attention", "global_attention"):
-        # One launch for the mix and its norms.
-        assert calls["rms_norm"] == 1 + blocks
-    used = dict(calls)
-    monkeypatch.setenv(SWITCH, "0")
-    want = cases.route_outputs(cases.Inputs("cpu", dtype), case, 5, 48, blocks)
-    assert calls == used, "the torch route launched a kernel"
-    assert len(got) == len(want)
-    for a, b in zip(got, want):
-        assert cases.rel_err(a, b) <= tol, case[0]
+        assert calls == {}

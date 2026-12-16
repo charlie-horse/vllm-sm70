@@ -7,22 +7,17 @@ the soft-capped SwiGLU op (ops/activation.py), on CPU.
 - the torch form of the route against the torch expert sum of moe.py (fp32
   within 1e-5, fp16 within 2e-3) at M from 1 to 600, skewed routing, padding
   rows, out-of-range ids, chunks, and the tiny checkpoint's MXFP8 layer;
-- no host sync and the same ops for two routings of one batch size;
-- through Triton's interpreter: the SwiGLU kernel within 1 fp16 ulp of the
-  torch form, the slot GEMV kernel, the whole route with its kernels.
-The interpreted cases run in a child pytest with TRITON_INTERPRET=1
-(test_interpreted_suite). AOT compile check:
-tests/ops/test_m12_inkling2_triton_sm70_compile_cpu.py.
+- no host sync and the same ops for two routings of one batch size.
+The Triton kernels run in test_m12_inkling2_grouped_moe_gpu.py. AOT compile
+check: tests/ops/test_m12_inkling2_triton_sm70_compile_cpu.py.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import pathlib
 import re
-import subprocess
 import sys
 from types import SimpleNamespace
 from unittest import mock
@@ -48,8 +43,6 @@ from inkling2_sync_guard import no_host_sync
 OPS = HERE.parents[1] / "vllm_sm70" / "models" / "inkling2_sm70" / "ops"
 TINY = HERE.parent / "models" / "fixtures" / "inkling2_tiny"
 SWITCH = "VLLM_SM70_INKLING_GROUPED_MOE"
-INTERPRETED = os.environ.get("TRITON_INTERPRET") == "1"
-interpreted = pytest.mark.skipif(not INTERPRETED, reason="interpreted child run only")
 EXPERTS, HIDDEN, INTERMEDIATE, TOP_K = 8, 64, 32, 2
 GATE_CAP, UP_CAP = 4.0, 25.0
 DTYPES = [
@@ -144,8 +137,7 @@ def test_kill_switch_only_zero_turns_the_route_off(monkeypatch, value, enabled):
     assert moe.SWITCH == SWITCH
     with mock.patch.object(moe._compat, "AVAILABLE", True):
         assert moe.on_grouped(SimpleNamespace(is_cuda=True)) is enabled
-    if not INTERPRETED:
-        assert moe.on_grouped(torch.zeros(1)) is False
+    assert moe.on_grouped(torch.zeros(1)) is False
 
 
 @pytest.mark.parametrize("on", [True, False])
@@ -310,123 +302,3 @@ def test_softcap_torch_form_writes_into_out():
     gate, up = gate_up.chunk(2, dim=-1)
     assert got is out
     assert torch.equal(out, torch_ref.softcapped_swiglu(gate, up, GATE_CAP, UP_CAP))
-
-
-# --- interpreted kernels ----------------------------------------------------------------
-
-
-@pytest.mark.integration
-def test_interpreted_suite():
-    """Run this module again with TRITON_INTERPRET=1 (Triton reads it at
-    import) and require the interpreted cases to pass, none skipped."""
-    if INTERPRETED:
-        pytest.skip("this is the interpreted child run")
-    env = dict(os.environ, TRITON_INTERPRET="1")
-    env.pop(SWITCH, None)
-    proc = subprocess.run(
-        [
-            sys.executable, "-m", "pytest", __file__, "-q", "-p",
-            "no:cacheprovider", "-m", "not gpu", "-k",
-            "interpreted and not test_interpreted_suite",
-        ],
-        env=env, capture_output=True, text=True, timeout=3600, check=False,
-    )  # fmt: skip
-    tail = proc.stdout[-4000:] + proc.stderr[-2000:]
-    assert proc.returncode == 0, tail
-    summary = proc.stdout.strip().splitlines()[-1]
-    passed = re.search(r"(\d+) passed", summary)
-    assert passed and int(passed.group(1)) >= 20, summary
-    assert "skipped" not in summary, summary
-
-
-def _ulps(got: torch.Tensor, want: torch.Tensor) -> torch.Tensor:
-    """|got - want| in fp16 units in the last place of the larger value."""
-    big = torch.maximum(got.float().abs(), want.float().abs())
-    exponent = torch.floor(torch.log2(big.clamp(min=2.0**-14)))
-    return (got.float() - want.float()).abs() / torch.exp2(exponent - 10)
-
-
-# No tiny magnitudes: the interpreter's tanh form (ops/_compat.py) loses them;
-# the GPU test covers them with libdevice tanh.
-SATURATING = [0.0, -0.0, 0.5, -3.0, 16.0, -16.0, 30.0, -30.0,
-              100.0, -100.0, 1e3, -1e3, 3e4, -3e4, 65504.0, -65504.0]  # fmt: skip
-
-
-@interpreted
-@pytest.mark.parametrize("inputs", ["random", "saturating"])
-def test_interpreted_softcap_kernel_within_one_ulp(inputs):
-    from vllm_sm70.models.inkling2_sm70.ops import activation, torch_ref
-
-    g = torch.Generator().manual_seed(7)
-    if inputs == "random":
-        gate_up = (torch.randn(33, 2 * 48, generator=g) * 6).half()
-    else:
-        values = torch.tensor(SATURATING)
-        pairs = torch.cartesian_prod(values, values)
-        gate_up = torch.cat([pairs[:, :1], pairs[:, 1:]], 1).half()
-    rows, units = gate_up.shape[0], gate_up.shape[1] // 2
-    out = torch.full((rows, units), float("nan"), dtype=torch.float16)
-    pointer = out.data_ptr()
-    got = activation.softcapped_swiglu_out(gate_up, out, GATE_CAP, UP_CAP)
-    assert got is out and out.data_ptr() == pointer
-    gate, up = gate_up.chunk(2, dim=-1)
-    want = torch_ref.softcapped_swiglu(gate, up, GATE_CAP, UP_CAP)
-    assert bool(torch.isfinite(out).all())
-    assert float(_ulps(out, want).max()) <= 1.0
-    assert float(out.float().abs().max()) <= min(800.0, GATE_CAP * UP_CAP)
-
-
-@interpreted
-@pytest.mark.parametrize("row_div", [1, TOP_K])
-def test_interpreted_slot_gemv(row_div):
-    gg = _gg()
-    g = torch.Generator().manual_seed(row_div)
-    weight = torch.randn(EXPERTS, 40, 150, generator=g)
-    slot_experts = torch.tensor([3, -1, 0, 7, 7, -1], dtype=torch.int32)
-    inputs = torch.randn(6 // row_div, 150, generator=g)
-    got = gg._slot_gemv(inputs, weight, slot_experts, row_div, kernels=True)
-    want = gg._slot_gemv(inputs, weight, slot_experts, row_div, kernels=False)
-    assert (got - want).abs().max() <= 1e-4
-    assert bool((got[[1, 5]] == 0).all())
-
-
-@interpreted
-@pytest.mark.parametrize("dtype, tol", DTYPES)
-@pytest.mark.parametrize(
-    "m, skew",
-    [(1, False), (2, False), (8, False), (40, False), (64, False), (40, True)],
-)
-def test_interpreted_route_matches_torch_paths(dtype, tol, m, skew):
-    module = experts(dtype)
-    args = batch(module, m, seed=m, skew=skew, pad=[m - 1] if m > 1 else ())
-    got = grouped(module, *args, kernels=True)
-    assert max_abs_rel(got, grouped(module, *args, kernels=False)) <= tol
-    assert max_abs_rel(got, oracle(module, *args)) <= tol
-    if m > 1:
-        assert bool((got[m - 1] == 0).all())
-
-
-@interpreted
-@pytest.mark.parametrize("m", [1, 40])
-def test_interpreted_module_forward_takes_the_kernels(monkeypatch, m):
-    monkeypatch.delenv(SWITCH, raising=False)
-    module = experts(torch.float16)
-    x = batch(module, m, seed=9)[0]
-    is_padding = torch.zeros(m, dtype=torch.bool)
-    assert _moe().on_grouped(x)
-    out, ref = torch.full_like(x, float("nan")), torch.full_like(x, float("nan"))
-    with no_host_sync():
-        module(x, out, is_padding, True)
-    monkeypatch.setenv(SWITCH, "0")
-    assert not _moe().on_grouped(x)
-    module(x, ref, is_padding, True)
-    assert max_abs_rel(out, ref) <= 2e-3
-
-
-@interpreted
-@pytest.mark.parametrize("m", [2, 40])
-def test_interpreted_kernels_have_no_host_sync(m):
-    module = experts(torch.float16)
-    first, _ = _traced(module, m, 5, kernels=True)
-    second, out = _traced(module, m, 6, kernels=True)
-    assert first == second and bool(torch.isfinite(out).all())

@@ -2,8 +2,8 @@
 
 These checks show that a build of this repo runs correctly and fast enough
 on Volta GPUs (V100, `sm_70`).
-- **Unit and integration tests** (pytest) check code paths and single
-  kernels; see [Test tiers](#test-tiers).
+- **Unit and GPU tests** (pytest) check code paths and single kernels;
+  see [Test tiers](#test-tiers).
 - **Numeric gates** check that the model's numbers stay within a known
   tolerance of a reference.
 - **Server checks** start a real vLLM server and test its speed and answers.
@@ -20,22 +20,23 @@ the tests into tiers. Pick a tier with `-m`.
 | tier | marker | what it is | where it runs |
 |---|---|---|---|
 | unit | none of the below | one function or code path on the CPU, in seconds | CI, every PR |
-| integration | `integration` | kernels or several parts together, e.g. a Triton kernel run in Triton's CPU interpreter; minutes per test | CI in its own job when it needs no GPU |
-| GPU | `gpu` | needs a Volta GPU | never in CI; on a Volta host, see [GPU pytest](#gpu-pytest) |
+| GPU | `gpu` | runs a kernel or the model on a Volta GPU | never in CI; on a Volta host, see [GPU pytest](#gpu-pytest) |
 | benchmark | `slow` | timing runs | by hand |
 
 Rules:
-- A test that takes more than a few seconds on the CPU, or that starts a
-  child pytest, is marked `integration`.
-- A test that needs a GPU is marked `gpu`, whatever its tier. CI never runs
-  it, because CI has no Volta GPU.
+- A test that runs a GPU kernel is marked `gpu` and lives in a `*_gpu.py`
+  file. This holds for Triton kernels too: never run them in Triton's CPU
+  interpreter (`TRITON_INTERPRET=1`). CI never runs `gpu` tests, because CI
+  has no Volta GPU.
+- CPU-only checks of the same code (sources, switches, torch routes,
+  compiling a kernel to PTX) stay unit tests in the matching `*_cpu.py`
+  file.
 
-Run a tier on the CPU from the repo root (CI does the same, with
+Run the unit tier on the CPU from the repo root (CI does the same, with
 `-n auto --dist loadfile` from pytest-xdist):
 
 ```sh
-python -m pytest -q sm70/tests tests -m "not integration and not gpu"   # unit
-python -m pytest -q sm70/tests -m "integration and not gpu"             # CPU integration
+python -m pytest -q sm70/tests tests -m "not gpu"
 ```
 
 ## Build

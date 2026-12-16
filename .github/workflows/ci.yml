@@ -103,19 +103,16 @@ jobs:
     #          tree first on PYTHONPATH, so the U-hook tests (e.g. test_u1_hooks)
     #          run instead of skipping. Runs the CPU suite under pytest-xdist:
     #          every test file must pass alone and in any worker.
-    # tier:    unit runs `not integration`; integration runs the CPU-only
-    #          integration tests (Triton kernels in Triton's CPU interpreter).
-    #          Tests marked gpu never run here (docs/checks.md#test-tiers).
-    name: Python ${{ matrix.tier }} tests (CPU, vLLM ${{ matrix.vllm }})
+    # Tests marked gpu never run here (docs/checks.md#test-tiers).
+    name: Python unit tests (CPU, vLLM ${{ matrix.vllm }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { vllm: wheel, tier: unit }
-          - { vllm: patched, tier: unit }
-          - { vllm: patched, tier: integration }
+          - { vllm: wheel }
+          - { vllm: patched }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
@@ -201,7 +198,7 @@ jobs:
           # absent on CPU (the plugin tests stub what they need).
           echo "PYTHONPATH=$src${PYTHONPATH:+:$PYTHONPATH}" >> "$GITHUB_ENV"
 
-      - name: pytest (${{ matrix.tier }}, not gpu)
+      - name: pytest (not gpu)
         if: steps.detect.outputs.run == 'true'
         # Exit 5 means every collected test was deselected, which is fine on CPU.
         run: |
@@ -216,12 +213,7 @@ jobs:
             # loadfile: a file's tests share module state and module fixtures.
             xdist=(-n auto --dist loadfile --durations=25)
           fi
-          if [[ "${{ matrix.tier }}" == integration ]]; then
-            marks="integration and not gpu"
-          else
-            marks="not integration and not gpu"
-          fi
-          python -m pytest -q "${xdist[@]}" "${dirs[@]}" -m "$marks"; rc=$?
+          python -m pytest -q "${xdist[@]}" "${dirs[@]}" -m "not gpu"; rc=$?
           [[ $rc == 0 || $rc == 5 ]] || exit $rc
 
   # This job must never build vllm/tree/venv (hours of CUDA compile): eval

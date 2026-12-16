@@ -7,7 +7,7 @@ All math is fp32; each output is rounded once to its storage dtype.
 
 import torch
 
-from ._compat import INTERPRET, tl, triton
+from ._compat import tl, triton
 
 
 @triton.jit
@@ -21,13 +21,6 @@ def rsqrt(x):
         is_pure=True,
         pack=1,
     )
-
-
-if INTERPRET:
-
-    @triton.jit
-    def rsqrt(x):
-        return tl.rsqrt(x)
 
 
 @triton.jit

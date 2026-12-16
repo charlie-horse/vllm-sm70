@@ -10,18 +10,15 @@ the kernels of qwen4_sm70/qsa_triton.py.
 - ``reference.qsa_index_select`` in row chunks equals one scores + select;
 - ``register`` and the kill switches VLLM_SM70_QWEN4_QSA_INDEXER and
   VLLM_SM70_QWEN4_QSA_ATTN;
-- the Triton kernels through Triton's interpreter against the references,
-  in a child pytest with TRITON_INTERPRET=1 (test_interpreted_suite);
 - the Triton kernels compiled for sm_70 at Qwen4 sizes (no mma, no bf16).
+
+The kernels' numbers are checked on a GPU in test_qwen4_qsa_gpu.py.
 """
 
 from __future__ import annotations
 
 import importlib
 import importlib.util
-import os
-import re
-import subprocess
 import sys
 import types
 
@@ -44,8 +41,6 @@ pytestmark = pytest.mark.skipif(not _have_vllm(), reason="vLLM not importable")
 
 INDEXER_SWITCH = "VLLM_SM70_QWEN4_QSA_INDEXER"
 ATTN_SWITCH = "VLLM_SM70_QWEN4_QSA_ATTN"
-INTERPRETED = os.environ.get("TRITON_INTERPRET") == "1"
-interpreted = pytest.mark.skipif(not INTERPRETED, reason="interpreted child run only")
 BATCHES = pytest.mark.parametrize("batch", sorted(cases.SMALL_BATCHES))
 
 
@@ -235,80 +230,6 @@ def test_split_count_bounds():
     for rows in range(1, 300, 7):
         s = tri.split_count(rows, 2, 2051, 80)
         assert s & (s - 1) == 0 and 1 <= s <= tri.MAX_SPLITS
-
-
-# --- Triton kernels, interpreted ------------------------------------------------
-
-
-def test_interpreted_suite():
-    """Run this module again with TRITON_INTERPRET=1 (Triton reads it at
-    import) and require the interpreted cases to pass, none skipped."""
-    if INTERPRETED:
-        pytest.skip("this is the interpreted child run")
-    env = dict(os.environ, TRITON_INTERPRET="1")
-    env.pop(INDEXER_SWITCH, None)
-    env.pop(ATTN_SWITCH, None)
-    proc = subprocess.run(
-        [sys.executable, "-m", "pytest", __file__, "-q", "-p", "no:cacheprovider",
-         "-m", "not gpu", "-k", "interp_"],
-        env=env, capture_output=True, text=True, timeout=3600, check=False,
-    )  # fmt: skip
-    tail = proc.stdout[-4000:] + proc.stderr[-2000:]
-    assert proc.returncode == 0, tail
-    summary = proc.stdout.strip().splitlines()[-1]
-    passed = re.search(r"(\d+) passed", summary)
-    assert passed and int(passed.group(1)) >= 10, summary
-    assert "skipped" not in summary, summary
-
-
-@interpreted
-@BATCHES
-def test_interp_index_scores(batch):
-    c = _case(batch)
-    want, _ = _pipeline(c)
-    got = _tri().qsa_index_scores(c.iq, c.pooled, c.table, c.token_to_req, c.visible, c.width)
-    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
-
-
-@interpreted
-@BATCHES
-def test_interp_index_scores_wide_table(batch):
-    """A width far past every visible block (the whole block table, as in a
-    CUDA graph): the extra columns are -inf, the rest unchanged."""
-    c = _case(batch)
-    width = c.width + 200
-    ref = _ref().qsa_index_scores_ref
-    want = ref(c.iq, c.pooled, c.table, c.token_to_req, c.visible, width)
-    got = _tri().qsa_index_scores(c.iq, c.pooled, c.table, c.token_to_req, c.visible, width)
-    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
-
-
-@interpreted
-@BATCHES
-@pytest.mark.parametrize("splits", [1, 2, 4])
-def test_interp_sparse_attention(monkeypatch, batch, splits):
-    c = _case(batch)
-    _, packed = _pipeline(c)
-    args = (c.q, c.k_cache, c.v_cache, packed, c.table, c.token_to_req, c.gate, c.scale)
-    want = _ref().qsa_sparse_attention_ref(*args)
-    tri = _tri()
-    monkeypatch.setattr(tri, "split_count", lambda *a: splits)
-    got = tri.qsa_sparse_attention(*args)
-    torch.testing.assert_close(got.float(), want.float(), rtol=0, atol=2e-3)
-
-
-@interpreted
-def test_interp_sparse_attention_qwen4_heads():
-    """16 query heads on 2 KV heads, head dim 256, one empty row."""
-    c = cases.make_case([(40, 2), (9, 1)], dims={**cases.QWEN4, "token_topk": 16})
-    _, packed = _pipeline(c)
-    packed[-1, :] = -1
-    packed[-1, -1] = 0
-    args = (c.q, c.k_cache, c.v_cache, packed, c.table, c.token_to_req, c.gate, c.scale)
-    want = _ref().qsa_sparse_attention_ref(*args)
-    got = _tri().qsa_sparse_attention(*args)
-    torch.testing.assert_close(got.float(), want.float(), rtol=0, atol=2e-3)
-    assert (got[-1] == 0).all()
 
 
 # --- Triton kernels, compiled for sm_70 -----------------------------------------

@@ -1,22 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cases shared by the CPU (interpreted) and GPU tests of the Inkling 2
-routing kernels (inkling2_sm70/ops/routing.py).
+"""Cases shared by the CPU and GPU tests of the Inkling 2 routing kernels
+(inkling2_sm70/ops/routing.py).
 
 The torch routing is ``torch_ref.router`` with ``moe.route``'s padding
 masks; ``torch_route`` feeds it given logits through an identity gate,
 which reproduces them exactly. ``lowest_id_route`` is the same routing with
 top-k ties kept at the lowest expert id (torch.topk's rule on CUDA; CPU
 torch.topk breaks ties another way). Each check returns the largest weight
-difference after asserting the ids are identical.
+difference after asserting the ids are identical. ``small_module`` is a
+seeded expert layer of SMALL_* sizes.
 """
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from vllm_sm70.models.inkling2_sm70.ops import routing, torch_ref
 
 WEIGHT_TOL = 1e-6
+SMALL_EXPERTS, SMALL_HIDDEN, SMALL_INTERMEDIATE, SMALL_TOP_K = 8, 64, 32, 2
 
 
 def by_id(ids: torch.Tensor, weights: torch.Tensor):
@@ -124,3 +127,30 @@ def run_dispatch(logits, bias, top_k, scale, is_padding, x, pad_id):
         pad_id=pad_id, dispatch=(x, rows, sorted_ids, offsets),
     )  # fmt: skip
     return routed, rows, sorted_ids, offsets
+
+
+def small_module(dtype, device, seed=0):
+    """An Inkling2Sm70Experts of SMALL_* sizes (route scale 2) on `device`,
+    off the NVFP4 TurboMind route, with seeded weights."""
+    from types import SimpleNamespace
+
+    from vllm_sm70.models.inkling2_sm70 import moe
+
+    config = SimpleNamespace(
+        n_routed_experts=SMALL_EXPERTS,
+        hidden_size=SMALL_HIDDEN,
+        intermediate_size=SMALL_INTERMEDIATE,
+        num_experts_per_tok=SMALL_TOP_K,
+        route_scale=2.0,
+        mlp_gate_softcap=4.0,
+        mlp_up_softcap=25.0,
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_SM70_INKLING_NVFP4_TM", "0")
+        module = moe.Inkling2Sm70Experts(config, dtype=dtype).to(device)
+    g = torch.Generator().manual_seed(seed)
+    module.w13.copy_(torch.randn(module.w13.shape, generator=g) * 0.3)
+    module.w2.copy_(torch.randn(module.w2.shape, generator=g) * 0.3)
+    module.gate.weight.data.copy_(torch.randn(SMALL_EXPERTS, SMALL_HIDDEN, generator=g))
+    module.gate.bias.data.copy_(torch.randn(SMALL_EXPERTS, generator=g) * 0.1)
+    return module

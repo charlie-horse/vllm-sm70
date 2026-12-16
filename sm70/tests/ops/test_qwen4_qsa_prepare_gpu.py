@@ -5,7 +5,10 @@ SM70 GPU, against ``reference.qsa_prepare_ref`` on the same GPU:
 - Qwen4 sizes per rank at TP2: 1 KV head of dim 256, 4 indexer heads of dim
   128, blocks of 4 tokens, pages of 16; a 300-token prefill chunk, decode
   rows and a padding row; queries and every cache page but page 0 match;
-- the call captured in a CUDA graph and replayed on new inputs.
+- the call captured in a CUDA graph and replayed on new inputs;
+- a small case (2 KV heads of 32, 2 indexer heads of 16, pages of 8): a
+  prefill chunk, a decode row that completes a block and a padding row,
+  NeoX and interleaved RoPE, partial and full rotation.
 
     pytest -m gpu sm70/tests/ops/test_qwen4_qsa_prepare_gpu.py
 """
@@ -120,3 +123,66 @@ def test_cuda_graph_replay(mods):
     q_ref, kv_ref = _run(ref.qsa_prepare_ref, dec)
     torch.testing.assert_close(q_out.float(), q_ref.float(), rtol=0, atol=4e-3)
     torch.testing.assert_close(kv[1:].float(), kv_ref[1:].float(), rtol=0, atol=4e-3)
+
+
+# --- small case ----------------------------------------------------------------
+
+S_PAGE, S_RATIO, S_HKV, S_D, S_HI, S_DI = 8, 4, 2, 32, 2, 16
+
+
+def _small_case(rot: int, neox: bool):
+    """Request 0: prefill of positions 0-9; request 1: decode at position 7
+    (completes its second block); then one padding row."""
+    g = torch.Generator().manual_seed(rot + neox)
+    table = torch.tensor([[3, 5, 0, 0], [6, 2, 0, 0]], dtype=torch.int32)
+    pos = torch.tensor(list(range(10)) + [7, 0])
+    req = torch.tensor([0] * 10 + [1, 1])
+
+    def slot(r, p):
+        return int(table[r, p // S_PAGE]) * S_PAGE + p % S_PAGE
+
+    slots = torch.tensor([slot(0, p) for p in range(10)] + [slot(1, 7), -1])
+    n = len(pos)
+    kv = torch.randn(10, S_PAGE, S_HKV + 1, 2 * S_D, generator=g).half()
+    c = {
+        "projected_qk": torch.randn(n, (S_HI + 1) * S_DI, generator=g).half(),
+        "k": torch.randn(n, S_HKV, S_D, generator=g).half(),
+        "v": torch.randn(n, S_HKV, S_D, generator=g).half(),
+        "slots": slots,
+        "positions": pos,
+        "token_to_req": req,
+        "block_table": table,
+        "kv": kv,
+        "q_norm_w": torch.randn(S_DI, generator=g) * 0.1,
+        "k_norm_w": torch.randn(S_DI, generator=g) * 0.1,
+        "cos_sin_cache": torch.randn(64, rot, generator=g),
+    }
+    c = {k: v.cuda() for k, v in c.items()}
+    return c | {"eps": 1e-6, "rot": rot, "neox": neox, "ratio": S_RATIO}
+
+
+def _small_run(fn, c):
+    kv = c["kv"].clone()
+    key_cache, value_cache = kv.split(S_D, dim=-1)
+    q = fn(
+        c["projected_qk"], c["k"], c["v"], c["slots"], c["positions"],
+        c["token_to_req"], c["block_table"], key_cache, value_cache,
+        c["q_norm_w"], c["k_norm_w"], c["cos_sin_cache"], c["eps"], c["rot"],
+        c["neox"], c["ratio"],
+    )  # fmt: skip
+    return q, kv
+
+
+@pytest.mark.parametrize("rot", [8, S_DI])
+@pytest.mark.parametrize("neox", [True, False])
+def test_small_prepare_matches_reference(mods, rot, neox):
+    ref, tri = mods
+    c = _small_case(rot, neox)
+    q_ref, kv_ref = _small_run(ref.qsa_prepare_ref, c)
+    q_tri, kv_tri = _small_run(tri.qsa_prepare, c)
+    torch.testing.assert_close(q_tri.float(), q_ref.float(), rtol=0, atol=2e-3)
+    # The reference parks padding and non-completing writes in page 0.
+    torch.testing.assert_close(kv_tri[1:].float(), kv_ref[1:].float(), rtol=0, atol=2e-3)
+    assert torch.equal(kv_tri[0], c["kv"][0])
+    # Request 1's block at positions 4-7 starts on page 6, row 4.
+    assert not torch.equal(kv_tri[6, 4, S_HKV, S_D:], c["kv"][6, 4, S_HKV, S_D:])
