@@ -7,7 +7,7 @@ torch references (qsa_torch.py) on the same GPU.
 - 16 query heads on 2 KV heads of dim 256 with one empty row;
 - Qwen4 sizes: 16 query and 2 KV heads of dim 256, 4 indexer heads of dim
   128, budget 2048 tokens in blocks of 4; a prefill chunk past the budget
-  and a decode batch with contexts up to 24K tokens;
+  and decode batches (1 or 2 rows per request) with contexts up to 24K tokens;
 - scores within 1e-4 relative, selections that differ only among blocks
   of equal score, attention within 2e-3 of the reference;
 - select and attention captured in a CUDA graph and replayed on new inputs.
@@ -32,6 +32,7 @@ pytestmark = pytest.mark.gpu
 QWEN4_BATCHES = {
     "prefill-chunk": [(6000, 256)],
     "decode": [(24000, 1), (9000, 1), (2100, 1), (300, 1), (16384, 1), (5, 1)],
+    "mtp-decode": [(24000, 2), (9000, 2), (300, 2), (16384, 2)],
     "mixed": [(4100, 64), (12000, 1), (40, 40)],
 }
 
@@ -92,6 +93,20 @@ def test_small_index_scores_wide_table(mods, batch):
     width = c.width + 200
     want = ref.qsa_index_scores_ref(c.iq, c.pooled, c.table, c.token_to_req, c.visible, width)
     got = tri.qsa_index_scores(c.iq, c.pooled, c.table, c.token_to_req, c.visible, width)
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("batch", sorted(cases.SMALL_BATCHES))
+@pytest.mark.parametrize("tile", [(1, 16, 4), (1, 128, 8), (4, 64, 8), (4, 32, 8), (16, 32, 4)])
+def test_small_index_scores_tiles(mods, batch, tile):
+    """Every tile gives the reference scores, with rows of several requests
+    in one program and tiles that end past the last row."""
+    ref, tri = mods
+    c = cases.make_case(cases.SMALL_BATCHES[batch], device="cuda")
+    width = c.width + 70
+    args = (c.iq, c.pooled, c.table, c.token_to_req, c.visible, width)
+    want = ref.qsa_index_scores_ref(*args)
+    got = tri.qsa_index_scores(*args, tile=tile)
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
 
 

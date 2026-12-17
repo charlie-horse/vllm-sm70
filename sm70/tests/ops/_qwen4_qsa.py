@@ -85,13 +85,14 @@ def entry_sets(packed):
 
 
 # Batches: prefill chunks (several rows of one request, rows of two
-# requests in one 16-row score tile), decode (one row per request), contexts
+# requests in one 16-row score tile), decode (one or two rows per request), contexts
 # below and above the block budget, and rows with no complete block.
 SMALL_BATCHES = {
     "prefill-short": [(23, 23)],
     "prefill-over-budget": [(150, 40)],
     "mixed": [(70, 9), (3, 3), (200, 1), (41, 20)],
     "decode": [(5, 1), (33, 1), (130, 1), (257, 1), (64, 1)],
+    "mtp-decode": [(130, 2), (9, 2), (257, 2)],
 }
 
 
