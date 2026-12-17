@@ -45,7 +45,7 @@ _enabled = envs.environment_variables()[SWITCH]
 
 def on_triton(x: torch.Tensor) -> bool:
     """Whether the convs on `x` run the Triton kernels."""
-    if not (_compat.INTERPRET or (x.is_cuda and _compat.AVAILABLE)):
+    if not (x.is_cuda and _compat.AVAILABLE):
         return False
     return _enabled()
 

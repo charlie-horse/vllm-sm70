@@ -3,14 +3,14 @@
 
 ``compile_ptx(kernel, args)`` runs Triton's full pipeline for
 ``GPUTarget("cuda", 70, 32)`` through ptxas and returns the PTX. It enforces
-the language rules Triton's CPU interpreter skips (constexpr typing, static
-control flow). `args` names every kernel argument: a type string ("*fp16",
+Triton's language rules (constexpr typing, static control flow) without a
+GPU. `args` names every kernel argument: a type string ("*fp16",
 "i32", "fp32", ...) for a runtime argument, any other value for a constexpr.
 ``SM70_BANNED`` lists PTX that sm_70 lacks or runs slowly.
 
 ``skip_reason()`` is None when Triton's CUDA backend and its ptxas are there.
-Under TRITON_INTERPRET=1, or when vLLM falls back to its placeholder Triton,
-the kernels are not JIT functions and ``compile_ptx`` skips.
+When vLLM falls back to its placeholder Triton, the kernels are not JIT
+functions and ``compile_ptx`` skips.
 """
 
 from __future__ import annotations
@@ -22,8 +22,6 @@ SM70_BANNED = ("tanh.approx", "mma", ".bf16")
 
 
 def skip_reason() -> str | None:
-    if os.environ.get("TRITON_INTERPRET") == "1":
-        return "TRITON_INTERPRET=1: the kernels are interpreted functions"
     try:
         from triton.backends.compiler import GPUTarget  # noqa: F401
         from triton.backends.nvidia.compiler import get_ptxas

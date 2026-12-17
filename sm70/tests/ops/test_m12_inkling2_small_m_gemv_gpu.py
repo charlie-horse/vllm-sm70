@@ -6,7 +6,12 @@
 - ops/nvfp4_gemv.py on banks prepared by ``tm.nvfp4_sm70_prepare`` against
   the TurboMind compact stage (``nvfp4_moe_dense_stage_sm70_out``, one
   one-row group per slot) and the soft-capped SwiGLU kernel;
-- both bitwise equal under CUDA-graph replay.
+- both bitwise equal under CUDA-graph replay;
+- at small shapes, through its route: ``segment_gemv`` (one, three and five
+  segments, strided inputs, K not a multiple of any block), prologue.py
+  ``project_qkvr`` and ``project_packed``, the output projection of
+  attention_torch.py and the LM head of model.py (kernel for 1 to 4 rows)
+  against the torch ops, within 2e-3.
 
 Timing is sm70/tools/bench_inkling2_gemv.py.
 
@@ -14,6 +19,9 @@ Timing is sm70/tools/bench_inkling2_gemv.py.
 """
 
 from __future__ import annotations
+
+import itertools
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,7 +37,8 @@ GATE_CAP, UP_CAP = 4.0, 25.0
 
 
 def max_abs_rel(got, want):
-    return float((got.float() - want.float()).abs().max() / want.float().abs().max())
+    scale = max(float(want.float().abs().max()), 1e-6)
+    return float((got.float() - want.float()).abs().max() / scale)
 
 
 @pytest.fixture
@@ -150,3 +159,124 @@ def test_graph_replay_is_bitwise(cuda, tm_gpu):
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(act, eager[0]) and torch.equal(out, eager[1])
+
+
+# --- small shapes through the route ----------------------------------------------------
+
+
+def _seeded(*shape, seed, scale=1.0):
+    """fp16 values drawn by a CPU generator, then moved to the GPU."""
+    g = torch.Generator().manual_seed(seed)
+    return (torch.randn(*shape, generator=g) * scale).half().cuda()
+
+
+def _reference(inputs, weight, bounds):
+    edges = (0, *bounds, weight.shape[0])
+    order = (0, 1, 2, 1, 2)
+    return torch.cat(
+        [
+            inputs[order[i]].float() @ weight[a:b].float().t()
+            for i, (a, b) in enumerate(itertools.pairwise(edges))
+        ],
+        dim=1,
+    )
+
+
+@pytest.mark.parametrize("rows", [1, 2, 3, 5, 8])
+@pytest.mark.parametrize(
+    "bounds", [(), (20, 45), (5, 20, 46, 61)], ids=["one", "three", "five"]
+)
+def test_segments_match_torch(cuda, rows, bounds):
+    from vllm_sm70.models.inkling2_sm70.ops import small_m_gemv
+
+    k = 200  # not a multiple of any BLOCK_K
+    weight = _seeded(77, k, seed=rows, scale=0.1)
+    wide = _seeded(3, rows, k + 8, seed=10 + rows)
+    inputs = tuple(wide[i, :, 3 : 3 + k] for i in range(3 if bounds else 1))
+    out = torch.full((rows, 90), float("nan"), device="cuda").half()
+    small_m_gemv.segment_gemv(inputs, weight, bounds, out[:, :77])
+    want = _reference(inputs if bounds else inputs * 3, weight, bounds)
+    assert max_abs_rel(out[:, :77], want) <= TOL
+    assert bool(out[:, 77:].isnan().all())
+
+
+@pytest.mark.parametrize("rows", [1, 4, 8])
+def test_mini_gated_qkvr(cuda, rows):
+    from vllm_sm70.models.inkling2_sm70 import prologue
+
+    weight = _seeded(sum(QKVR_SIZES), HIDDEN, seed=3, scale=0.02)
+    x_q, x_k, x_v = (_seeded(rows, HIDDEN, seed=4 + i) for i in range(3))
+    got = prologue.project_qkvr(x_q, x_k, x_v, weight, QKVR_SIZES)
+    query_rows = sum(QKVR_SIZES[:4])
+    w_q, w_k, w_v = weight.split((query_rows, *QKVR_SIZES[4:]), dim=0)
+    want = (
+        *torch.nn.functional.linear(x_q, w_q).split(QKVR_SIZES[:4], dim=-1),
+        torch.nn.functional.linear(x_k, w_k),
+        torch.nn.functional.linear(x_v, w_v),
+    )
+    assert len(got) == len(want) == 6
+    for a, b in zip(got, want):
+        assert a.shape == b.shape and max_abs_rel(a, b) <= TOL
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_local_qkvr_and_wo(cuda, rows):
+    from vllm_sm70.models.inkling2_sm70 import attention_torch, prologue
+
+    sizes = (64, 16, 64, 4, 32, 32)
+    weight = _seeded(sum(sizes), 96, seed=5, scale=0.1)
+    x = _seeded(rows, 96, seed=6)
+    got = prologue.project_qkvr(x, None, None, weight, sizes)
+    want = torch.nn.functional.linear(x, weight).split(sizes, dim=-1)
+    for a, b in zip(got, want):
+        assert max_abs_rel(a, b) <= TOL
+    # The Inkling 2 Mini TP2 output projection, into a row-strided output.
+    w_o = _seeded(HIDDEN, 1536, seed=7, scale=0.02)
+    gated = _seeded(rows, 1536, seed=8)
+    out = torch.full((rows, HIDDEN + 16), float("nan"), device="cuda").half()
+    attention_torch._project(gated, out[:, :HIDDEN], w_o)
+    want = gated.float() @ w_o.float().t()
+    assert max_abs_rel(out[:, :HIDDEN], want) <= TOL
+    assert bool(out[:, HIDDEN:].isnan().all())
+
+
+@pytest.mark.parametrize("taps", [0, 12], ids=["no_taps", "taps"])
+@pytest.mark.parametrize("rows", [1, 6])
+def test_packed_projections(cuda, taps, rows):
+    from vllm_sm70.models.inkling2_sm70 import prologue
+
+    sizes = (48, 12, 48, 3, 16, 16)
+    weight = _seeded(sum(sizes) + 2 * taps, 80, seed=9, scale=0.1)
+    x_q, x_k, x_v = (_seeded(rows, 80, seed=20 + i) for i in range(3))
+    got = prologue.project_packed(x_q, x_k, x_v, weight, sizes, taps)
+    edges = [0, *torch.tensor((*sizes, taps, taps)).cumsum(0).tolist()]
+    rows_of = [weight[a:b] for a, b in itertools.pairwise(edges)]
+    inputs = (x_q, x_q, x_q, x_q, x_k, x_v, x_k, x_v)
+    for i, part in enumerate(got):
+        if i >= 6 and not taps:
+            assert part is None
+            continue
+        want = torch.nn.functional.linear(inputs[i], rows_of[i])
+        assert max_abs_rel(part, want) <= TOL
+
+
+@pytest.mark.parametrize("rows", [1, 4, 5, 8])
+def test_lm_head_up_to_four_rows(cuda, rows, monkeypatch):
+    from vllm_sm70.models.inkling2_sm70 import gemv, model
+    from vllm_sm70.models.inkling2_sm70.ops import small_m_gemv
+
+    monkeypatch.delenv("VLLM_SM70_INKLING_SMALL_M_GEMV", raising=False)
+    calls = []
+    real = small_m_gemv.segment_gemv
+
+    def counted(*args):
+        calls.append(args[0][0].shape[0])
+        return real(*args)
+
+    monkeypatch.setattr(gemv, "segment_gemv", counted)
+    head = SimpleNamespace(weight=_seeded(300, 64, seed=11, scale=0.1))
+    hidden = _seeded(rows, 64, seed=12).float()
+    got = model._head_logits(head, hidden, None)
+    want = torch.nn.functional.linear(hidden.half(), head.weight)
+    assert got.dtype == torch.float16 and max_abs_rel(got, want) <= TOL
+    assert calls == ([rows] if rows <= 4 else [])

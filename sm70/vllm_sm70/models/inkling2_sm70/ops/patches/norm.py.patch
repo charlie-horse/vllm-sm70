@@ -18,25 +18,11 @@ sha256: d33252d3d8da0cad09e599c162fe9d1fadd569005bfc34dc39cd77a6df5ed370
  import torch
  
 -from vllm.triton_utils import tl, triton
-+from ._compat import INTERPRET, tl, triton
++from ._compat import tl, triton
  
  
  @triton.jit
-@@ -24,6 +23,13 @@
-     )
- 
- 
-+if INTERPRET:
-+
-+    @triton.jit
-+    def rsqrt(x):
-+        return tl.rsqrt(x)
-+
-+
- @triton.jit
- def _rms_norm_kernel(
-     X,
-@@ -68,118 +74,3 @@
+@@ -68,118 +67,3 @@
              num_warps=min(max(block // 512, 1), 16),
          )
      return out

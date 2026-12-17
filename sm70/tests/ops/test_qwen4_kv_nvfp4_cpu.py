@@ -8,9 +8,9 @@
   K/V, raw key and pooled key round trips through rows;
 - the packed reference ops against the fp16 ones (qsa_prepare, sparse
   attention, the SDPA prefill);
-- the Triton kernels through Triton's interpreter against those references,
-  in a child pytest with TRITON_INTERPRET=1 (test_interpreted_suite), and
-  compiled for sm_70.
+- the Triton kernels compiled for sm_70.
+
+The kernels' numbers are checked on a GPU in test_qwen4_kv_nvfp4_gpu.py.
 """
 
 from __future__ import annotations
@@ -18,9 +18,6 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import itertools
-import os
-import re
-import subprocess
 import sys
 import types
 
@@ -40,9 +37,6 @@ def _have_vllm() -> bool:
 
 
 pytestmark = pytest.mark.skipif(not _have_vllm(), reason="vLLM not importable")
-
-INTERPRETED = os.environ.get("TRITON_INTERPRET") == "1"
-interpreted = pytest.mark.skipif(not INTERPRETED, reason="interpreted child run only")
 
 
 @pytest.fixture(autouse=True)
@@ -309,78 +303,6 @@ def test_split_pooled_cache_scores_like_the_flat_one():
     flat = ref.qsa_index_scores_ref(c.iq, c.pooled, *args)
     split = ref.qsa_index_scores_ref(c.iq, c.pooled.unflatten(-1, (4, -1)), *args)
     assert torch.equal(flat, split)
-
-
-# --- Triton kernels, interpreted -------------------------------------------------
-
-
-def test_interpreted_suite():
-    """Run this module again with TRITON_INTERPRET=1 and require the
-    interpreted cases to pass, none skipped."""
-    if INTERPRETED:
-        pytest.skip("this is the interpreted child run")
-    env = dict(os.environ, TRITON_INTERPRET="1")
-    proc = subprocess.run(
-        [sys.executable, "-m", "pytest", __file__, "-q", "-p", "no:cacheprovider",
-         "-m", "not gpu", "-k", "interp_"],
-        env=env, capture_output=True, text=True, timeout=1800, check=False,
-    )  # fmt: skip
-    tail = proc.stdout[-4000:] + proc.stderr[-2000:]
-    assert proc.returncode == 0, tail
-    summary = proc.stdout.strip().splitlines()[-1]
-    passed = re.search(r"(\d+) passed", summary)
-    assert passed and int(passed.group(1)) >= 7, summary
-    assert "skipped" not in summary, summary
-
-
-@interpreted
-@pytest.mark.parametrize("index_fp4", [False, True])
-def test_interp_prepare_matches_reference(index_fp4):
-    ref, tri, fp4 = _mod("reference"), _mod("qsa_prepare_triton"), _mod("kv_nvfp4")
-    c = _prepare_case(seed=3)
-    L = fp4.PackedKV(HKV, D, DI, RATIO, index_fp4=index_fp4)
-    q_ref, cache_ref = _run_packed(ref.qsa_prepare_nvfp4_ref, c, L)
-    q_tri, cache_tri = _run_packed(tri.qsa_prepare_nvfp4, c, L)
-    torch.testing.assert_close(q_tri.float(), q_ref.float(), rtol=0, atol=2e-3)
-    # The reference parks padding and non-completing writes in page 0.
-    assert torch.equal(cache_tri[0], _initial_cache(c, L)[0])
-    k_t, v_t = L.read_kv(cache_tri[1:])
-    k_r, v_r = L.read_kv(cache_ref[1:])
-    assert torch.equal(k_t, k_r) and torch.equal(v_t, v_r)
-    assert torch.equal(cache_tri[1:, :, : L.pool_off], cache_ref[1:, :, : L.pool_off])
-    p_t, p_r = L.pooled_view(cache_tri)[1:].float(), L.pooled_view(cache_ref)[1:].float()
-    torch.testing.assert_close(p_t, p_r, rtol=0, atol=2e-3, equal_nan=True)
-
-
-@interpreted
-@pytest.mark.parametrize("batch", ["prefill-over-budget", "mixed", "decode"])
-def test_interp_attention_matches_reference(batch):
-    ref, tri = _mod("reference"), _mod("qsa_triton")
-    c, L, cache, packed = _packed_kv_case(batch)
-    args = (c.q, cache, packed, c.table, c.token_to_req, c.gate, c.scale, L)
-    want = ref.qsa_sparse_attention_nvfp4_ref(*args)
-    got = tri.qsa_sparse_attention_nvfp4(*args)
-    torch.testing.assert_close(got.float(), want.float(), rtol=0, atol=2e-3)
-
-
-@interpreted
-def test_interp_gather_matches_reference():
-    ref, tri = _mod("reference"), _mod("kv_nvfp4_triton")
-    c, L, cache, _ = _packed_kv_case("mixed")
-    pages = c.table[0, :3]
-    k_r, v_r = ref.qsa_kv_gather_nvfp4_ref(cache, pages, L)
-    k_t, v_t = tri.qsa_kv_gather_nvfp4(cache, pages, L)
-    assert torch.equal(k_t, k_r) and torch.equal(v_t, v_r)
-
-
-@interpreted
-def test_interp_scores_on_split_pooled_cache():
-    tri = _mod("qsa_triton")
-    c = cases.make_case(cases.SMALL_BATCHES["mixed"], dtype=torch.float16)
-    args = (c.table, c.token_to_req, c.visible, c.width)
-    flat = tri.qsa_index_scores(c.iq, c.pooled, *args)
-    split = tri.qsa_index_scores(c.iq, c.pooled.unflatten(-1, (4, -1)), *args)
-    torch.testing.assert_close(split, flat, rtol=0, atol=1e-5)
 
 
 # --- compiled for sm_70 ----------------------------------------------------------

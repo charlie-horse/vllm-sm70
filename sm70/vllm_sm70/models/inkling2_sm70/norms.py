@@ -6,7 +6,7 @@ torch (ops/torch_ref.py).
 Route (``on_triton``): the kernels run on a decode-only batch, the torch ops
 on every other batch. VLLM_SM70_INKLING_TRITON_NORMS=0 puts every batch on
 the torch ops, =1 every batch on the kernels. Tensors off the GPU take the
-torch ops, except in Triton's interpreter. A forward's route is fixed when
+torch ops. A forward's route is fixed when
 its ``Bank`` is made; a replayed CUDA graph keeps its route. On the kernels
 one launch runs a mix with its norm, a layer's residual add is summed inside
 the kernels that read it, and the message gates of up to
@@ -54,7 +54,7 @@ _ONES: dict[tuple[torch.device, int], torch.Tensor] = {}
 def on_triton(x: torch.Tensor, decode_only: bool = False) -> bool:
     """Whether the ops on `x`, of a decode-only batch or not, run the
     kernels (module docstring)."""
-    if not (_compat.INTERPRET or (x.is_cuda and _compat.AVAILABLE)):
+    if not (x.is_cuda and _compat.AVAILABLE):
         return False
     mode = _mode()
     return decode_only if mode is None else mode
