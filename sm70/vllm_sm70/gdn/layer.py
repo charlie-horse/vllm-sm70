@@ -1,21 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen GDN layer subclass: routes non-spec decode and its warmup to FlashQLA.
+"""Qwen GDN layer subclass: FlashQLA decode and the SM70 GDN backend.
 
-Upstream `QwenGatedDeltaNetAttention` is a `PluggableLayer`, so
 `PluggableLayer.register_oot` makes every `QwenGatedDeltaNetAttention(...)`
 built by qwen3_5.py / qwen3_next.py an instance of this subclass.
 
 Overrides:
+- `get_attn_backend`: upstream's GDN backend becomes the SM70 one
+  (vllm_sm70/gdn/backend.py); any other backend is kept.
 - `_forward_core_decode_non_spec`: upstream's conv1d update, then
-  `flashqla_decode` instead of the packed Triton decode. Falls back to the
-  packed Triton decode when FlashQLA refuses the tensors.
+  `flashqla_decode`, or the packed Triton decode when FlashQLA refuses.
 - `_warmup_prefill_kernels`: upstream's warmup (its chunk op is already the
   FlashQLA OOT op), then one FlashQLA decode at 1 and 2 tokens, dense and at
   the real row stride.
-VLLM_SM70_GDN_DECODE_FLASHQLA=0, or --use-replayssm, makes both overrides
-the upstream methods;
-VLLM_SM70_GDN_FLASHQLA_PREFILL=0 is read by the prefill op itself."""
+VLLM_SM70_GDN_DECODE_FLASHQLA=0, or --use-replayssm, makes the last two the
+upstream methods; VLLM_SM70_GDN_FLASHQLA_PREFILL=0 is read by the prefill op."""
 
 from __future__ import annotations
 
@@ -50,6 +49,16 @@ def register_qwen_gdn_layer():
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as up
 
     class Sm70QwenGatedDeltaNetAttention(up.QwenGatedDeltaNetAttention):
+        def get_attn_backend(self):
+            from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+
+            from vllm_sm70.gdn.backend import Sm70GDNAttentionBackend
+
+            backend = super().get_attn_backend()
+            if backend is GDNAttentionBackend:
+                return Sm70GDNAttentionBackend
+            return backend
+
         def _forward_core_decode_non_spec(
             self, mixed_qkv, b, a, core_attn_out, attn_metadata
         ):

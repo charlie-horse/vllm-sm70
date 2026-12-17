@@ -110,10 +110,11 @@ def test_installed_over_upstream_and_idempotent(m11):
     assert type(obj) is cls
 
 
-def test_overrides_only_the_two_methods(m11):
+def test_overrides_only_the_listed_methods(m11):
     _, cls = m11
     own = {k for k, v in vars(cls).items() if callable(v) and not k.startswith("__")}
     assert own == {
+        "get_attn_backend",
         "_forward_core_decode_non_spec",
         "_warmup_prefill_kernels",
         "_sm70_warmup_flashqla_decode",

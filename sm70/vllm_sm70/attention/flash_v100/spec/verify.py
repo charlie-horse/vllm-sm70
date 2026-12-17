@@ -10,7 +10,9 @@ Capture safety: attention metadata is built eagerly every step and the
 captured forward is replayed, so it must read only persistent tensors that
 build() refreshes. The expanded seq_lens and block-table rows live in
 buffers allocated once per builder (outside capture) and are rewritten in
-place with device ops (no host sync).
+place with device ops (no host sync). With `shared=True` the seq_lens
+buffer comes from `shared_buffer`, so every builder of one shape writes the
+same address; the block table stays per builder.
 
 On CUDA the expansion is one Triton launch (spec/smallq.py);
 VLLM_SM70_FLASH_V100_SMALLQ_METADATA=0 keeps the torch path, which CPU
@@ -19,6 +21,23 @@ tensors always take."""
 from __future__ import annotations
 
 import torch
+
+_SHARED: dict[tuple, torch.Tensor] = {}
+
+
+def shared_buffer(
+    name: str, size: int, dtype: torch.dtype, device: torch.device, arange=False
+) -> torch.Tensor:
+    """One persistent 1-D buffer per (name, size, dtype, device), allocated
+    on first use and returned to every later caller. Zeros, or 0..size-1
+    with `arange`. Metadata builders take their seq_lens and arange buffers
+    from here, so builders of one shape write the same addresses."""
+    key = (name, int(size), dtype, torch.device(device))
+    buf = _SHARED.get(key)
+    if buf is None:
+        make = torch.arange if arange else torch.zeros
+        buf = _SHARED[key] = make(int(size), dtype=dtype, device=device)
+    return buf
 
 
 def _next_pow2(n: int) -> int:
@@ -29,11 +48,20 @@ class VerifyExpansion:
     """Persistent buffers for token-wise verify rows of one metadata builder."""
 
     def __init__(
-        self, max_rows: int, device: torch.device, max_reqs: int | None = None
+        self,
+        max_rows: int,
+        device: torch.device,
+        max_reqs: int | None = None,
+        shared: bool = False,
     ) -> None:
         self.max_rows = max(int(max_rows), 1)
         self.device = device
-        self.seq_lens = torch.zeros(self.max_rows, dtype=torch.int32, device=device)
+        if shared:
+            self.seq_lens = shared_buffer(
+                "verify_seq_lens", self.max_rows, torch.int32, device
+            )
+        else:
+            self.seq_lens = torch.zeros(self.max_rows, dtype=torch.int32, device=device)
         self.block_table: torch.Tensor | None = None  # [max_rows, width], lazily
         self._arange = torch.arange(self.max_rows, dtype=torch.int64, device=device)
         # One kernel shape per builder (compiled before capture): rows are
