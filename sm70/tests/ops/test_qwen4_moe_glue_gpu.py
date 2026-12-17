@@ -5,7 +5,8 @@
   multiply) at Qwen4-35B-A3B sizes (hidden 2048), fp16 and fp32 gate
   weights, and captured in a CUDA graph;
 - tmq_routes against the torch form, int32 and int64 ids, with padding
-  rows, and captured in a CUDA graph.
+  rows, and captured in a CUDA graph;
+- both read inputs with row strides wider than their rows.
 
     pytest -m gpu sm70/tests/ops/test_qwen4_moe_glue_gpu.py
 """
@@ -100,3 +101,24 @@ def test_routes_in_a_cuda_graph(glue):
     torch.cuda.synchronize()
     w_ref, i_ref = glue.tmq_routes_ref(weights, ids)
     assert torch.equal(i, i_ref) and torch.equal(w, w_ref)
+
+
+def test_routes_read_row_strides(glue):
+    ids = torch.randint(0, 256, (4, 8), device="cuda", dtype=torch.int32)
+    ids[2, 3] = -1
+    weights = torch.rand(4, 8, device="cuda")
+    wide_w = torch.zeros(4, 12, device="cuda")
+    wide_i = torch.zeros(4, 12, device="cuda", dtype=torch.int32)
+    wide_w[:, :8], wide_i[:, :8] = weights, ids
+    w, i = glue.tmq_routes(wide_w[:, :8], wide_i[:, :8])
+    w_ref, i_ref = glue.tmq_routes_ref(weights, ids)
+    assert torch.equal(i, i_ref) and torch.equal(w, w_ref)
+
+
+def test_gate_reads_row_strides(glue):
+    x, w, out = _gate_case(3, torch.float16)
+    wide_x = torch.zeros(3, HIDDEN + 64, device="cuda").half()
+    wide_o = torch.zeros(3, HIDDEN + 32, device="cuda").half()
+    wide_x[:, :HIDDEN], wide_o[:, :HIDDEN] = x, out
+    got = glue.shared_gate_mul(wide_x[:, :HIDDEN], w, wide_o[:, :HIDDEN])
+    assert torch.equal(got, glue.shared_gate_mul(x, w, out))

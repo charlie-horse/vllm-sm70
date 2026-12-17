@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU checks for the GGUF MoE decode op wrappers (vllm_sm70/ops/gguf_tmq.py).
+"""CPU checks for the GGUF decode op wrappers (vllm_sm70/ops/gguf_tmq.py).
 
-- The op schemas in csrc/turbomind/ops/gguf_tmq_moe_sm70.cu match the
-  wrapper calls, and DOWN_WARPS equals the kernel's kDownWarps.
+- The op schemas in csrc/turbomind/ops/gguf_tmq_{moe,dense}_sm70.cu match
+  the wrapper calls, DOWN_WARPS equals the kernel's kDownWarps and the
+  dense limits equal the kernel's.
 - The wrappers reject bad arguments with ValueError before any op call.
 - With the schemas defined from source (no built _sm70_C), the fakes accept
-  meta tensors and return None, and the down workspace has the sizes the
-  C++ op checks.
+  meta tensors and return None, and the down and dense workspaces have the
+  sizes the C++ ops check.
 """
 
 from __future__ import annotations
@@ -23,10 +24,9 @@ from _schemas import sm70_schemas  # noqa: E402
 
 torch = pytest.importorskip("torch")
 
-CU = (
-    pathlib.Path(__file__).resolve().parents[2]
-    / "csrc/turbomind/ops/gguf_tmq_moe_sm70.cu"
-)
+OPS = pathlib.Path(__file__).resolve().parents[2] / "csrc/turbomind/ops"
+CU = OPS / "gguf_tmq_moe_sm70.cu"
+DENSE_CU = OPS / "gguf_tmq_dense_sm70.cu"
 E, K, N, H, TOP_K = 16, 2048, 256, 2048, 8
 
 
@@ -36,7 +36,11 @@ def tmq():
     from vllm_sm70.ops import gguf_tmq as _probe  # noqa: F401
 
     lib = None
-    names = ("gguf_tmq_moe_gate_up_sm70_out", "gguf_tmq_moe_down_sm70_out")
+    names = (
+        "gguf_tmq_moe_gate_up_sm70_out",
+        "gguf_tmq_moe_down_sm70_out",
+        "gguf_tmq_dense_sm70_out",
+    )
     if not all(hasattr(torch.ops._sm70_C, n) for n in names):
         try:
             lib = torch.library.Library("_sm70_C", "DEF")
@@ -81,6 +85,10 @@ def test_schemas_match_wrappers():
         "gguf_tmq_moe_down_sm70_out(Tensor(a!) out, Tensor hidden, "
         "Tensor ids, Tensor weights, Tensor w2, int gtype, Tensor(b!) ws, "
         "Tensor(c!) cnt) -> ()"
+    )
+    assert schemas["gguf_tmq_dense_sm70_out"] == (
+        "gguf_tmq_dense_sm70_out(Tensor(a!) out, Tensor x, Tensor w, "
+        "int gtype, int split, Tensor(b!) ws, Tensor(c!) cnt) -> ()"
     )
 
 
@@ -247,3 +255,85 @@ def test_down_rejects_bad_args(tmq):
     for match, args in _down_bad(tmq):
         with pytest.raises(ValueError, match=match):
             tmq.moe_down_out(*args)
+
+
+# --- dense ---------------------------------------------------------------------
+
+
+def test_dense_limits_match_kernel(tmq):
+    m = re.search(
+        r"constexpr int kDenseMaxRows = (\d+), kDenseMaxSplit = (\d+);",
+        DENSE_CU.read_text(),
+    )
+    assert m and int(m.group(1)) == tmq.MAX_TOKENS
+    assert int(m.group(2)) == tmq.DENSE_MAX_SPLIT
+
+
+@pytest.mark.parametrize(
+    "n,k,want",
+    [
+        (2048, 4096, 1),  # 32 CTAs
+        (256, 2048, 4),  # 4 CTAs -> 4 slices
+        (128, 4096, 8),  # 2 CTAs, capped at 8
+        (96, 8192, 6),  # n % 64 != 0: 3 one-tile CTAs
+        (256, 256, 1),  # k // 512 == 0 -> 1
+    ],
+)
+def test_dense_split(tmq, n, k, want):
+    assert tmq.dense_split(n, k) == want
+
+
+@pytest.mark.parametrize("split", [1, 3, 8])
+def test_dense_workspace_sizes(tmq, split):
+    ws, cnt = tmq.dense_workspace(512, split, "meta")
+    if split == 1:
+        assert ws.numel() == 0 and cnt.numel() == 0
+    else:
+        assert ws.numel() == 512 * split * 8 and ws.dtype == torch.float32
+        assert cnt.numel() == 512 // 32 and cnt.dtype == torch.int32
+
+
+def _dense(tmq, m=4, n=N, k=K, gtype=12):
+    return (
+        _meta(m, n, dtype=torch.float16),
+        _meta(m, k, dtype=torch.float16),
+        _meta(tmq.plane_bytes(gtype, n, k), dtype=torch.uint8),
+    )
+
+
+@pytest.mark.parametrize("gtype", [12, 14])
+@pytest.mark.parametrize("m", [1, 8])
+def test_dense_fake_accepts_meta(tmq, gtype, m):
+    out, x, w = _dense(tmq, m=m, gtype=gtype)
+    assert tmq.dense_out(out, x, w, gtype) is None
+    wide = _meta(m, 3 * N, dtype=torch.float16)
+    assert tmq.dense_out(wide[:, N : 2 * N], x, w, gtype, split=2) is None
+
+
+def test_dense_rejects_bad_args(tmq):
+    out, x, w = _dense(tmq)
+    out9, x9, _ = _dense(tmq, m=9)
+    cases = [
+        ("M must", (out9, x9, w, 12)),
+        ("x must", (out, x.float(), w, 12)),
+        ("K must", (out, _meta(4, K + 128, dtype=torch.float16), w, 12)),
+        ("out must", (_meta(3, N, dtype=torch.float16), x, w, 12)),
+        ("n must", (_meta(4, N + 16, dtype=torch.float16), x, w, 12)),
+        ("GGUF type", (out, x, w, 13)),
+        ("planes must", (out, x, w, 14)),
+        ("out columns", (_meta(N, 4, dtype=torch.float16).t(), x, w, 12)),
+    ]
+    for match, args in cases:
+        with pytest.raises(ValueError, match=match):
+            tmq.dense_out(*args)
+    with pytest.raises(ValueError, match="bad split"):
+        tmq.dense_out(out, x, w, 12, split=K // 128 + 1)
+
+
+def test_dense_missing_op(tmq, monkeypatch):
+    assert tmq.has_dense_op()
+    monkeypatch.setattr(tmq, "has_op", lambda name: False)
+    assert not tmq.has_dense_op()
+    out, x, w = _dense(tmq)
+    with pytest.raises(RuntimeError, match="not available"):
+        tmq.dense_out(out, x, w, 12)

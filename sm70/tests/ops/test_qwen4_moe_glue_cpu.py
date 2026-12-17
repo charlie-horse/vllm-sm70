@@ -8,18 +8,14 @@
   VLLM_SM70_QWEN4_SHARED_GATE=0;
 - the TMQ MoE path picks tmq_routes on CUDA unless
   VLLM_SM70_QWEN4_GGUF_ROUTES=0;
-- the Triton kernels through Triton's interpreter against the torch forms,
-  in a child pytest with TRITON_INTERPRET=1 (test_interpreted_suite), and
-  compiled for sm_70.
+- the Triton kernels compile for sm_70. Kernel results are checked in
+  test_qwen4_moe_glue_gpu.py.
 """
 
 from __future__ import annotations
 
 import importlib
 import importlib.util
-import os
-import re
-import subprocess
 import sys
 import types
 
@@ -38,9 +34,6 @@ def _have_vllm() -> bool:
 
 
 pytestmark = pytest.mark.skipif(not _have_vllm(), reason="vLLM not importable")
-
-INTERPRETED = os.environ.get("TRITON_INTERPRET") == "1"
-interpreted = pytest.mark.skipif(not INTERPRETED, reason="interpreted child run only")
 
 
 @pytest.fixture(autouse=True)
@@ -74,13 +67,6 @@ def _gate_case(m, k=2048, h=2048, w_dtype=torch.float16, seed=1):
     w = (torch.randn(1, k, generator=g) * 0.05).to(w_dtype)
     out = torch.randn(m, h, generator=g).half()
     return x, w, out
-
-
-def _gate_exact(x, w, out):
-    """fp64 dot, then the fp16 rounding points of the torch form."""
-    gate = (x.double() @ w.double().reshape(-1, 1)).half()
-    s = torch.sigmoid(gate.float()).half()
-    return (s.float() * out.float()).half()
 
 
 # --- torch forms ---------------------------------------------------------------
@@ -223,75 +209,6 @@ def test_tmq_moe_routes(monkeypatch, switch):
     assert used == ([] if switch else ["tri"])
     _, want_ids = glue.tmq_routes_ref(weights, ids)
     assert torch.equal(seen[0][1], want_ids) and torch.equal(seen[1][1], want_ids)
-
-
-# --- Triton kernels, interpreted -------------------------------------------------
-
-
-def test_interpreted_suite():
-    """Run this module again with TRITON_INTERPRET=1 and require the
-    interpreted cases to pass, none skipped."""
-    if INTERPRETED:
-        pytest.skip("this is the interpreted child run")
-    env = dict(os.environ, TRITON_INTERPRET="1")
-    proc = subprocess.run(
-        [sys.executable, "-m", "pytest", __file__, "-q", "-p", "no:cacheprovider",
-         "-m", "not gpu", "-k", "interp_"],
-        env=env, capture_output=True, text=True, timeout=1800, check=False,
-    )  # fmt: skip
-    tail = proc.stdout[-4000:] + proc.stderr[-2000:]
-    assert proc.returncode == 0, tail
-    summary = proc.stdout.strip().splitlines()[-1]
-    passed = re.search(r"(\d+) passed", summary)
-    assert passed and int(passed.group(1)) >= 9, summary
-    assert "skipped" not in summary, summary
-
-
-@interpreted
-@pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
-@pytest.mark.parametrize("w_dtype", [torch.float32, torch.float16])
-def test_interp_routes_match_reference(ids_dtype, w_dtype):
-    glue = _glue()
-    weights, ids = _routes_case(ids_dtype, w_dtype, m=7, top_k=6)
-    w, i = glue.tmq_routes(weights, ids)
-    w_ref, i_ref = glue.tmq_routes_ref(weights, ids)
-    assert torch.equal(i, i_ref) and torch.equal(w, w_ref)
-
-
-@interpreted
-def test_interp_routes_read_row_strides():
-    glue = _glue()
-    weights, ids = _routes_case(m=4, top_k=8)
-    wide_w, wide_i = torch.zeros(4, 12), torch.zeros(4, 12, dtype=torch.int32)
-    wide_w[:, :8], wide_i[:, :8] = weights, ids
-    w, i = glue.tmq_routes(wide_w[:, :8], wide_i[:, :8])
-    w_ref, i_ref = glue.tmq_routes_ref(weights, ids)
-    assert torch.equal(i, i_ref) and torch.equal(w, w_ref)
-
-
-@interpreted
-@pytest.mark.parametrize(
-    "m, k, h, w_dtype",
-    [(1, 2048, 2048, torch.float16), (2, 2048, 2048, torch.float32),
-     (5, 2048, 2048, torch.float16), (3, 600, 300, torch.float16)],
-)  # fmt: skip
-def test_interp_gate_matches_reference(m, k, h, w_dtype):
-    x, w, out = _gate_case(m, k, h, w_dtype)
-    got = _glue().shared_gate_mul(x, w, out)
-    want = _gate_exact(x, w, out)
-    assert got.dtype == torch.float16 and got.shape == (m, h)
-    scale = out.abs().max().item()
-    torch.testing.assert_close(got.float(), want.float(), rtol=2e-3, atol=2e-3 * scale)
-    assert (got == want).float().mean() > 0.99
-
-
-@interpreted
-def test_interp_gate_reads_row_strides():
-    x, w, out = _gate_case(3, 256, 128)
-    wide_x, wide_o = torch.zeros(3, 300).half(), torch.zeros(3, 160).half()
-    wide_x[:, :256], wide_o[:, :128] = x, out
-    got = _glue().shared_gate_mul(wide_x[:, :256], w, wide_o[:, :128])
-    assert torch.equal(got, _glue().shared_gate_mul(x, w, out))
 
 
 # --- compiled for sm_70 ----------------------------------------------------------

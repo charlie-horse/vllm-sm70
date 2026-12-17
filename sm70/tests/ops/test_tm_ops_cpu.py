@@ -2,7 +2,7 @@
 """CPU checks for the TurboMind op bindings (no GPU, no built _sm70_C).
 
 What: every `_sm70_C` schema registered by the TurboMind sources has a
-  register_fake in vllm_sm70/ops/tm.py (GGUF MoE ops:
+  register_fake in vllm_sm70/ops/tm.py (GGUF ops:
   vllm_sm70/ops/gguf_tmq.py); the prepare fakes return the shapes,
   dtypes and devices the C++ ops return (meta on CPU); nothing references a
   `_C` namespace or `native_policy`.

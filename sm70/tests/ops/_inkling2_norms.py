@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cases shared by the Inkling 2 Triton norm tests (CPU interpreter and GPU).
+"""Cases shared by the Inkling 2 Triton norm tests (CPU and GPU).
 
 Every ``check_*`` runs one kernel of ops/norm.py, attn_res.py, loop.py or
 fused.py, or the ``norms`` route built on them, on random inputs of the

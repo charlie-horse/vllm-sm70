@@ -395,10 +395,10 @@ class Inkling2CachePlumbingStub(nn.Module):
         return set()
 
 
-def register(config_hook: bool = True) -> None:
+def register() -> None:
     """vLLM general plugin: add ``STUB_ARCH``, with the Inkling 2
-    engine-config hook unless ``config_hook`` is False (the hook needs a
-    cc 7.0 GPU). Runs in every engine process."""
+    engine-config hook (it needs a cc 7.0 GPU). Runs in every engine
+    process."""
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
@@ -407,10 +407,9 @@ def register(config_hook: bool = True) -> None:
     register_configs()
     if STUB_ARCH not in ModelRegistry.get_supported_archs():
         ModelRegistry.register_model(STUB_ARCH, STUB_TARGET)
-    if config_hook:
-        from vllm_sm70.models.inkling2_sm70.config import Inkling2Sm70ModelConfig
+    from vllm_sm70.models.inkling2_sm70.config import Inkling2Sm70ModelConfig
 
-        MODELS_CONFIG_MAP[STUB_ARCH] = Inkling2Sm70ModelConfig
+    MODELS_CONFIG_MAP[STUB_ARCH] = Inkling2Sm70ModelConfig
 
 
 # --- scenario driver: `python inkling2_stub.py '<json options>'` -------------
@@ -418,9 +417,9 @@ def register(config_hook: bool = True) -> None:
 # Starts one engine in this process (the scheduler stays here, TP workers are
 # subprocesses), runs one scenario set and prints a line "RESULT <json>".
 # Options: config (path of a config.json), work_dir, mode ("main", "preempt"
-# or "plan": start and report the KV groups), cpu, tp, block_size, batched_tokens, max_model_len, kv_bytes,
-# fault (true: the last conv state reads through another request's block
-# table row, which the output must expose).
+# or "plan": start and report the KV groups), tp, block_size, batched_tokens,
+# max_model_len, kv_bytes, fault (true: the last conv state reads through
+# another request's block table row, which the output must expose).
 
 
 def _cdiv(a: int, b: int) -> int:
@@ -430,21 +429,6 @@ def _cdiv(a: int, b: int) -> int:
 def _prompt(seed: int, length: int, span: int) -> list[int]:
     rng = np.random.default_rng(seed)
     return (TOKEN_BASE + rng.integers(0, span, size=length)).tolist()
-
-
-def _use_cpu_platform() -> None:
-    """Run vLLM's CPU model runner on a torch-only install."""
-    import vllm.platforms
-    from vllm.platforms.cpu import CpuPlatform
-
-    vllm.platforms._current_platform = CpuPlatform()
-    from vllm.utils import torch_utils
-
-    torch_utils.PIN_MEMORY = False
-    if not hasattr(torch.ops._C, "init_cpu_memory_env"):
-        torch.ops._C.init_cpu_memory_env = lambda nodes: None
-    if not hasattr(torch.ops._C, "greedy_argmax"):
-        torch.ops._C.greedy_argmax = lambda logits: logits.argmax(dim=-1)
 
 
 def _add_import_path(path: str) -> None:
@@ -577,7 +561,6 @@ def _start(options: dict[str, Any], model_dir: str, num_blocks: int | None) -> A
         max_num_seqs=8,
         enable_prefix_caching=True,
         async_scheduling=False,
-        enforce_eager=bool(options.get("cpu")),
         **kwargs,
     )
 
@@ -658,14 +641,8 @@ def run_scenarios(options: dict[str, Any]) -> dict[str, Any]:
     if quant_file.exists():
         (model_dir / quant_file.name).write_text(quant_file.read_text())
     _add_import_path(str(pathlib.Path(__file__).resolve().parent))
-    if options.get("cpu"):
-        # The CPU runner shares the GPU runner's Triton input kernels.
-        os.environ["TRITON_INTERPRET"] = "1"
-        _use_cpu_platform()
-        register(config_hook=False)
-    else:
-        _install_plugin(str(work_dir))
-        register()
+    _install_plugin(str(work_dir))
+    register()
 
     from vllm.models.inkling2.configs import Inkling2ModelConfig
 

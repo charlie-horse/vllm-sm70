@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cases shared by the Inkling 2 paged short-conv kernel tests (CPU
-interpreter and GPU).
+"""Cases shared by the Inkling 2 paged short-conv kernel tests (CPU and
+GPU).
 
 ``Paged`` holds the conv-state cache and the K/V cache of one layer visit
 with block size 32, hands out shuffled physical blocks and builds the

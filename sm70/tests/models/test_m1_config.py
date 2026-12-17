@@ -429,7 +429,7 @@ def _inkling_triton_norms_route(name, mode):
     """A GPU tensor of inkling2_sm70/norms.py takes the kernels on a
     decode-only batch by default, on none with "0" and on every batch with
     "1"; the kernels' own checks are
-    tests/ops/test_m12_inkling2_triton_norms_cpu.py."""
+    tests/ops/test_m12_inkling2_triton_norms_gpu.py."""
     from unittest import mock
 
     pytest.importorskip("vllm")
@@ -445,7 +445,7 @@ def _inkling_triton_norms_route(name, mode):
 
 def _inkling_triton_sconv_off(name):
     """A GPU tensor takes the torch convs of inkling2_sm70/sconv.py; the
-    kernels' own checks are tests/ops/test_m12_inkling2_triton_sconv_cpu.py."""
+    kernels' own checks are tests/ops/test_m12_inkling2_triton_sconv_gpu.py."""
     pytest.importorskip("vllm")
     from unittest import mock
 
@@ -459,7 +459,7 @@ def _inkling_triton_sconv_off(name):
 def _inkling_triton_decode_attn_off(name):
     """A GPU tensor takes the torch attention of one-query rows in
     inkling2_sm70/attention_torch.py; the kernel's own checks are
-    tests/ops/test_m12_inkling2_triton_decode_attn_cpu.py."""
+    tests/ops/test_m12_inkling2_triton_decode_attn_gpu.py."""
     pytest.importorskip("vllm")
     from unittest import mock
 
@@ -472,7 +472,7 @@ def _inkling_triton_decode_attn_off(name):
 
 def _inkling_split_kv_attn_off(name):
     """The decode-attention kernel launches unsplit; the split launches' own
-    checks are tests/ops/test_m12_inkling2_triton_decode_attn_cpu.py."""
+    checks are tests/ops/test_m12_inkling2_triton_decode_attn_gpu.py."""
     pytest.importorskip("vllm")
     from vllm_sm70.models.inkling2_sm70 import attention_torch
 
@@ -483,7 +483,7 @@ def _inkling_split_kv_attn_off(name):
 def _inkling_short_query_attn_off(name):
     """Requests with several query tokens take the shared-key torch route;
     the route's own checks are
-    tests/ops/test_m12_inkling2_triton_decode_attn_cpu.py."""
+    tests/ops/test_m12_inkling2_triton_decode_attn_gpu.py."""
     pytest.importorskip("vllm")
     from vllm_sm70.models.inkling2_sm70 import attention_torch
 
@@ -493,7 +493,7 @@ def _inkling_short_query_attn_off(name):
 
 def _inkling_grouped_moe_off(name):
     """A GPU tensor takes the torch expert sum of inkling2_sm70/moe.py; the
-    route's own checks are tests/quant/test_m12_inkling2_grouped_moe_cpu.py."""
+    route's own checks are tests/quant/test_m12_inkling2_grouped_moe_gpu.py."""
     pytest.importorskip("vllm")
     from unittest import mock
 
@@ -506,7 +506,7 @@ def _inkling_grouped_moe_off(name):
 
 def _inkling_fused_routing_off(name):
     """A one-token GPU batch keeps the torch router of inkling2_sm70/moe.py;
-    the kernels' own checks are tests/ops/test_m12_inkling2_routing_cpu.py."""
+    the kernels' own checks are tests/ops/test_m12_inkling2_routing_gpu.py."""
     pytest.importorskip("vllm")
     from unittest import mock
 
@@ -521,7 +521,7 @@ def _inkling_fused_routing_off(name):
 def _inkling_fused_small_ops_off(name):
     """A decode-only GPU batch keeps the torch ops of the small chains
     (inkling2_sm70/fused_small.py); the kernels' own checks are
-    tests/ops/test_m12_inkling2_fused_small_cpu.py."""
+    tests/ops/test_m12_inkling2_fused_small_gpu.py."""
     pytest.importorskip("vllm")
     from unittest import mock
 
@@ -535,8 +535,8 @@ def _inkling_fused_small_ops_off(name):
 def _inkling_mixed_small_ops_off(name):
     """A GPU batch that is not decode-only keeps the torch q/r clips, gate and
     router (inkling2_sm70/fused_small.py); the kernels' own checks are
-    tests/ops/test_m12_inkling2_fused_small_cpu.py and
-    tests/ops/test_m12_inkling2_routing_cpu.py."""
+    tests/ops/test_m12_inkling2_fused_small_gpu.py and
+    tests/ops/test_m12_inkling2_routing_gpu.py."""
     pytest.importorskip("vllm")
     from unittest import mock
 
@@ -551,7 +551,7 @@ def _inkling_mixed_small_ops_off(name):
 
 def _inkling_greedy_top1_off(name):
     """The Inkling 2 model does not opt in to the V1 sampler hook; the
-    kernels are checked in tests/sampler/test_m12_inkling2_greedy_top1_cpu.py."""
+    kernels are checked in tests/sampler/test_m12_inkling2_greedy_top1_gpu.py."""
     pytest.importorskip("vllm")
     from vllm_sm70.models.inkling2_sm70 import greedy
 
@@ -594,7 +594,7 @@ def _inkling_image_exif_off(name):
 def _inkling_visit_fusion_off(name):
     """A decode-only GPU batch keeps the kernels of each op of a layer
     visit (inkling2_sm70/visit_fusion.py); the fused kernels' own checks are
-    tests/ops/test_m12_inkling2_visit_fusion_cpu.py."""
+    tests/ops/test_m12_inkling2_visit_fusion_gpu.py."""
     pytest.importorskip("vllm")
     from unittest import mock
 
@@ -609,7 +609,7 @@ def _inkling_visit_fusion_off(name):
 
 def _inkling_small_m_gemv_off(name):
     """A 4-token fp16 GPU projection keeps cuBLAS (inkling2_sm70/gemv.py);
-    the kernel's own checks are tests/ops/test_m12_inkling2_small_m_gemv_cpu.py."""
+    the kernel's own checks are tests/ops/test_m12_inkling2_small_m_gemv_gpu.py."""
     pytest.importorskip("vllm")
     from unittest import mock
 
@@ -628,7 +628,7 @@ def _inkling_small_m_gemv_off(name):
 def _inkling_nvfp4_gemv_off(name):
     """One-row expert slots on the GPU keep the TurboMind stages
     (inkling2_sm70/gemv.py, moe_tm.py); the kernel's own checks are
-    tests/quant/test_m12_inkling2_nvfp4_gemv_cpu.py."""
+    tests/quant/test_m12_inkling2_nvfp4_gemv_gpu.py."""
     pytest.importorskip("vllm")
     from unittest import mock
 
@@ -705,19 +705,17 @@ def _inkling_dspark_auto_off(name):
 def _inkling_dspark_kernels_off(name):
     """The Inkling 2 draft ops take their torch forms, even on tensors the
     kernels could run; the forms are compared in
-    tests/ops/test_m12_inkling2_dspark_ops_cpu.py."""
+    tests/ops/test_m12_inkling2_dspark_ops_gpu.py."""
     pytest.importorskip("vllm")
-    import torch
-
     from vllm_sm70.models.inkling2_sm70 import dspark
     from vllm_sm70.models.inkling2_sm70.ops import _compat
 
     assert dspark.SWITCH == name
-    interpret, _compat.INTERPRET = _compat.INTERPRET, True
+    available, _compat.AVAILABLE = _compat.AVAILABLE, True
     try:
-        assert not dspark.kernels_on(torch.zeros(1))
+        assert not dspark.kernels_on(SimpleNamespace(is_cuda=True))
     finally:
-        _compat.INTERPRET = interpret
+        _compat.AVAILABLE = available
 
 
 def _inkling_async_sched_off(name):

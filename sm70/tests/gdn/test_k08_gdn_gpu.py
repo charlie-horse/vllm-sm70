@@ -9,7 +9,10 @@
 - Exactness at the Qwen3.6 TP2 (H8/HV16) and Qwen3.8 TP2 (H8/HV24) shapes,
   varlen with 2 sequences: FlashQLA prefill and decode output and state vs
   upstream's fused_recurrent kernels, rel-L2 < 1e-3, and against a float64
-  recurrence. The comparison with upstream's chunk_gated_delta_rule is
+  recurrence. Spec (MTP) decode the same way against upstream's
+  fused_sigmoid_gating kernel, with strided a/b/mixed_qkv as the layer
+  passes them, fp32 and fp16 state, accepted counts 1 and 2, and a padded
+  sequence. The comparison with upstream's chunk_gated_delta_rule is
   opt-in (SM70_TEST_TRITON_CHUNK=1, minutes of ptxas per shape on sm_70)
   and runs in a spawned child with a timeout.
 Run from the repo root: pytest -m gpu sm70/tests/gdn
@@ -51,6 +54,7 @@ def test_ops_come_from_the_built_extension(gdn_gpu):
     for name in (
         "gdn_forward_vlk_varlen_out",
         "gdn_decode_mixed_qkv_global_state",
+        "gdn_decode_spec",
         "gdn_resolve_column_groups_per_block",
     ):
         assert gdn_gpu.has_op(name)
@@ -97,6 +101,12 @@ def test_opcheck(gdn_gpu):
             D**-0.5,
             True,
         ),
+        test_utils=("test_schema", "test_faketensor"),
+    )
+    spec = _spec_inputs(h, hv, [[1, 2], [3, 4]], [1, 2])
+    torch.library.opcheck(
+        torch.ops._sm70_C.gdn_decode_spec.default,
+        (*spec.values(), D**-0.5, 1.0, True),
         test_utils=("test_schema", "test_faketensor"),
     )
 
@@ -344,3 +354,154 @@ def test_decode_kill_switch_runs_nothing(monkeypatch, gdn_gpu):
     before = args["ssm_state"].clone()
     assert gdn_gpu.flashqla_decode(**args) is False
     torch.testing.assert_close(args["ssm_state"], before, rtol=0, atol=0)
+
+
+# ------------------------------------------------------------ spec decode
+
+
+def _spec_inputs(
+    h, hv, slots_per_seq, accepted, width=2, slots=8, seed=2, state_dtype=torch.float32
+):
+    """Inputs as the layer passes them: mixed_qkv a column view of the qkvz
+    projection, a and b column views of ba; one row of pages per sequence."""
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    dev = "cuda"
+    T = width * len(slots_per_seq)
+
+    def rn(*s):
+        return torch.randn(*s, generator=gen, device=dev)
+
+    qkv = 2 * h * D + hv * D
+    ba = rn(T, 2 * hv).half()
+    i32 = dict(dtype=torch.int32, device=dev)
+    return dict(
+        mixed_qkv=rn(T, qkv + hv * D).half()[:, :qkv],
+        a=ba[:, hv:],
+        b=ba[:, :hv],
+        A_log=torch.empty(hv, device=dev).uniform_(0, 2.7, generator=gen),
+        dt_bias=rn(hv),
+        ssm_state=(0.1 * rn(slots, hv, D, D)).to(state_dtype),
+        state_indices=torch.tensor(slots_per_seq, **i32),
+        num_accepted=torch.tensor(accepted, **i32),
+        cu_seqlens=torch.arange(0, T + 1, width, **i32),
+        out=torch.empty(T, hv, D, dtype=torch.float16, device=dev),
+    )
+
+
+def _ref_spec(args, h, hv):
+    """float64: each sequence runs its tokens from page [n, accepted - 1]."""
+    mixed = args["mixed_qkv"].double()
+    q = F.normalize(mixed[:, : h * D].view(-1, h, D), dim=-1)
+    k = F.normalize(mixed[:, h * D : 2 * h * D].view(-1, h, D), dim=-1)
+    v = mixed[:, 2 * h * D :].reshape(-1, hv, D)
+    g = -args["A_log"].double().exp() * F.softplus(
+        args["a"].double() + args["dt_bias"].double()
+    )
+    beta = args["b"].double().sigmoid()
+    cu = args["cu_seqlens"].tolist()
+    outs, states = [], {}
+    for n, row in enumerate(args["state_indices"].tolist()):
+        s, e = cu[n], cu[n + 1]
+        h0 = args["ssm_state"][row[args["num_accepted"][n] - 1]]
+        state = h0
+        for t in range(s, e):
+            o, state = ref_recurrence(
+                q[t : t + 1],
+                k[t : t + 1],
+                v[t : t + 1],
+                g[t : t + 1],
+                beta[t : t + 1],
+                state,
+                D**-0.5,
+            )
+            outs.append(o[0])
+            states[row[t - s]] = state
+    return torch.stack(outs), states
+
+
+def _run_spec(gdn_gpu, args):
+    assert gdn_gpu.spec_decode_rejection(**args) is None
+    gdn_gpu.gdn_decode_spec(*args.values(), D**-0.5, 1.0, True)
+
+
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.float16])
+@pytest.mark.parametrize("h, hv", SHAPES)
+def test_spec_decode_matches_triton_and_fp64(gdn_gpu, h, hv, state_dtype):
+    from vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating import (
+        fused_sigmoid_gating_delta_rule_update,
+    )
+
+    rows, accepted = [[1, 2], [3, 4], [5, 6]], [1, 2, 1]
+    args = _spec_inputs(h, hv, rows, accepted, state_dtype=state_dtype)
+    before = args["ssm_state"].clone()
+    tr_state = args["ssm_state"].clone()
+    T = args["mixed_qkv"].shape[0]
+    mixed = args["mixed_qkv"]
+    q = mixed[:, : h * D].reshape(1, T, h, D)
+    k = mixed[:, h * D : 2 * h * D].reshape(1, T, h, D)
+    v = mixed[:, 2 * h * D :].reshape(1, T, hv, D)
+    tr_out, _ = fused_sigmoid_gating_delta_rule_update(
+        A_log=args["A_log"],
+        a=args["a"],
+        b=args["b"],
+        dt_bias=args["dt_bias"],
+        q=q,
+        k=k,
+        v=v,
+        initial_state=tr_state,
+        inplace_final_state=True,
+        cu_seqlens=args["cu_seqlens"],
+        ssm_state_indices=args["state_indices"],
+        num_accepted_tokens=args["num_accepted"],
+        use_qk_l2norm_in_kernel=True,
+    )
+    o_ref, s_ref = _ref_spec(args, h, hv)
+    _run_spec(gdn_gpu, args)
+    out, state = args["out"], args["ssm_state"]
+    written = sorted(s_ref)
+    idx = torch.tensor(written, device="cuda")
+    errors = {
+        "o vs triton": rel_l2(out, tr_out[0]),
+        "state vs triton": rel_l2(state[idx], tr_state[idx]),
+        "o vs fp64": rel_l2(out, o_ref),
+        "state vs fp64": rel_l2(state[idx], torch.stack([s_ref[i] for i in written])),
+    }
+    tol = TOL if state_dtype == torch.float32 else 5e-3
+    for key, err in errors.items():
+        assert err < tol, (key, errors)
+    untouched = [i for i in range(state.shape[0]) if i not in written]
+    torch.testing.assert_close(state[untouched], before[untouched], rtol=0, atol=0)
+
+
+def test_spec_decode_null_pad_and_empty_sequences(gdn_gpu):
+    """A start page of 0 (NULL_BLOCK_ID) or -1 (PAD_SLOT_ID) writes zero
+    outputs and no state; an empty sequence (CUDA-graph padding) writes
+    nothing; a pad page after a token skips only that state write."""
+    args = _spec_inputs(8, 16, [[0, 0], [-1, -1], [3, -1], [5, 6]], [1, 1, 1, 1])
+    args["cu_seqlens"] = torch.tensor([0, 2, 4, 6, 6], dtype=torch.int32, device="cuda")
+    before = args["ssm_state"].clone()
+    args["out"].fill_(1.0)
+    _run_spec(gdn_gpu, args)
+    out, state = args["out"], args["ssm_state"]
+    assert torch.count_nonzero(out[:4]) == 0
+    assert torch.count_nonzero(out[4:6]) > 0
+    assert not torch.equal(state[3], before[3])
+    keep = [0, 1, 2, 4, 5, 6, 7]
+    torch.testing.assert_close(state[keep], before[keep], rtol=0, atol=0)
+
+
+def test_spec_decode_is_graph_capturable(gdn_gpu):
+    args = _spec_inputs(8, 16, [[1, 2], [3, 4]], [1, 2])
+    eager = {k: v.clone() for k, v in args.items()}
+    _run_spec(gdn_gpu, eager)
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        state0 = args["ssm_state"].clone()
+        with torch.cuda.graph(graph, stream=stream):
+            gdn_gpu.gdn_decode_spec(*args.values(), D**-0.5, 1.0, True)
+        args["ssm_state"].copy_(state0)
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(args["out"], eager["out"], rtol=0, atol=0)
+    torch.testing.assert_close(args["ssm_state"], eager["ssm_state"], rtol=0, atol=0)

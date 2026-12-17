@@ -44,7 +44,7 @@ def on_decode(x: torch.Tensor, decode_only: bool) -> bool:
     """Whether the ops on `x` of a decode-only batch (or not) may fuse."""
     if not decode_only:
         return False
-    if not (_compat.INTERPRET or (x.is_cuda and _compat.AVAILABLE)):
+    if not (x.is_cuda and _compat.AVAILABLE):
         return False
     return _enabled()
 

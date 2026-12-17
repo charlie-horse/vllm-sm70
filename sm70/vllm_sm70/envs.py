@@ -254,6 +254,11 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # "0": non-spec GDN decode stays on upstream's packed Triton decode
         # (read on each flashqla_decode() call).
         "VLLM_SM70_GDN_DECODE_FLASHQLA": kill_switch("VLLM_SM70_GDN_DECODE_FLASHQLA"),
+        # "0": spec (MTP) GDN decode stays on upstream's Triton spec path
+        # (read on each step by the GDN layer, vllm_sm70/gdn/layer.py).
+        "VLLM_SM70_GDN_SPEC_DECODE_FLASHQLA": kill_switch(
+            "VLLM_SM70_GDN_SPEC_DECODE_FLASHQLA"
+        ),
         # "0": the FLA recurrent kernels keep upstream's BV block size on
         # sm_70 (read by the patched fused_recurrent.py).
         "VLLM_SM70_FLA_RECURRENT_SCHED": kill_switch("VLLM_SM70_FLA_RECURRENT_SCHED"),
@@ -579,6 +584,13 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # multiply instead of one Triton kernel (models/qwen4_sm70/
         # moe_glue.py). Read once per model build.
         "VLLM_SM70_QWEN4_SHARED_GATE": kill_switch("VLLM_SM70_QWEN4_SHARED_GATE"),
+        # "0": GGUF linear layers keep the plugin's raw bytes and its kernels
+        # for every batch, instead of being repacked into planes for the
+        # tensor-core dense op of ops/gguf_tmq.py in batches of up to 32
+        # rows (models/qwen4_gguf/dense_tmq.py). Read at load.
+        "VLLM_SM70_QWEN4_GGUF_TMQ_DENSE": kill_switch(
+            "VLLM_SM70_QWEN4_GGUF_TMQ_DENSE"
+        ),
         # "0": the GGUF n-gram table stays memory-mapped and its rows are
         # gathered on the CPU, which blocks CUDA graphs. Otherwise it is
         # copied once into pinned shared host memory and read by the GPU

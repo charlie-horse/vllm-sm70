@@ -1,27 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Inkling 2 model body on the merged visit kernels (visit_fusion.py), on CPU.
+"""Inkling 2 model body on the merged visit kernels (visit_fusion.py) on an
+SM70 GPU.
 
-The model of test_m12_inkling2_model_cpu.py (FULL_DECODE_ONLY) runs a prefill
-and decode steps of two requests through Triton's interpreter, with the
-merged kernels and with VLLM_SM70_INKLING_VISIT_FUSION=0:
+The model of test_m12_inkling2_model_cpu.py (fp32, FULL_DECODE_ONLY) runs a
+prefill and decode steps of two requests on the GPU, with the merged kernels
+and with VLLM_SM70_INKLING_VISIT_FUSION=0:
 - with the visit hook (each layer output runs its own conv and add,
   ``conv_residual``) every visit's state, the final state and the logits agree;
 - without it a layer output stays pending into the next attention input mix
   or the final norm, and the final state and the logits agree;
 - the Triton launches of a decode step drop by the count the merges remove
   per visit; the prefill step launches the same kernels on both routes.
-The interpreted cases run in a child pytest with TRITON_INTERPRET=1
-(test_interpreted_suite); in the parent they show as skipped.
+
+    pytest -m gpu sm70/tests/models/test_m12_inkling2_visit_fusion_model_gpu.py
 """
 
 from __future__ import annotations
 
 import collections
-import os
+import importlib
 import pathlib
-import re
-import subprocess
 import sys
+import types
 
 import pytest
 
@@ -31,24 +31,26 @@ pytest.importorskip("safetensors")
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import inkling2_harness as hx
-import test_m12_inkling2_model_cpu as body
 
-pytestmark = pytest.mark.skipif(not body._have_vllm(), reason="vLLM not importable")
+pytestmark = pytest.mark.gpu
 
 SWITCH = "VLLM_SM70_INKLING_VISIT_FUSION"
-INTERPRETED = os.environ.get("TRITON_INTERPRET") == "1"
-interpreted = pytest.mark.skipif(not INTERPRETED, reason="interpreted child run only")
 LENGTH, PROMPT = 6, 4
 TOL = 1e-4
 
 
-@pytest.mark.integration
-def test_interpreted_suite():
-    """Run this module again with TRITON_INTERPRET=1 (Triton reads it at
-    import) and require the interpreted cases to pass, not skipped."""
-    if INTERPRETED:
-        pytest.skip("this is the interpreted child run")
-    env = dict(os.environ, TRITON_INTERPRET="1")
+@pytest.fixture
+def engine(monkeypatch):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("requires an SM70 GPU")
+    try:
+        importlib.import_module("vllm._C_stable_libtorch")
+    except ImportError:
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm._C_stable_libtorch",
+            types.ModuleType("vllm._C_stable_libtorch"),
+        )
     for name in (
         SWITCH,
         "VLLM_SM70_INKLING_TRITON_NORMS",
@@ -56,41 +58,37 @@ def test_interpreted_suite():
         "VLLM_SM70_INKLING_FUSED_SMALL_OPS",
         "VLLM_SM70_INKLING_FUSED_ROUTING",
     ):
-        env.pop(name, None)
-    proc = subprocess.run(
-        [
-            sys.executable, "-m", "pytest", __file__, "-q", "-p",
-            "no:cacheprovider", "-m", "not gpu", "-k", "not test_interpreted_suite",
-        ],
-        env=env, capture_output=True, text=True, timeout=3600, check=False,
-    )  # fmt: skip
-    tail = proc.stdout[-4000:] + proc.stderr[-2000:]
-    assert proc.returncode == 0, tail
-    summary = proc.stdout.strip().splitlines()[-1]
-    assert re.search(r"\b2 passed", summary), summary
-    assert "skipped" not in summary, summary
+        monkeypatch.delenv(name, raising=False)
+    from test_m12_inkling2_model_cpu import Engine
+
+    from vllm_sm70.models.inkling2_sm70 import visit_fusion
+
+    assert visit_fusion.on_decode(torch.zeros(1, device="cuda"), True)
+    return Engine(device="cuda", cudagraph_mode="FULL_DECODE_ONLY")
 
 
 class _Launches:
     """Triton launches by kernel name, per forward."""
 
     def __init__(self, monkeypatch) -> None:
-        from triton.runtime.interpreter import InterpretedFunction
+        from triton.runtime.jit import JITFunction
 
         self.steps: list[collections.Counter] = []
-        real = InterpretedFunction.run
+        real = JITFunction.run
 
         def run(fn, *args, **kwargs):
-            if self.steps:
+            if self.steps and not kwargs.get("warmup"):
                 self.steps[-1][fn.fn.__name__] += 1
             return real(fn, *args, **kwargs)
 
-        monkeypatch.setattr(InterpretedFunction, "run", run)
+        monkeypatch.setattr(JITFunction, "run", run)
 
 
 def _run(engine, launches: _Launches, hook: bool) -> torch.Tensor:
     """[tokens, ...] rows of both requests: every visit's state (with the
     hook), the final state and the logits."""
+    from test_m12_inkling2_model_cpu import _raw_config
+
     model = engine.model
     forward = engine.forward
 
@@ -100,14 +98,14 @@ def _run(engine, launches: _Launches, hook: bool) -> torch.Tensor:
             return forward(rank, batch)
         input_ids = batch.take(engine.sequences)
         with torch.no_grad():
-            final = model(input_ids, batch.positions)
+            final = model(input_ids, batch.positions.cuda())
             logits = model.compute_logits(final)
         return torch.cat([final.float(), logits], dim=1)
 
     generator = torch.Generator().manual_seed(5)
-    vocab = body._raw_config()["text_config"]["unpadded_vocab_size"]
+    vocab = _raw_config()["text_config"]["unpadded_vocab_size"]
     sequences = {
-        name: torch.randint(0, vocab, (LENGTH,), generator=generator)
+        name: torch.randint(0, vocab, (LENGTH,), generator=generator).cuda()
         for name in ("a", "b")
     }
     plan = (
@@ -139,12 +137,9 @@ def _removed_per_decode_step(engine, hook: bool) -> int:
     return removed
 
 
-@interpreted
 @pytest.mark.parametrize("hook", [True, False], ids=["visit_hook", "pending"])
-def test_merged_visits_match_the_unmerged_kernels(monkeypatch, hook):
-    engine = body.Engine(cudagraph_mode="FULL_DECODE_ONLY")
+def test_merged_visits_match_the_unmerged_kernels(monkeypatch, engine, hook):
     launches = _Launches(monkeypatch)
-    monkeypatch.delenv(SWITCH, raising=False)
     got = _run(engine, launches, hook)
     merged = launches.steps
     launches.steps = []

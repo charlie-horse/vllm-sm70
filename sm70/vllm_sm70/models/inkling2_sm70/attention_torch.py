@@ -76,7 +76,7 @@ _ALL_KEYS = 1 << 62
 def on_triton(x: torch.Tensor) -> bool:
     """Whether the one-query rows of attention on `x` run the Triton
     kernel."""
-    if not (_compat.INTERPRET or (x.is_cuda and _compat.AVAILABLE)):
+    if not (x.is_cuda and _compat.AVAILABLE):
         return False
     return _enabled()
 
