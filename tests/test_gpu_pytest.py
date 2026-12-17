@@ -81,13 +81,10 @@ def test_run_all_respects_slots_and_runs_exclusive_alone():
 
 
 def test_run_file_passes_gpu_and_kills_on_timeout(tmp_path):
-    ok = [
-        sys.executable,
-        "-c",
-        "import os; print('cvd', os.environ['CUDA_VISIBLE_DEVICES'])",
-    ]
+    show = "import os; e = os.environ; print('cvd', e['CUDA_VISIBLE_DEVICES'], e['TRITON_CACHE_AUTOTUNING'])"
+    ok = [sys.executable, "-c", show]
     r = gp.run_file(ok, "t/ok.py", "1", tmp_path, 30, [])
-    assert (r.status, r.rc, r.summary) == ("pass", 0, "cvd 1")
+    assert (r.status, r.rc, r.summary) == ("pass", 0, "cvd 1 1")
 
     hang = [sys.executable, "-c", "import time; time.sleep(60)"]
     start = time.monotonic()

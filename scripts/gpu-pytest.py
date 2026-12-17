@@ -82,6 +82,8 @@ def run_file(
     """Run one file in its own process group; kill the group on timeout."""
     log = log_dir / (file.replace("/", "_") + ".log")
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpus)
+    # Keep Triton autotune results on disk next to its compiled kernels.
+    env.setdefault("TRITON_CACHE_AUTOTUNING", "1")
     start = time.monotonic()
     with open(log, "w") as out:
         proc = subprocess.Popen(

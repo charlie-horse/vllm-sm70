@@ -175,7 +175,8 @@ $GT/bin/gpu-pytest --log-dir pytest-gpu 2>&1 | tee pytest-gpu.log
 - Pass test paths to run fewer files, and `--pytest-arg ARG` (repeatable) to
   hand an argument to every pytest process.
 - Triton keeps compiled kernels in `~/.triton/cache` (or
-  `TRITON_CACHE_DIR`); a warm cache saves compile time on later runs.
+  `TRITON_CACHE_DIR`). The runner sets `TRITON_CACHE_AUTOTUNING=1` unless
+  it is set, so autotune results are kept there too.
 
 The model tests need the environment of the [M5 gates](#m5-gates); export
 it first, or they skip. Without GPUs, `--collect-only` still works.
