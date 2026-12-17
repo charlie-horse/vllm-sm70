@@ -41,3 +41,26 @@ def test_reference_matches_a_hand_computation():
     assert (
         int(ref.next_tokens(tokens)[2]) == stub.TOKEN_BASE + (digest & stub.MASK) % 100
     )
+
+
+def _mini_groups():
+    """The KV groups the stub's engine reports for the Inkling 2 Mini config
+    at block size 32 (mode "plan" on two SM70 GPUs)."""
+    sliding = {"window": 1024, "block_size": 32}
+    conv = {"window": 4, "block_size": 4}
+    return [sliding] * 5 + [conv] * 6 + [{"window": None, "block_size": 32}]
+
+
+def test_preempt_pool_keeps_the_gpu_run_short():
+    """At 64 tokens per batch the GPU preempt case decodes at most 2,048
+    tokens per request; at 512 it would decode over 7,000."""
+    sys.path.insert(0, str(HERE))
+    try:
+        import inkling2_stub as stub
+    finally:
+        sys.path.remove(str(HERE))
+    import test_m12_inkling2_cache_plumbing_gpu as gpu
+
+    _, short = stub._pool_for_preemption(_mini_groups(), gpu.PREEMPT_BATCHED // 2, gpu.PREEMPT_BATCHED)
+    _, long = stub._pool_for_preemption(_mini_groups(), 256, 512)
+    assert short <= 2048 < 7000 < long
