@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cases for the Qwen4 QSA op tests (CPU, interpreted and GPU).
+"""Cases for the Qwen4 QSA op tests (CPU and GPU).
 
 ``make_case`` builds a batch of requests, each with a context length and a
 number of query rows (its last positions), and fills paged caches whose

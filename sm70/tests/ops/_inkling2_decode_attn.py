@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cases shared by the Inkling 2 paged decode-attention tests (CPU
-interpreter and GPU).
+"""Cases shared by the Inkling 2 paged decode-attention tests (CPU and
+GPU).
 
 ``Case`` holds one layer visit's cache, inputs and metadata; requests own
 shuffled 32-token blocks and every slot no row may read holds NaN.

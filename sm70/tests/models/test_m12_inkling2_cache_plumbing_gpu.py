@@ -109,3 +109,10 @@ def test_preempted_requests_recompute_their_caches(sm70_pair, tmp_path):
     result = _run(tmp_path, mode="preempt", batched_tokens=512)
     assert result["preemptions"] > 0
     assert all(row["ok"] for row in result["cases"]), result["cases"]
+
+
+def test_a_read_through_another_requests_blocks_changes_the_output(sm70_pair, tmp_path):
+    result = _run(tmp_path, mode="main", batched_tokens=512, fault=True)
+    cases = {row["case"]: row for row in result["cases"]}
+    assert not cases["concurrent_short"]["ok"]
+    assert not cases["concurrent_long"]["ok"]

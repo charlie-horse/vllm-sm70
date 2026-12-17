@@ -17,21 +17,14 @@ after `num_tokens` or its slot is negative; its outputs are zero.
 from __future__ import annotations
 
 import torch
+from vllm.triton_utils import tldevice
 
-from ._compat import INTERPRET, exp, tl, triton
+from ._compat import exp, tl, triton
 
-if INTERPRET:
 
-    @triton.jit
-    def _log(x):
-        return tl.log(x)
-
-else:
-    from vllm.triton_utils import tldevice
-
-    @triton.jit
-    def _log(x):
-        return tldevice.log(x)
+@triton.jit
+def _log(x):
+    return tldevice.log(x)
 
 
 __all__ = ["gate", "query_rel"]

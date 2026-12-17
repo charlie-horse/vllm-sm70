@@ -215,7 +215,8 @@ def _keep_target_hf_config(load_model):
 
 def patch() -> None:
     """Wrap the plugin's weight-type loader factory, MoE apply and weight
-    processing (moe_tmq.py), linear matmul and model loader. Idempotent."""
+    processing (moe_tmq.py), linear apply and weight processing
+    (dense_tmq.py), linear matmul and model loader. Idempotent."""
     from vllm_gguf_plugin import quantization
     from vllm_gguf_plugin.loader import GGUFModelLoader
     from vllm_gguf_plugin.quantization import fused_moe, linear, params
@@ -237,6 +238,10 @@ def patch() -> None:
         from vllm_sm70.models.qwen4_gguf import moe_tmq
 
         moe_tmq.patch(method)
+    if envs.VLLM_SM70_QWEN4_GGUF_TMQ_DENSE:
+        from vllm_sm70.models.qwen4_gguf import dense_tmq
+
+        dense_tmq.patch(linear.GGUFLinearMethod)
     if not getattr(method.apply, "_sm70_skip_padding", False):
         method.apply = _skip_padding_experts(method.apply)
     load = GGUFModelLoader.load_model
