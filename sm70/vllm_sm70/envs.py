@@ -539,6 +539,12 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # models/qwen4_sm70/qsa_select_triton.py. Read once, on the first
         # CUDA call.
         "VLLM_SM70_QWEN4_QSA_SELECT": kill_switch("VLLM_SM70_QWEN4_QSA_SELECT"),
+        # "0": the QSA score kernel runs 16-row, 32-block programs at every
+        # batch size instead of the per-size tiles of
+        # models/qwen4_sm70/qsa_triton.py (SCORE_TILES). Read per call.
+        "VLLM_SM70_QWEN4_QSA_SCORE_TILE": kill_switch(
+            "VLLM_SM70_QWEN4_QSA_SCORE_TILE"
+        ),
         # "0": the QSA indexer scores every pooled block of the block table
         # (max-model-len wide) in every batch, not only the pages of the
         # batch's longest request (models/qwen4_sm70/qsa_layer.py). Read per
@@ -606,6 +612,11 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # with the checkpoint's own MTP layer (models/qwen4_sm70/mtp.py).
         # Read once at plugin load and per model build.
         "VLLM_SM70_QWEN4_MTP": kill_switch("VLLM_SM70_QWEN4_MTP"),
+        # "0": Qwen4 refuses speculative method "dflash". Otherwise a DFlash
+        # draft reads the target's attention inputs at its layers, and its
+        # own config.json next to a GGUF target (models/qwen4_sm70/dflash.py).
+        # Read once at plugin load and per model build.
+        "VLLM_SM70_QWEN4_DFLASH": kill_switch("VLLM_SM70_QWEN4_DFLASH"),
         # "0": with --kv-cache-dtype nvfp4 the QSA layers keep their fp16
         # cache instead of the packed NVFP4 rows of
         # models/qwen4_sm70/kv_nvfp4.py. Read once per layer build.
