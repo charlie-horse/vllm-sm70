@@ -94,3 +94,42 @@ def test_run_file_passes_gpu_and_kills_on_timeout(tmp_path):
 
     bad = [sys.executable, "-c", "raise SystemExit(1)"]
     assert gp.run_file(bad, "t/bad.py", "0", tmp_path, 30, []).status == "fail"
+
+
+def test_zygote_runs_files_in_forks_and_kills_on_timeout(tmp_path, monkeypatch):
+    root = _tree(tmp_path)
+    (root / "tests" / "a" / "test_hang_gpu.py").write_text(
+        "import os, pytest, subprocess, time\npytestmark = pytest.mark.gpu\n"
+        "def test_h(): subprocess.run(['sleep', '0']); time.sleep(60)\n"
+    )
+    (root / "tests" / "a" / "test_env_gpu.py").write_text(
+        "import os, subprocess, sys, pytest\npytestmark = pytest.mark.gpu\n"
+        "def test_e():\n"
+        "    assert os.environ['CUDA_VISIBLE_DEVICES'] == '1'\n"
+        "    assert 'json' in sys.modules\n"
+        "    assert subprocess.run(['true']).returncode == 0\n"
+        "def test_f(): assert False\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    zyg = gp.Zygote(sys.executable, ["json"])
+    try:
+        ok = gp.run_file(
+            gp.PYTEST, "pkg/tests/a/test_one_gpu.py", "0", logs, 30, [], zyg
+        )
+        assert (ok.status, ok.rc) == ("pass", 0), ok.summary
+        assert "2 passed" in ok.summary
+        bad = gp.run_file(
+            gp.PYTEST, "pkg/tests/a/test_env_gpu.py", "1", logs, 30, [], zyg
+        )
+        assert (bad.status, bad.rc) == ("fail", 1)
+        assert "1 failed, 1 passed" in bad.summary
+        start = time.monotonic()
+        hang = gp.run_file(
+            gp.PYTEST, "pkg/tests/a/test_hang_gpu.py", "0", logs, 2, [], zyg
+        )
+        assert (hang.status, hang.rc) == ("timeout", None)
+        assert time.monotonic() - start < 20
+    finally:
+        zyg.close()

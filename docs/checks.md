@@ -172,6 +172,9 @@ $GT/bin/gpu-pytest --log-dir pytest-gpu 2>&1 | tee pytest-gpu.log
   non-zero if any file failed.
 - `timings.json` in the log dir keeps each passed file's time. The next run
   with the same log dir starts the slowest files first.
+- `--preload torch,vllm,vllm_sm70` imports those modules once in a helper
+  process, then forks a fresh process per file from it, so files skip the
+  import time. The helper refuses to start if an import touches the GPU.
 - Pass test paths to run fewer files, and `--pytest-arg ARG` (repeatable) to
   hand an argument to every pytest process.
 - Triton keeps compiled kernels in `~/.triton/cache` (or
