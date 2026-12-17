@@ -112,13 +112,21 @@ def convert(layer) -> bool:
 
 def tmq_moe(meta: TmqLayer, layer, x, topk_weights, topk_ids) -> torch.Tensor:
     """SiLU-gated MoE of x [M, k] on the planes. Padding ids (< 0) become
-    expert 0 with weight 0. No host syncs, so CUDA graphs can capture it."""
+    expert 0 with weight 0 (qwen4_sm70/moe_glue.py's tmq_routes). No host
+    syncs, so CUDA graphs can capture it."""
+    from vllm_sm70 import envs
+    from vllm_sm70.models.qwen4_sm70 import moe_glue
     from vllm_sm70.ops import gguf_tmq
 
     m, top_k = topk_ids.shape
-    pad = topk_ids < 0
-    ids = topk_ids.masked_fill(pad, 0).to(torch.int32).contiguous()
-    weights = topk_weights.masked_fill(pad, 0).to(torch.float32).contiguous()
+    fused = (
+        envs.VLLM_SM70_QWEN4_GGUF_ROUTES
+        and topk_ids.is_cuda
+        and topk_ids.stride(1) == 1
+        and topk_weights.stride(1) == 1
+    )
+    routes = moe_glue.tmq_routes if fused else moe_glue.tmq_routes_ref
+    weights, ids = routes(topk_weights, topk_ids)
     x = x.contiguous()
     out = torch.empty(m, meta.h, dtype=x.dtype, device=x.device)
     step = gguf_tmq.MAX_TOKENS

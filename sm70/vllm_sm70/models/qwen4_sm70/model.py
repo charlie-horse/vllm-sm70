@@ -2,17 +2,17 @@
 """Qwen4 (qwen4_moe / Qwen4Exp) text model for SM70.
 
 Upstream's ``Qwen4ExpForConditionalGeneration`` (UP models/qwen4_exp/nvidia/
-model.py:937) built with two swaps: QSA layers are ``Qwen4Sm70QSAAttention``
-(qsa_layer.py) and hyper-connection weights take the model dtype instead of
-bf16 (UP model.py:267, 457). From a GGUF checkpoint the n-gram table is
-also swapped, for ngram_table.py's memory-mapped Q5_1 table. Each swap
-replaces a name in an upstream module only while this class is built.
+model.py:937) built with swaps: QSA layers are ``Qwen4Sm70QSAAttention``
+(qsa_layer.py), hyper-connection weights take the model dtype instead of
+bf16 (UP model.py:267, 457), and the MoE shared expert is moe_glue.py's
+``Qwen4Sm70SharedMLP``. From a GGUF checkpoint the n-gram table is also
+swapped, for ngram_table.py's memory-mapped Q5_1 table. Each swap replaces
+a name in an upstream module only while this class is built.
 Speculative decoding takes method "mtp" (mtp.py) or "dflash": with aux
 layers set (``SupportsEagle3``, dflash.py) ``forward`` returns
 ``(hidden, [attention input of each listed layer...])``. The model is never
-torch.compiled, so vLLM's custom ops (fused norms, activations, RoPE) are
-switched on for it (``use_custom_ops``); VLLM_SM70_QWEN4_CUSTOM_OPS=0 keeps
-vLLM's choice.
+torch.compiled, so vLLM's custom ops are switched on for it
+(``use_custom_ops``); VLLM_SM70_QWEN4_CUSTOM_OPS=0 keeps vLLM's choice.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from collections.abc import Iterable, Iterator
 
 import torch
 from vllm.config import VllmConfig
+from vllm.model_executor.models import qwen3_next as up_qwen3_next
 from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.models.qwen4_exp.nvidia import model as up_model
 from vllm.models.qwen4_exp.nvidia import ngram_embedding as up_ngram
@@ -62,6 +63,12 @@ def _sm70_build(dtype: torch.dtype, gguf: bool, extra: tuple = ()) -> Iterator[N
         (up_model, "HyperConnectionConfig", hc_config_in(dtype)),
         *extra,
     ]
+    from vllm_sm70 import envs
+
+    if envs.VLLM_SM70_QWEN4_SHARED_GATE:
+        from .moe_glue import Qwen4Sm70SharedMLP
+
+        swaps.append((up_qwen3_next, "Qwen3NextMLP", Qwen4Sm70SharedMLP))
     if gguf:
         swaps += [(up_ngram, name, Qwen4Sm70NGramTable) for name in _TABLE_CLASSES]
     saved = [(module, name, getattr(module, name)) for module, name, _ in swaps]
