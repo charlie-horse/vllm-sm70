@@ -68,7 +68,8 @@ def test_register_adds_alias_configs_and_hook(registry):
     entry = models.models[qwen4_sm70.ARCH]
     module, _, cls = qwen4_sm70.LAZY_TARGET.partition(":")
     assert (entry.module_name, entry.class_name) == (module, cls)
-    assert config_map[qwen4_sm70.ARCH] is config_map[qwen4_sm70.TARGET_ARCH]
+    hook = config_map[qwen4_sm70.ARCH]
+    assert hook.__mro__[1] is config_map[qwen4_sm70.TARGET_ARCH]
     for model_type, cls in configs.CONFIG_CLASSES.items():
         assert dict.get(cfg_registry, model_type) is cls
     # Idempotent.
