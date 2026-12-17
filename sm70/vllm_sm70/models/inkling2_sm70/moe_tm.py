@@ -84,7 +84,7 @@ def enabled() -> bool:
 
 def prefill_fused(x: torch.Tensor) -> bool:
     """Whether a dense-form batch on `x` runs the prefill kernels."""
-    if not (_compat.INTERPRET or (x.is_cuda and _compat.AVAILABLE)):
+    if not (x.is_cuda and _compat.AVAILABLE):
         return False
     return bool(envs.VLLM_SM70_INKLING_TM_PREFILL_FUSED)
 

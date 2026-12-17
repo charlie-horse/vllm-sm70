@@ -235,6 +235,181 @@ __global__ void gdn_forward_vlk_varlen_kernel(
   }
 }
 
+// Loads (or stores) the state shard one thread holds: COLS columns of V,
+// rows lane, lane + WIDTH, ... of K, from page `slot` of `state`.
+template <typename state_t, int K, int V, int COLS, int WIDTH>
+__device__ __forceinline__ void load_state_shard(
+    float (&shard)[COLS][K / WIDTH],
+    const state_t* __restrict__ state,
+    int64_t page_base,
+    int col_base,
+    int lane) {
+#pragma unroll
+  for (int c = 0; c < COLS; ++c) {
+    const int col = col_base + c;
+#pragma unroll
+    for (int r = 0; r < K / WIDTH; ++r) {
+      const int row = r * WIDTH + lane;
+      shard[c][r] =
+          col < V ? load_as_float(state, page_base + col * K + row) : 0.0F;
+    }
+  }
+}
+
+template <typename state_t, int K, int V, int COLS, int WIDTH>
+__device__ __forceinline__ void store_state_shard(
+    const float (&shard)[COLS][K / WIDTH],
+    state_t* __restrict__ state,
+    int64_t page_base,
+    int col_base,
+    int lane) {
+#pragma unroll
+  for (int c = 0; c < COLS; ++c) {
+    const int col = col_base + c;
+#pragma unroll
+    for (int r = 0; r < K / WIDTH; ++r) {
+      const int row = r * WIDTH + lane;
+      if (col < V) {
+        store_from_float(state, page_base + col * K + row, shard[c][r]);
+      }
+    }
+  }
+}
+
+// Lane 0 of each subgroup writes zeros to its COLS output columns.
+template <typename scalar_t, int V, int COLS>
+__device__ __forceinline__ void zero_output(scalar_t* __restrict__ out_row,
+                                            int col_base,
+                                            int lane) {
+  if (lane == 0) {
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+      if (col_base + c < V) {
+        store_from_float(out_row, col_base + c, 0.0F);
+      }
+    }
+  }
+}
+
+// One gated delta rule step for one token on the thread's state shard:
+// sigmoid gating, optional q/k L2 norm, state update, output columns.
+// qkv_row points at the token's packed q|k|v row; out_row at its [V] output
+// for head hv. The whole warp must call it (it shuffles across lanes).
+template <typename scalar_t, typename bias_t, int K, int V, int COLS, int WIDTH>
+__device__ __forceinline__ void gdn_decode_step(
+    float (&state_shard)[COLS][K / WIDTH],
+    const scalar_t* __restrict__ qkv_row,
+    const scalar_t* __restrict__ a_ptr,
+    const scalar_t* __restrict__ b_ptr,
+    const float* __restrict__ A_log,
+    const bias_t* __restrict__ dt_bias,
+    scalar_t* __restrict__ out_row,
+    int hv,
+    int hq,
+    int q_heads,
+    int col_base,
+    int lane,
+    float scale,
+    float beta_scale,
+    bool use_qk_l2norm) {
+  constexpr int rows_per_lane = K / WIDTH;
+  float k_reg[rows_per_lane];
+  float q_reg[rows_per_lane];
+  float q_norm = 0.0F;
+  float k_norm = 0.0F;
+#pragma unroll
+  for (int r = 0; r < rows_per_lane; ++r) {
+    const int row = r * WIDTH + lane;
+    const float q_value = load_as_float(qkv_row, hq * K + row);
+    const float k_value = load_as_float(qkv_row, (q_heads + hq) * K + row);
+    q_reg[r] = q_value;
+    k_reg[r] = k_value;
+    q_norm += q_value * q_value;
+    k_norm += k_value * k_value;
+  }
+
+  if (use_qk_l2norm) {
+    q_norm = subgroup_broadcast(subgroup_sum(q_norm, WIDTH), WIDTH);
+    k_norm = subgroup_broadcast(subgroup_sum(k_norm, WIDTH), WIDTH);
+    const float q_inv = rsqrtf(q_norm + 1.0e-6F);
+    const float k_inv = rsqrtf(k_norm + 1.0e-6F);
+#pragma unroll
+    for (int r = 0; r < rows_per_lane; ++r) {
+      q_reg[r] *= q_inv;
+      k_reg[r] *= k_inv;
+    }
+  }
+
+  float gate_value = 0.0F;
+  float beta_value = 0.0F;
+  if (threadIdx.x == 0) {
+    const float x = load_as_float(a_ptr, 0) + load_as_float(dt_bias, hv);
+    const float softplus_x = x <= 20.0F ? log1pf(__expf(x)) : x;
+    gate_value = __expf(-__expf(A_log[hv]) * softplus_x);
+    beta_value = beta_scale / (1.0F + __expf(-load_as_float(b_ptr, 0)));
+  }
+  gate_value = __shfl_sync(0xffffffffU, gate_value, 0);
+  beta_value = __shfl_sync(0xffffffffU, beta_value, 0);
+
+  float kv_partial[COLS];
+#pragma unroll
+  for (int c = 0; c < COLS; ++c) {
+    kv_partial[c] = 0.0F;
+  }
+#pragma unroll
+  for (int r = 0; r < rows_per_lane; ++r) {
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+      kv_partial[c] += state_shard[c][r] * k_reg[r];
+    }
+  }
+
+  const scalar_t* v_row = qkv_row + 2 * q_heads * K + hv * V;
+  float delta[COLS];
+#pragma unroll
+  for (int c = 0; c < COLS; ++c) {
+    const int col = col_base + c;
+    const float kv_col = subgroup_sum(kv_partial[c], WIDTH);
+    float delta_value = 0.0F;
+    if (lane == 0 && col < V) {
+      delta_value =
+          (load_as_float(v_row, col) - gate_value * kv_col) * beta_value;
+    }
+    delta[c] = subgroup_broadcast(delta_value, WIDTH);
+  }
+
+  float attn_partial[COLS];
+#pragma unroll
+  for (int c = 0; c < COLS; ++c) {
+    attn_partial[c] = 0.0F;
+  }
+#pragma unroll
+  for (int r = 0; r < rows_per_lane; ++r) {
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+      const float new_state =
+          fmaf(k_reg[r], delta[c], gate_value * state_shard[c][r]);
+      state_shard[c][r] = new_state;
+      attn_partial[c] += new_state * q_reg[r];
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < COLS; ++c) {
+    attn_partial[c] = subgroup_sum(attn_partial[c], WIDTH);
+  }
+
+  if (lane == 0) {
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+      const int col = col_base + c;
+      if (col < V) {
+        store_from_float(out_row, col, attn_partial[c] * scale);
+      }
+    }
+  }
+}
+
+// Non-spec decode: one token per request, state page state_indices[t].
 template <typename scalar_t,
           typename bias_t,
           typename state_t,
@@ -261,7 +436,6 @@ __global__ void gdn_decode_mixed_qkv_global_state_kernel(
     bool use_qk_l2norm) {
   static_assert(K % WIDTH == 0);
   constexpr int subgroups_per_warp = 32 / WIDTH;
-  constexpr int rows_per_lane = K / WIDTH;
 
   const int hv = blockIdx.x;
   const int t = blockIdx.y;
@@ -272,157 +446,110 @@ __global__ void gdn_decode_mixed_qkv_global_state_kernel(
   const int col_base = group_base * COLS;
   const int hq = hv / (v_heads / q_heads);
   const int32_t slot = state_indices[t];
+  scalar_t* out_row = output + (static_cast<int64_t>(t) * v_heads + hv) * V;
 
   // Slot 0 is vLLM's NULL_BLOCK_ID (v1/attention/backends/utils.py); skip it
   // as upstream's packed decode skips state_idx <= 0.
   if (slot <= 0 || slot >= slots) {
-    if (lane == 0) {
-      const int64_t out_base = (static_cast<int64_t>(t) * v_heads + hv) * V;
-#pragma unroll
-      for (int c = 0; c < COLS; ++c) {
-        const int col = col_base + c;
-        if (col < V) {
-          store_from_float(output, out_base + col, 0.0F);
-        }
-      }
+    zero_output<scalar_t, V, COLS>(out_row, col_base, lane);
+    return;
+  }
+
+  const int64_t page_base =
+      static_cast<int64_t>(slot) * state_slot_stride +
+      static_cast<int64_t>(hv) * V * K;
+  float state_shard[COLS][K / WIDTH];
+  load_state_shard<state_t, K, V, COLS, WIDTH>(state_shard, state, page_base,
+                                               col_base, lane);
+  const int64_t gate_index = static_cast<int64_t>(t) * v_heads + hv;
+  gdn_decode_step<scalar_t, bias_t, K, V, COLS, WIDTH>(
+      state_shard, mixed_qkv + static_cast<int64_t>(t) * qkv_stride,
+      a + gate_index, b + gate_index, A_log, dt_bias, out_row, hv, hq, q_heads,
+      col_base, lane, scale, 1.0F, use_qk_l2norm);
+  store_state_shard<state_t, K, V, COLS, WIDTH>(state_shard, state, page_base,
+                                                col_base, lane);
+}
+
+// Spec decode (MTP): sequence n owns tokens cu_seqlens[n]..cu_seqlens[n+1].
+// It starts from page state_indices[n][num_accepted[n] - 1] and, after its
+// i-th token, writes the state to page state_indices[n][i]. Pages <= 0 or
+// >= slots are not written; a bad start page writes zero outputs.
+template <typename scalar_t,
+          typename bias_t,
+          typename state_t,
+          int K,
+          int V,
+          int COLS,
+          int WIDTH>
+__global__ void gdn_decode_spec_kernel(
+    const scalar_t* __restrict__ mixed_qkv,
+    const scalar_t* __restrict__ a,
+    const scalar_t* __restrict__ b,
+    const float* __restrict__ A_log,
+    const bias_t* __restrict__ dt_bias,
+    state_t* __restrict__ state,
+    const int32_t* __restrict__ state_indices,
+    const int32_t* __restrict__ num_accepted,
+    const int32_t* __restrict__ cu_seqlens,
+    scalar_t* __restrict__ output,
+    int slots,
+    int64_t state_slot_stride,
+    int64_t indices_stride,
+    int indices_width,
+    int q_heads,
+    int v_heads,
+    int64_t qkv_stride,
+    int64_t a_stride,
+    int64_t b_stride,
+    float scale,
+    float beta_scale,
+    bool use_qk_l2norm) {
+  static_assert(K % WIDTH == 0);
+  constexpr int subgroups_per_warp = 32 / WIDTH;
+
+  const int hv = blockIdx.x;
+  const int n = blockIdx.y;
+  const int subgroup = threadIdx.x / WIDTH;
+  const int lane = threadIdx.x % WIDTH;
+  const int group_base =
+      (blockIdx.z * blockDim.y + threadIdx.y) * subgroups_per_warp + subgroup;
+  const int col_base = group_base * COLS;
+  const int hq = hv / (v_heads / q_heads);
+  const int bos = cu_seqlens[n];
+  const int eos = cu_seqlens[n + 1];
+  if (eos <= bos) {
+    return;
+  }
+  const int32_t* seq_slots = state_indices + n * indices_stride;
+  const int accepted = num_accepted[n];
+  const int32_t slot =
+      accepted >= 1 && accepted <= indices_width ? seq_slots[accepted - 1] : 0;
+  if (slot <= 0 || slot >= slots) {
+    for (int t = bos; t < eos; ++t) {
+      zero_output<scalar_t, V, COLS>(
+          output + (static_cast<int64_t>(t) * v_heads + hv) * V, col_base,
+          lane);
     }
     return;
   }
 
-  float state_shard[COLS][rows_per_lane];
-#pragma unroll
-  for (int c = 0; c < COLS; ++c) {
-    const int col = col_base + c;
-#pragma unroll
-    for (int r = 0; r < rows_per_lane; ++r) {
-      const int row = r * WIDTH + lane;
-      float value = 0.0F;
-      if (col < V) {
-        const int64_t state_index =
-            static_cast<int64_t>(slot) * state_slot_stride +
-            ((static_cast<int64_t>(hv) * V + col) * K) + row;
-        value = load_as_float(state, state_index);
-      }
-      state_shard[c][r] = value;
-    }
-  }
-
-  const int64_t mixed_base = static_cast<int64_t>(t) * qkv_stride;
-  float k_reg[rows_per_lane];
-  float q_reg[rows_per_lane];
-  float q_norm = 0.0F;
-  float k_norm = 0.0F;
-#pragma unroll
-  for (int r = 0; r < rows_per_lane; ++r) {
-    const int row = r * WIDTH + lane;
-    const int64_t q_index = mixed_base + hq * K + row;
-    const int64_t k_index = mixed_base + q_heads * K + hq * K + row;
-    const float q_value = load_as_float(mixed_qkv, q_index);
-    const float k_value = load_as_float(mixed_qkv, k_index);
-    q_reg[r] = q_value;
-    k_reg[r] = k_value;
-    q_norm += q_value * q_value;
-    k_norm += k_value * k_value;
-  }
-
-  if (use_qk_l2norm) {
-    q_norm = subgroup_broadcast(subgroup_sum(q_norm, WIDTH), WIDTH);
-    k_norm = subgroup_broadcast(subgroup_sum(k_norm, WIDTH), WIDTH);
-    const float q_inv = rsqrtf(q_norm + 1.0e-6F);
-    const float k_inv = rsqrtf(k_norm + 1.0e-6F);
-#pragma unroll
-    for (int r = 0; r < rows_per_lane; ++r) {
-      q_reg[r] *= q_inv;
-      k_reg[r] *= k_inv;
-    }
-  }
-
-  const int64_t gate_index = static_cast<int64_t>(t) * v_heads + hv;
-  float gate_value = 0.0F;
-  float beta_value = 0.0F;
-  if (threadIdx.x == 0) {
-    const float x = load_as_float(a, gate_index) + load_as_float(dt_bias, hv);
-    const float softplus_x =
-        x <= 20.0F ? log1pf(__expf(x)) : x;
-    const float g_value = -__expf(A_log[hv]) * softplus_x;
-    gate_value = __expf(g_value);
-    const float b_value = load_as_float(b, gate_index);
-    beta_value = 1.0F / (1.0F + __expf(-b_value));
-  }
-  gate_value = __shfl_sync(0xffffffffU, gate_value, 0);
-  beta_value = __shfl_sync(0xffffffffU, beta_value, 0);
-
-  float kv_partial[COLS];
-#pragma unroll
-  for (int c = 0; c < COLS; ++c) {
-    kv_partial[c] = 0.0F;
-  }
-#pragma unroll
-  for (int r = 0; r < rows_per_lane; ++r) {
-#pragma unroll
-    for (int c = 0; c < COLS; ++c) {
-      kv_partial[c] += state_shard[c][r] * k_reg[r];
-    }
-  }
-
-  float delta[COLS];
-#pragma unroll
-  for (int c = 0; c < COLS; ++c) {
-    const int col = col_base + c;
-    const float kv_col = subgroup_sum(kv_partial[c], WIDTH);
-    float delta_value = 0.0F;
-    if (lane == 0 && col < V) {
-      const int64_t v_index =
-          mixed_base + 2 * q_heads * K + hv * V + col;
-      delta_value =
-          (load_as_float(mixed_qkv, v_index) - gate_value * kv_col) * beta_value;
-    }
-    delta[c] = subgroup_broadcast(delta_value, WIDTH);
-  }
-
-  float attn_partial[COLS];
-#pragma unroll
-  for (int c = 0; c < COLS; ++c) {
-    attn_partial[c] = 0.0F;
-  }
-#pragma unroll
-  for (int r = 0; r < rows_per_lane; ++r) {
-#pragma unroll
-    for (int c = 0; c < COLS; ++c) {
-      const float new_state =
-          fmaf(k_reg[r], delta[c], gate_value * state_shard[c][r]);
-      state_shard[c][r] = new_state;
-      attn_partial[c] += new_state * q_reg[r];
-    }
-  }
-#pragma unroll
-  for (int c = 0; c < COLS; ++c) {
-    attn_partial[c] = subgroup_sum(attn_partial[c], WIDTH);
-  }
-
-  if (lane == 0) {
-    const int64_t out_base = (static_cast<int64_t>(t) * v_heads + hv) * V;
-#pragma unroll
-    for (int c = 0; c < COLS; ++c) {
-      const int col = col_base + c;
-      if (col < V) {
-        store_from_float(output, out_base + col, attn_partial[c] * scale);
-      }
-    }
-  }
-
-#pragma unroll
-  for (int c = 0; c < COLS; ++c) {
-    const int col = col_base + c;
-#pragma unroll
-    for (int r = 0; r < rows_per_lane; ++r) {
-      const int row = r * WIDTH + lane;
-      if (col < V) {
-        const int64_t state_index =
-            static_cast<int64_t>(slot) * state_slot_stride +
-            ((static_cast<int64_t>(hv) * V + col) * K) + row;
-        store_from_float(state, state_index, state_shard[c][r]);
-      }
+  const int64_t head_base = static_cast<int64_t>(hv) * V * K;
+  float state_shard[COLS][K / WIDTH];
+  load_state_shard<state_t, K, V, COLS, WIDTH>(
+      state_shard, state, slot * state_slot_stride + head_base, col_base,
+      lane);
+  for (int t = bos; t < eos; ++t) {
+    gdn_decode_step<scalar_t, bias_t, K, V, COLS, WIDTH>(
+        state_shard, mixed_qkv + t * qkv_stride, a + t * a_stride + hv,
+        b + t * b_stride + hv, A_log, dt_bias,
+        output + (static_cast<int64_t>(t) * v_heads + hv) * V, hv, hq,
+        q_heads, col_base, lane, scale, beta_scale, use_qk_l2norm);
+    const int i = t - bos;
+    const int32_t out_slot = i < indices_width ? seq_slots[i] : 0;
+    if (out_slot > 0 && out_slot < slots) {
+      store_state_shard<state_t, K, V, COLS, WIDTH>(
+          state_shard, state, out_slot * state_slot_stride + head_base,
+          col_base, lane);
     }
   }
 }
@@ -591,6 +718,50 @@ void launch_gdn_decode_mixed_qkv_global_state_kv(
       mixed_qkv, a, b, A_log, dt_bias, state, state_indices, output, tokens,
       slots, state_slot_stride, q_heads, v_heads, qkv_stride, scale, use_qk_l2norm,
       column_groups_per_block, stream);
+}
+
+template <typename scalar_t, typename bias_t, typename state_t>
+void launch_gdn_decode_spec(const scalar_t* mixed_qkv,
+                            const scalar_t* a,
+                            const scalar_t* b,
+                            const float* A_log,
+                            const bias_t* dt_bias,
+                            state_t* state,
+                            const int32_t* state_indices,
+                            const int32_t* num_accepted,
+                            const int32_t* cu_seqlens,
+                            scalar_t* output,
+                            int num_sequences,
+                            int slots,
+                            int64_t state_slot_stride,
+                            int64_t indices_stride,
+                            int indices_width,
+                            int q_heads,
+                            int v_heads,
+                            int64_t qkv_stride,
+                            int64_t a_stride,
+                            int64_t b_stride,
+                            float scale,
+                            float beta_scale,
+                            bool use_qk_l2norm,
+                            int column_groups_per_block,
+                            cudaStream_t stream) {
+  constexpr int K = 128;
+  constexpr int V = 128;
+  constexpr int cols = 4;
+  constexpr int width = 16;
+  constexpr int groups_per_warp = 32 / width;
+  const dim3 block(32, column_groups_per_block);
+  const int groups = V / cols;
+  const int z = (groups + column_groups_per_block * groups_per_warp - 1) /
+                (column_groups_per_block * groups_per_warp);
+  const dim3 grid(v_heads, num_sequences, z);
+  gdn_decode_spec_kernel<scalar_t, bias_t, state_t, K, V, cols, width>
+      <<<grid, block, 0, stream>>>(
+          mixed_qkv, a, b, A_log, dt_bias, state, state_indices, num_accepted,
+          cu_seqlens, output, slots, state_slot_stride, indices_stride,
+          indices_width, q_heads, v_heads, qkv_stride, a_stride, b_stride,
+          scale, beta_scale, use_qk_l2norm);
 }
 
 void validate_tensor(const torch::Tensor& tensor,
@@ -989,6 +1160,128 @@ void gdn_decode_mixed_qkv_global_state(torch::Tensor mixed_qkv,
   check_cuda(cudaGetLastError(), "gdn_decode_mixed_qkv_global_state launch");
 }
 
+// Spec (MTP) decode over cu_seqlens; see gdn_decode_spec_kernel. mixed_qkv,
+// a and b may have a row stride wider than their width (dense columns).
+void gdn_decode_spec(torch::Tensor mixed_qkv,
+                     torch::Tensor a,
+                     torch::Tensor b,
+                     torch::Tensor A_log,
+                     torch::Tensor dt_bias,
+                     torch::Tensor state,
+                     torch::Tensor state_indices,
+                     torch::Tensor num_accepted,
+                     torch::Tensor cu_seqlens,
+                     torch::Tensor output,
+                     double scale,
+                     double beta_scale,
+                     bool use_qk_l2norm) {
+  validate_mixed_qkv_tensor(mixed_qkv);
+  for (const auto* t : {&a, &b}) {
+    validate_cuda_rank(*t, "a/b", 2);
+    TORCH_CHECK(t->stride(1) == 1 && t->stride(0) >= t->size(1),
+                "a/b must have dense columns");
+  }
+  validate_tensor(A_log, "A_log", 1);
+  validate_tensor(dt_bias, "dt_bias", 1);
+  validate_cuda_rank(state, "state", 4);
+  validate_cuda_rank(state_indices, "state_indices", 2);
+  TORCH_CHECK(state_indices.stride(1) == 1,
+              "state_indices must have dense columns");
+  validate_tensor(num_accepted, "num_accepted", 1);
+  validate_tensor(cu_seqlens, "cu_seqlens", 1);
+  validate_tensor(output, "output", 3);
+  validate_activation_dtype(mixed_qkv, "mixed_qkv");
+  validate_activation_dtype(state, "state");
+  validate_activation_dtype(dt_bias, "dt_bias");
+  for (const auto* t : {&a, &b, &A_log, &dt_bias, &state, &state_indices,
+                        &num_accepted, &cu_seqlens, &output}) {
+    validate_same_device(*t, mixed_qkv, "spec decode tensor");
+  }
+  TORCH_CHECK(a.scalar_type() == mixed_qkv.scalar_type() &&
+                  b.scalar_type() == mixed_qkv.scalar_type() &&
+                  output.scalar_type() == mixed_qkv.scalar_type(),
+              "a, b and output must match mixed_qkv dtype");
+  TORCH_CHECK(A_log.scalar_type() == torch::kFloat32, "A_log must be float32");
+  TORCH_CHECK(state_indices.scalar_type() == torch::kInt32 &&
+                  num_accepted.scalar_type() == torch::kInt32 &&
+                  cu_seqlens.scalar_type() == torch::kInt32,
+              "state_indices, num_accepted and cu_seqlens must be int32");
+
+  const int tokens = static_cast<int>(mixed_qkv.size(0));
+  const int num_sequences = static_cast<int>(cu_seqlens.size(0) - 1);
+  const int slots = static_cast<int>(state.size(0));
+  const int v_heads = static_cast<int>(state.size(1));
+  TORCH_CHECK(num_sequences > 0, "cu_seqlens must hold at least one sequence");
+  TORCH_CHECK(state_indices.size(0) >= num_sequences &&
+                  num_accepted.size(0) >= num_sequences,
+              "state_indices and num_accepted need a row per sequence");
+  TORCH_CHECK(state.size(2) == 128 && state.size(3) == 128,
+              "SM70 FlashQLA spec decode supports K=V=128");
+  TORCH_CHECK(state.stride(1) == 128 * 128 && state.stride(2) == 128 &&
+                  state.stride(3) == 1,
+              "state inner layout must be [slots,Hv,V,K] with contiguous "
+              "[Hv,V,K] pages");
+  TORCH_CHECK(a.size(0) >= tokens && b.size(0) >= tokens &&
+                  a.size(1) == v_heads && b.size(1) == v_heads,
+              "a/b must be [>=tokens, Hv]");
+  TORCH_CHECK(A_log.size(0) == v_heads && dt_bias.size(0) == v_heads,
+              "A_log/dt_bias must have HV elements");
+  TORCH_CHECK(output.size(0) >= tokens && output.size(1) == v_heads &&
+                  output.size(2) == 128,
+              "output must be [>=tokens, Hv, V]");
+  const int qk_dim = static_cast<int>(mixed_qkv.size(1)) - v_heads * 128;
+  TORCH_CHECK(qk_dim > 0 && qk_dim % 256 == 0,
+              "invalid packed mixed_qkv last dimension");
+  const int q_heads = qk_dim / 256;
+  TORCH_CHECK(v_heads % q_heads == 0, "Hv must be divisible by H");
+
+  const int column_groups_per_block =
+      get_column_groups_per_block(tokens, q_heads, v_heads);
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(mixed_qkv));
+  const auto stream =
+      at::cuda::getCurrentCUDAStream(mixed_qkv.device().index()).stream();
+
+  auto launch = [&](auto mixed_ptr, auto dt_bias_ptr, auto state_ptr) {
+    using scalar_t = std::remove_pointer_t<decltype(mixed_ptr)>;
+    launch_gdn_decode_spec(
+        mixed_ptr, a.data_ptr<scalar_t>(), b.data_ptr<scalar_t>(),
+        A_log.data_ptr<float>(), dt_bias_ptr, state_ptr,
+        state_indices.data_ptr<int32_t>(), num_accepted.data_ptr<int32_t>(),
+        cu_seqlens.data_ptr<int32_t>(), output.data_ptr<scalar_t>(),
+        num_sequences, slots, state.stride(0), state_indices.stride(0),
+        static_cast<int>(state_indices.size(1)), q_heads, v_heads,
+        mixed_qkv.stride(0), a.stride(0), b.stride(0),
+        static_cast<float>(scale), static_cast<float>(beta_scale),
+        use_qk_l2norm, column_groups_per_block, stream);
+  };
+  auto dispatch_state = [&](auto mixed_ptr, auto dt_bias_ptr) {
+    if (state.scalar_type() == torch::kFloat32) {
+      launch(mixed_ptr, dt_bias_ptr, state.data_ptr<float>());
+    } else if (state.scalar_type() == torch::kFloat16) {
+      launch(mixed_ptr, dt_bias_ptr, state.data_ptr<at::Half>());
+    } else {
+      launch(mixed_ptr, dt_bias_ptr, state.data_ptr<at::BFloat16>());
+    }
+  };
+  auto dispatch_dt_bias = [&](auto mixed_ptr) {
+    if (dt_bias.scalar_type() == torch::kFloat16) {
+      dispatch_state(mixed_ptr, dt_bias.data_ptr<at::Half>());
+    } else if (dt_bias.scalar_type() == torch::kBFloat16) {
+      dispatch_state(mixed_ptr, dt_bias.data_ptr<at::BFloat16>());
+    } else {
+      dispatch_state(mixed_ptr, dt_bias.data_ptr<float>());
+    }
+  };
+  if (mixed_qkv.scalar_type() == torch::kFloat16) {
+    dispatch_dt_bias(mixed_qkv.data_ptr<at::Half>());
+  } else if (mixed_qkv.scalar_type() == torch::kBFloat16) {
+    dispatch_dt_bias(mixed_qkv.data_ptr<at::BFloat16>());
+  } else {
+    dispatch_dt_bias(mixed_qkv.data_ptr<float>());
+  }
+  check_cuda(cudaGetLastError(), "gdn_decode_spec launch");
+}
+
 // Registration in the _sm70_C namespace. Out ops return nothing; fakes live
 // in vllm_sm70/gdn/kernels.py.
 TORCH_LIBRARY_FRAGMENT(_sm70_C, m) {
@@ -1003,6 +1296,11 @@ TORCH_LIBRARY_FRAGMENT(_sm70_C, m) {
       "Tensor state_indices, Tensor(b!) output, float scale, "
       "bool use_qk_l2norm) -> ()");
   m.def(
+      "gdn_decode_spec(Tensor mixed_qkv, Tensor a, Tensor b, Tensor A_log, "
+      "Tensor dt_bias, Tensor(a!) state, Tensor state_indices, "
+      "Tensor num_accepted, Tensor cu_seqlens, Tensor(b!) output, "
+      "float scale, float beta_scale, bool use_qk_l2norm) -> ()");
+  m.def(
       "gdn_resolve_column_groups_per_block(int tokens, int q_heads, "
       "int v_heads) -> int");
 }
@@ -1011,6 +1309,7 @@ TORCH_LIBRARY_IMPL(_sm70_C, CUDA, m) {
   m.impl("gdn_forward_vlk_varlen_out", &gdn_forward_vlk_varlen_out);
   m.impl("gdn_decode_mixed_qkv_global_state",
          &gdn_decode_mixed_qkv_global_state);
+  m.impl("gdn_decode_spec", &gdn_decode_spec);
 }
 
 // No tensor arguments: an empty dispatch key set, so it needs this key (as

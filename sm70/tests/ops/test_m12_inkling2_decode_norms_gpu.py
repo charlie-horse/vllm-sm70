@@ -10,7 +10,7 @@
 - launches: a gated sublayer of one token is four kernels (mix, gate_down,
   gate_up, blend_rms_norm), a residual add one;
 - a gated sublayer captured in a CUDA graph replays as it ran eagerly.
-CPU interpreter version: test_m12_inkling2_triton_norms_cpu.py.
+CPU checks (sources, switch, torch route): test_m12_inkling2_triton_norms_cpu.py.
 
     pytest -m gpu sm70/tests/ops/test_m12_inkling2_decode_norms_gpu.py
 """

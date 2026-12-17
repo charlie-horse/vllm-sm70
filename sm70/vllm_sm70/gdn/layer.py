@@ -2,19 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen GDN layer subclass: FlashQLA decode and the SM70 GDN backend.
 
-`PluggableLayer.register_oot` makes every `QwenGatedDeltaNetAttention(...)`
-built by qwen3_5.py / qwen3_next.py an instance of this subclass.
-
-Overrides:
+`PluggableLayer.register_oot` makes every upstream `QwenGatedDeltaNetAttention`
+an instance of this subclass. Overrides:
 - `get_attn_backend`: upstream's GDN backend becomes the SM70 one
   (vllm_sm70/gdn/backend.py); any other backend is kept.
-- `_forward_core_decode_non_spec`: upstream's conv1d update, then
-  `flashqla_decode`, or the packed Triton decode when FlashQLA refuses.
-- `_warmup_prefill_kernels`: upstream's warmup (its chunk op is already the
-  FlashQLA OOT op), then one FlashQLA decode at 1 and 2 tokens, dense and at
-  the real row stride.
-VLLM_SM70_GDN_DECODE_FLASHQLA=0, or --use-replayssm, makes the last two the
-upstream methods; VLLM_SM70_GDN_FLASHQLA_PREFILL=0 is read by the prefill op."""
+- `_forward_core_decode_non_spec`: conv1d update, then `flashqla_decode`, or
+  the packed Triton decode when FlashQLA refuses the tensors.
+- `_forward_core`: a batch of only spec (MTP) decodes runs the conv1d update,
+  then `gdn_decode_spec`; other batches run upstream's method.
+- `_warmup_prefill_kernels`: upstream's warmup, then FlashQLA decodes at 1 and
+  2 tokens and one spec decode of 2 tokens.
+VLLM_SM70_GDN_DECODE_FLASHQLA=0 or VLLM_SM70_GDN_SPEC_DECODE_FLASHQLA=0 turns
+its route off; --use-replayssm turns both off. VLLM_SM70_GDN_FLASHQLA_PREFILL=0
+is read by the prefill op."""
 
 from __future__ import annotations
 
@@ -33,6 +33,10 @@ def _decode_on() -> bool:
     return kernels.decode_enabled() and kernels.has_op(
         "gdn_decode_mixed_qkv_global_state"
     )
+
+
+def _spec_on() -> bool:
+    return kernels.spec_decode_enabled() and kernels.has_op("gdn_decode_spec")
 
 
 def register_qwen_gdn_layer():
@@ -104,15 +108,133 @@ def register_qwen_gdn_layer():
                 use_qk_l2norm_in_kernel=True,
             )
 
+        def _forward_core(self, mixed_qkv, b, a, core_attn_out):
+            md = self._sm70_spec_only_metadata()
+            if md is None or not self._sm70_spec_decode(
+                mixed_qkv, b, a, core_attn_out, md
+            ):
+                return super()._forward_core(mixed_qkv, b, a, core_attn_out)
+
+        def _sm70_spec_only_metadata(self):
+            # The GDN metadata of a batch holding only spec decodes, else None.
+            if not _spec_on() or self.use_replayssm:
+                return None
+            raw = up.get_forward_context().attn_metadata
+            md = raw.get(self.prefix) if isinstance(raw, dict) else None
+            if (
+                md is None
+                or md.spec_sequence_masks is None
+                or md.num_prefills > 0
+                or md.num_decodes > 0
+            ):
+                return None
+            return md
+
+        def _sm70_spec_decode(self, mixed_qkv, b, a, core_attn_out, md) -> bool:
+            # Upstream's spec branch of _forward_core with one FlashQLA launch
+            # in place of its q/k/v split copies, Triton kernel and output copy.
+            n = md.num_actual_tokens
+            seqs = md.num_spec_decodes
+            idx = md.spec_state_indices_tensor
+            cu = md.spec_query_start_loc[: seqs + 1]
+            mixed, a, b, out = mixed_qkv[:n], a[:n], b[:n], core_attn_out[:n]
+            conv_state, ssm_state = self.kv_cache[0], self.kv_cache[1]
+            accepted = md.num_accepted_tokens
+            reason = kernels.spec_decode_rejection(
+                mixed, a, b, self.A_log, self.dt_bias, ssm_state, idx, accepted, cu, out
+            )
+            if reason is not None:
+                logger.debug(
+                    "vllm_sm70: FlashQLA GDN spec decode rejected (%s)", reason
+                )
+                return False
+            if not up.is_conv_state_dim_first():
+                conv_state = conv_state.transpose(-1, -2)
+            w = self.conv1d.weight
+            x = up.causal_conv1d_update(
+                mixed,
+                conv_state,
+                w.view(w.size(0), w.size(2)),
+                self.conv1d.bias,
+                self.activation,
+                conv_state_indices=idx[:, 0][:seqs],
+                num_accepted_tokens=accepted,
+                query_start_loc=md.spec_query_start_loc,
+                max_query_len=idx.size(-1),
+                validate_data=False,
+            )
+            kernels.gdn_decode_spec(
+                x,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                ssm_state,
+                idx,
+                accepted,
+                cu,
+                out,
+                self.head_k_dim**-0.5,
+                self.beta_scale,
+                True,
+            )
+            return True
+
         def _warmup_prefill_kernels(self, qkv_or_qkvz, v_dim):
-            # The decode warmup runs whenever the decode route is on: 4 tiny
+            # The decode warmups run whenever their route is on: a few tiny
             # launches per layer, which load the module before graph capture
-            # and surface a broken kernel at startup.
-            # VLLM_SM70_GDN_DECODE_FLASHQLA=0 skips it (only "0" acts).
+            # and surface a broken kernel at startup. Each kill switch
+            # ("0" only) skips its own warmup.
             first = not self._prefill_kernels_warmed_up
             super()._warmup_prefill_kernels(qkv_or_qkvz, v_dim)
-            if first and _decode_on() and not self.use_replayssm:
+            if not first or self.use_replayssm:
+                return
+            if _decode_on():
                 self._sm70_warmup_flashqla_decode(qkv_or_qkvz, v_dim)
+            if _spec_on():
+                self._sm70_warmup_spec_decode(qkv_or_qkvz, v_dim)
+
+        def _sm70_warmup_spec_decode(self, qkv_or_qkvz, v_dim):
+            # One sequence of 2 tokens from page 1, writing pages 1 and 2.
+            qkv = qkv_or_qkvz.shape[-1] - v_dim
+            hv = self.num_v_heads // self.tp_size
+            dev, dt = qkv_or_qkvz.device, qkv_or_qkvz.dtype
+            _, state_dtype = self.get_state_dtype()
+            state = torch.zeros(
+                3, hv, self.head_v_dim, self.head_k_dim, device=dev, dtype=state_dtype
+            )
+            i32 = dict(device=dev, dtype=torch.int32)
+            args = (
+                torch.zeros(2, qkv, device=dev, dtype=dt),
+                torch.zeros(2, hv, device=dev, dtype=dt),
+                torch.zeros(2, hv, device=dev, dtype=dt),
+                self.A_log,
+                self.dt_bias,
+                state,
+                torch.tensor([[1, 2]], **i32),
+                torch.tensor([1], **i32),
+                torch.tensor([0, 2], **i32),
+                torch.empty(2, hv, self.head_v_dim, device=dev, dtype=dt),
+            )
+            try:
+                reason = kernels.spec_decode_rejection(*args)
+                if reason is None:
+                    kernels.gdn_decode_spec(
+                        *args, self.head_k_dim**-0.5, self.beta_scale, True
+                    )
+                else:
+                    logger.warning(
+                        "vllm_sm70: FlashQLA GDN spec decode warmup refused (%s) "
+                        "for layer %s; spec decode stays on upstream Triton",
+                        reason,
+                        self.prefix,
+                    )
+            except Exception:
+                logger.warning(
+                    "vllm_sm70: FlashQLA GDN spec decode warmup failed for layer %s",
+                    self.prefix,
+                    exc_info=True,
+                )
 
         def _sm70_warmup_flashqla_decode(self, qkv_or_qkvz, v_dim):
             qkv = qkv_or_qkvz.shape[-1] - v_dim

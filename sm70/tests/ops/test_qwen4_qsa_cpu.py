@@ -10,18 +10,15 @@ the kernels of qwen4_sm70/qsa_triton.py.
 - ``reference.qsa_index_select`` in row chunks equals one scores + select;
 - ``register`` and the kill switches VLLM_SM70_QWEN4_QSA_INDEXER and
   VLLM_SM70_QWEN4_QSA_ATTN;
-- the Triton kernels through Triton's interpreter against the references,
-  in a child pytest with TRITON_INTERPRET=1 (test_interpreted_suite);
 - the Triton kernels compiled for sm_70 at Qwen4 sizes (no mma, no bf16).
+
+The kernels' numbers are checked on a GPU in test_qwen4_qsa_gpu.py.
 """
 
 from __future__ import annotations
 
 import importlib
 import importlib.util
-import os
-import re
-import subprocess
 import sys
 import types
 
@@ -44,8 +41,6 @@ pytestmark = pytest.mark.skipif(not _have_vllm(), reason="vLLM not importable")
 
 INDEXER_SWITCH = "VLLM_SM70_QWEN4_QSA_INDEXER"
 ATTN_SWITCH = "VLLM_SM70_QWEN4_QSA_ATTN"
-INTERPRETED = os.environ.get("TRITON_INTERPRET") == "1"
-interpreted = pytest.mark.skipif(not INTERPRETED, reason="interpreted child run only")
 BATCHES = pytest.mark.parametrize("batch", sorted(cases.SMALL_BATCHES))
 
 
@@ -103,6 +98,35 @@ def test_index_select_in_row_chunks(batch, chunk, monkeypatch):
         c.width, c.dims.token_topk, c.dims.R,
     )  # fmt: skip
     assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize(
+    "reads, skips, want", [(True, True, False), (False, True, None), (True, False, None)]
+)
+def test_index_select_skips_empty_only_for_a_visible_only_select(
+    monkeypatch, reads, skips, want
+):
+    """fill_empty=False goes to the scores kernel only when the select reads
+    visible blocks alone and the scores kernel takes the flag."""
+    ops = importlib.import_module("vllm_sm70.models.qwen4_sm70.reference")
+    seen = []
+
+    def score(*args, **kw):
+        seen.append(kw.get("fill_empty"))
+        return torch.zeros(args[0].shape[0], args[-1])
+
+    def select(scores, *rest):
+        return torch.zeros(scores.shape[0], 2, dtype=torch.int32)
+
+    if skips:
+        score.skips_empty = True
+    if reads:
+        select.reads_visible_only = True
+    kernels = {"qsa_index_scores": score, "qsa_select": select}
+    monkeypatch.setattr(ops, "_pick", lambda name, ref, args: kernels[name])
+    one = torch.zeros(3, dtype=torch.int32)
+    ops.qsa_index_select(torch.zeros(3, 1, 1), None, None, one, one, one, 8, 4, 4)
+    assert seen == [want]
 
 
 @BATCHES
@@ -237,78 +261,17 @@ def test_split_count_bounds():
         assert s & (s - 1) == 0 and 1 <= s <= tri.MAX_SPLITS
 
 
-# --- Triton kernels, interpreted ------------------------------------------------
-
-
-def test_interpreted_suite():
-    """Run this module again with TRITON_INTERPRET=1 (Triton reads it at
-    import) and require the interpreted cases to pass, none skipped."""
-    if INTERPRETED:
-        pytest.skip("this is the interpreted child run")
-    env = dict(os.environ, TRITON_INTERPRET="1")
-    env.pop(INDEXER_SWITCH, None)
-    env.pop(ATTN_SWITCH, None)
-    proc = subprocess.run(
-        [sys.executable, "-m", "pytest", __file__, "-q", "-p", "no:cacheprovider",
-         "-m", "not gpu", "-k", "interp_"],
-        env=env, capture_output=True, text=True, timeout=3600, check=False,
-    )  # fmt: skip
-    tail = proc.stdout[-4000:] + proc.stderr[-2000:]
-    assert proc.returncode == 0, tail
-    summary = proc.stdout.strip().splitlines()[-1]
-    passed = re.search(r"(\d+) passed", summary)
-    assert passed and int(passed.group(1)) >= 10, summary
-    assert "skipped" not in summary, summary
-
-
-@interpreted
-@BATCHES
-def test_interp_index_scores(batch):
-    c = _case(batch)
-    want, _ = _pipeline(c)
-    got = _tri().qsa_index_scores(c.iq, c.pooled, c.table, c.token_to_req, c.visible, c.width)
-    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
-
-
-@interpreted
-@BATCHES
-def test_interp_index_scores_wide_table(batch):
-    """A width far past every visible block (the whole block table, as in a
-    CUDA graph): the extra columns are -inf, the rest unchanged."""
-    c = _case(batch)
-    width = c.width + 200
-    ref = _ref().qsa_index_scores_ref
-    want = ref(c.iq, c.pooled, c.table, c.token_to_req, c.visible, width)
-    got = _tri().qsa_index_scores(c.iq, c.pooled, c.table, c.token_to_req, c.visible, width)
-    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
-
-
-@interpreted
-@BATCHES
-@pytest.mark.parametrize("splits", [1, 2, 4])
-def test_interp_sparse_attention(monkeypatch, batch, splits):
-    c = _case(batch)
-    _, packed = _pipeline(c)
-    args = (c.q, c.k_cache, c.v_cache, packed, c.table, c.token_to_req, c.gate, c.scale)
-    want = _ref().qsa_sparse_attention_ref(*args)
+@pytest.mark.parametrize(("env", "tiled"), [(None, True), ("1", True), ("0", False)])
+def test_score_tile_honours_switch(monkeypatch, env, tiled):
     tri = _tri()
-    monkeypatch.setattr(tri, "split_count", lambda *a: splits)
-    got = tri.qsa_sparse_attention(*args)
-    torch.testing.assert_close(got.float(), want.float(), rtol=0, atol=2e-3)
-
-
-@interpreted
-def test_interp_sparse_attention_qwen4_heads():
-    """16 query heads on 2 KV heads, head dim 256, one empty row."""
-    c = cases.make_case([(40, 2), (9, 1)], dims={**cases.QWEN4, "token_topk": 16})
-    _, packed = _pipeline(c)
-    packed[-1, :] = -1
-    packed[-1, -1] = 0
-    args = (c.q, c.k_cache, c.v_cache, packed, c.table, c.token_to_req, c.gate, c.scale)
-    want = _ref().qsa_sparse_attention_ref(*args)
-    got = _tri().qsa_sparse_attention(*args)
-    torch.testing.assert_close(got.float(), want.float(), rtol=0, atol=2e-3)
-    assert (got[-1] == 0).all()
+    if env is None:
+        monkeypatch.delenv(tri.SCORE_TILE_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(tri.SCORE_TILE_SWITCH, env)
+    legacy = (tri.SCORE_ROWS, tri.SCORE_BLOCKS, 4)
+    most, tile = tri.SCORE_TILES[0]
+    assert tri.score_tile(most) == (tile if tiled else legacy)
+    assert tri.score_tile(tri.SCORE_TILES[-1][0] + 1) == legacy
 
 
 # --- Triton kernels, compiled for sm_70 -----------------------------------------
@@ -326,7 +289,7 @@ def test_kernels_compile_for_sm70(splits):
         "q_ptr": "*fp16", "cache_ptr": "*fp16", "table_ptr": "*i32", "req_ptr": "*i32",
         "vis_ptr": "*i32", "out_ptr": "*fp32", **i32,
         "HI": 4, "DI": 128, "DQ": 32, "BLOCK_T": tri.SCORE_ROWS,
-        "BLOCK_B": tri.SCORE_BLOCKS,
+        "BLOCK_B": tri.SCORE_BLOCKS, "FILL_EMPTY": splits == 1,
     }  # fmt: skip
     attn_i32 = (
         "stride_q0 stride_q1 stride_kp stride_ks stride_kh stride_vp stride_vs "
@@ -347,8 +310,13 @@ def test_kernels_compile_for_sm70(splits):
         **dict.fromkeys(("stride_g0", "stride_g1", "stride_o0", "stride_o1"), "i32"),
         "D": 256, "SPLITS": 8,
     }  # fmt: skip
+    tiles = {(tri.SCORE_ROWS, tri.SCORE_BLOCKS, 4)} | {t for _, t in tri.SCORE_TILES}
+    for rows, blocks, warps in sorted(tiles):
+        tile = {"BLOCK_T": rows, "BLOCK_B": blocks}
+        ptx = aot.compile_ptx(tri._index_scores_kernel, {**scores, **tile}, num_warps=warps)
+        assert ".target sm_70" in ptx
+        assert aot.banned_in(ptx) == []
     for kernel, args, warps in (
-        (tri._index_scores_kernel, scores, 4),
         (tri._sparse_attention_kernel, attn, 8),
         (tri._merge_kernel, merge, 4),
     ):

@@ -38,7 +38,7 @@ def enabled() -> bool:
 def on_kernels(logits_processor: Any, lm_head: Any, x: torch.Tensor) -> bool:
     """Whether ``top_tokens`` runs the kernels for hidden states `x`; the
     same answer on every TP rank (configuration and shapes only)."""
-    if not (_compat.INTERPRET or (x.is_cuda and _compat.AVAILABLE)):
+    if not (x.is_cuda and _compat.AVAILABLE):
         return False
     return bool(
         logits_processor.scale == 1.0

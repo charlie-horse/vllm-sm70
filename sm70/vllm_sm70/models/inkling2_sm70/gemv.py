@@ -12,7 +12,7 @@
 The dense route needs fp16 operands with unit stride along K. Switches
 VLLM_SM70_INKLING_SMALL_M_GEMV=0 and VLLM_SM70_INKLING_NVFP4_GEMV=0 are read on
 every eager call; a replayed graph keeps its route. Tensors off the GPU take
-cuBLAS and TurboMind, except in Triton's interpreter.
+cuBLAS and TurboMind.
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ HEAD_MAX_ROWS = 4
 
 
 def _on_device(x: torch.Tensor) -> bool:
-    return _compat.INTERPRET or (x.is_cuda and _compat.AVAILABLE)
+    return x.is_cuda and _compat.AVAILABLE
 
 
 def on_small_m(

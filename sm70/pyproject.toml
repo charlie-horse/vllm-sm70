@@ -25,8 +25,8 @@ testpaths = ["tests"]
 norecursedirs = [".*", "build", "dist", "*.egg", "venv", "reference"]
 markers = [
   "gpu: needs an SM70 GPU (deselect with -m 'not gpu')",
+  "exclusive: a gpu test file that must run alone, with every GPU (scripts/gpu-pytest.py)",
   "slow: long-running benchmark (deselect with -m 'not slow')",
-  "integration: runs kernels or several parts together, too slow for the unit run (deselect with -m 'not integration')",
 ]
 
 [tool.ruff]

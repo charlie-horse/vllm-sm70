@@ -58,6 +58,8 @@ set(VLLM_SM70_TM_SRCS
   "${_VLLM_SM70_TM_ROOT}/ops/nvfp4_tm_gemv_sm70.cu"
   # GGUF Q4_K/Q6_K routed-expert MoE M<=8 decode (lossless planes).
   "${_VLLM_SM70_TM_ROOT}/ops/gguf_tmq_moe_sm70.cu"
+  # GGUF Q4_K/Q6_K dense M<=8 projection (lossless planes).
+  "${_VLLM_SM70_TM_ROOT}/ops/gguf_tmq_dense_sm70.cu"
   # AWQ/int4 dense; an empty TU unless VLLM_SM70_TM_AWQ is on.
   "${_VLLM_SM70_TM_ROOT}/ops/tm_awq_sm70.cu")
 

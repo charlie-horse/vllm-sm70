@@ -1,0 +1,27 @@
+lmcache: a sliding window covers whole KV blocks
+
+What: _resolve_per_layer_sw_sizes rounds each sliding window up to a whole
+  number of the layer's KV blocks.
+Why: the server refuses a sliding window under one chunk that is not a
+  whole number of blocks. A Qwen4 DFlash2 draft (2048-token window) next to
+  2240-token blocks then stops vLLM at startup. A window rounded up to whole
+  blocks stores a few more tokens and restores the same ones it needs.
+Upstream-files: lmcache/integration/vllm/kv_cache_groups.py (LMCache sdist)
+Kill-switch: none (build-time)
+Tests: build-time apply + ast.parse; GPU: Qwen4 + DFlash2 start with LMCache
+Upstream-status: candidate
+
+--- a/lmcache/integration/vllm/kv_cache_groups.py
++++ b/lmcache/integration/vllm/kv_cache_groups.py
+@@ -365,7 +365,10 @@
+         for name, layer_spec in group_layer_specs(group).items():
+             sliding_window = group_sliding_window(group, layer_spec)
+             if sliding_window is not None:
+-                per_layer_sw_size[layer_to_idx[name]] = sliding_window
++                # Whole blocks: a window that ends inside a block needs that
++                # block (the server refuses a window of part of a block).
++                block = getattr(layer_spec, "block_size", 0) or 1
++                per_layer_sw_size[layer_to_idx[name]] = -(-sliding_window // block) * block
+             elif _is_cachable_mamba(group, layer_spec):
+                 per_layer_sw_size[layer_to_idx[name]] = layer_spec.block_size
+     return per_layer_sw_size

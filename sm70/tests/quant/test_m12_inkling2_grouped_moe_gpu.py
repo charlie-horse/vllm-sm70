@@ -10,6 +10,9 @@ debug "error"; on the tiny checkpoint's MXFP8 layer; for MXFP8 layers held
 names the checkpoint directory. The SwiGLU kernel is within 1 fp16 ulp of
 the torch form, bounded by 800, and allocates nothing. ``test_time_per_visit``
 prints per-visit times (INKLING2_SM70_TIMING_OUT also writes them as JSON).
+Small seeded experts check the kernels against the torch paths (fp32 within
+1e-5, fp16 within 2e-3), the slot GEMV kernel, and that the kernel route
+has no host sync and launches the same ops for two routings.
 
     python -m pytest -q -s -p no:cacheprovider \
         sm70/tests/quant/test_m12_inkling2_grouped_moe_gpu.py -m gpu
@@ -21,6 +24,7 @@ import json
 import os
 import pathlib
 import re
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -32,6 +36,9 @@ pytest.importorskip("vllm")
 from vllm_sm70.models.inkling2_sm70 import expert_weights as ew
 from vllm_sm70.models.inkling2_sm70 import moe, quant_config, sm70_configs
 from vllm_sm70.models.inkling2_sm70.ops import activation, grouped_gemm, torch_ref
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "models"))
+from inkling2_sync_guard import no_host_sync
 
 TINY = pathlib.Path(__file__).resolve().parents[1] / "models/fixtures/inkling2_tiny"
 CHECKPOINT_ENV = "INKLING2_SM70_CHECKPOINT"
@@ -481,3 +488,132 @@ def test_held_layer_time_per_visit(mx_pair, record_property):
         rows.append(row)
         print(row)
     record_property("mxfp8_time_per_visit", rows)
+
+
+# --------------------------------------------------------------------------
+# Small seeded experts: the kernels against the torch paths
+# --------------------------------------------------------------------------
+SMALL_EXPERTS, SMALL_HIDDEN, SMALL_INTERMEDIATE, SMALL_TOP_K = 8, 64, 32, 2
+SMALL_DTYPES = [
+    pytest.param(torch.float32, 1e-5, id="fp32"),
+    pytest.param(torch.float16, 2e-3, id="fp16"),
+]
+
+
+def small_experts(dtype, seed=0):
+    config = SimpleNamespace(
+        n_routed_experts=SMALL_EXPERTS,
+        hidden_size=SMALL_HIDDEN,
+        intermediate_size=SMALL_INTERMEDIATE,
+        num_experts_per_tok=SMALL_TOP_K,
+        route_scale=2.0,
+        mlp_gate_softcap=GATE_CAP,
+        mlp_up_softcap=UP_CAP,
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_SM70_INKLING_NVFP4_TM", "0")
+        module = moe.Inkling2Sm70Experts(config, dtype=dtype)
+    g = torch.Generator().manual_seed(seed)
+    module.w13.copy_(torch.randn(module.w13.shape, generator=g) * 0.3)
+    module.w2.copy_(torch.randn(module.w2.shape, generator=g) * 0.3)
+    module.gate.weight.data.copy_(torch.randn(SMALL_EXPERTS, SMALL_HIDDEN, generator=g))
+    return module.cuda()
+
+
+def small_batch(module, m, seed, *, skew=False, pad=()):
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randn(m, SMALL_HIDDEN, generator=g).to(module.dtype).cuda()
+    is_padding = torch.zeros(m, dtype=torch.bool, device="cuda")
+    is_padding[list(pad)] = True
+    _, weights, indices = module.route(x, is_padding)
+    if skew:  # every token on experts 0 and 1: past the capacity
+        indices = torch.stack([torch.ones(m), torch.zeros(m)], 1).long().cuda()
+        indices[list(pad)] = SMALL_EXPERTS
+    return x, indices, weights
+
+
+def small_grouped(module, x, indices, weights, kernels):
+    out = torch.full_like(x, float("nan"))
+    grouped_gemm.grouped_expert_sum(
+        x, indices, weights, module.w13, module.w2, GATE_CAP, UP_CAP, out,
+        kernels=kernels,
+    )  # fmt: skip
+    return out
+
+
+def test_softcap_kernel_odd_shape_within_one_ulp():
+    g = torch.Generator().manual_seed(7)
+    gate_up = (torch.randn(33, 2 * 48, generator=g) * 6).half().cuda()
+    out = torch.full((33, 48), float("nan"), dtype=torch.float16, device="cuda")
+    pointer = out.data_ptr()
+    got = activation.softcapped_swiglu_out(gate_up, out, GATE_CAP, UP_CAP)
+    assert got is out and out.data_ptr() == pointer
+    gate, up = gate_up.chunk(2, dim=-1)
+    want = torch_ref.softcapped_swiglu(gate, up, GATE_CAP, UP_CAP)
+    assert bool(torch.isfinite(out).all())
+    assert float(_ulps(out, want).max()) <= 1.0
+    assert float(out.float().abs().max()) <= min(800.0, GATE_CAP * UP_CAP)
+
+
+@pytest.mark.parametrize("row_div", [1, SMALL_TOP_K])
+def test_slot_gemv_kernel_matches_torch_form(row_div):
+    g = torch.Generator().manual_seed(row_div)
+    weight = torch.randn(SMALL_EXPERTS, 40, 150, generator=g).cuda()
+    slot_experts = torch.tensor([3, -1, 0, 7, 7, -1], dtype=torch.int32).cuda()
+    inputs = torch.randn(6 // row_div, 150, generator=g).cuda()
+    got = grouped_gemm._slot_gemv(inputs, weight, slot_experts, row_div, kernels=True)
+    want = grouped_gemm._slot_gemv(inputs, weight, slot_experts, row_div, kernels=False)
+    assert (got - want).abs().max() <= 1e-4
+    assert bool((got[[1, 5]] == 0).all())
+
+
+@pytest.mark.parametrize("dtype, tol", SMALL_DTYPES)
+@pytest.mark.parametrize(
+    "m, skew",
+    [(1, False), (2, False), (8, False), (40, False), (64, False), (40, True)],
+)
+def test_small_route_kernels_match_torch_paths(dtype, tol, m, skew):
+    module = small_experts(dtype)
+    args = small_batch(module, m, seed=m, skew=skew, pad=[m - 1] if m > 1 else ())
+    got = small_grouped(module, *args, kernels=True)
+    assert max_abs_rel(got, small_grouped(module, *args, kernels=False)) <= tol
+    assert max_abs_rel(got, oracle(module, *args)) <= tol
+    if m > 1:
+        assert bool((got[m - 1] == 0).all())
+
+
+@pytest.mark.parametrize("m", [1, 40])
+def test_small_module_forward_takes_the_kernels(monkeypatch, m):
+    module = small_experts(torch.float16)
+    x = small_batch(module, m, seed=9)[0]
+    is_padding = torch.zeros(m, dtype=torch.bool, device="cuda")
+    assert moe.on_grouped(x)
+    out, ref = torch.full_like(x, float("nan")), torch.full_like(x, float("nan"))
+    module(x, torch.empty_like(x), is_padding, True)  # compile outside the guard
+    with no_host_sync():
+        module(x, out, is_padding, True)
+    monkeypatch.setenv(SWITCH, "0")
+    assert not moe.on_grouped(x)
+    module(x, ref, is_padding, True)
+    assert max_abs_rel(out, ref) <= 2e-3
+
+
+def _small_traced(module, m, seed):
+    x, indices, weights = small_batch(module, m, seed=seed, pad=[0])
+    trace: list = []
+    out = torch.full_like(x, float("nan"))
+    with no_host_sync(trace):
+        grouped_gemm.grouped_expert_sum(
+            x, indices, weights, module.w13, module.w2, GATE_CAP, UP_CAP, out,
+            kernels=True,
+        )  # fmt: skip
+    return trace, out
+
+
+@pytest.mark.parametrize("m", [2, 40])
+def test_small_kernels_have_no_host_sync(m):
+    module = small_experts(torch.float16)
+    small_grouped(module, *small_batch(module, m, seed=5), kernels=True)  # compile
+    first, _ = _small_traced(module, m, 5)
+    second, out = _small_traced(module, m, 6)
+    assert first == second and bool(torch.isfinite(out).all())

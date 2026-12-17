@@ -25,7 +25,7 @@ import sys
 
 import pytest
 
-pytestmark = pytest.mark.gpu
+pytestmark = [pytest.mark.gpu, pytest.mark.exclusive]
 
 HERE = pathlib.Path(__file__).resolve().parent
 STUB = HERE / "inkling2_stub.py"
@@ -105,7 +105,20 @@ def test_chunked_prefill_concurrency_and_prefix_hits(sm70_pair, tmp_path, batche
         assert conv_bytes <= CONV_LIMIT
 
 
+# The preempt pool keeps the prefill reservation of the windowed groups as
+# slack, so the decode length that fills it grows with the batch size: 64
+# tokens per batch gives about 1,500 decode steps, 512 about 7,500.
+PREEMPT_BATCHED = 64
+
+
 def test_preempted_requests_recompute_their_caches(sm70_pair, tmp_path):
-    result = _run(tmp_path, mode="preempt", batched_tokens=512)
+    result = _run(tmp_path, mode="preempt", batched_tokens=PREEMPT_BATCHED)
     assert result["preemptions"] > 0
     assert all(row["ok"] for row in result["cases"]), result["cases"]
+
+
+def test_a_read_through_another_requests_blocks_changes_the_output(sm70_pair, tmp_path):
+    result = _run(tmp_path, mode="main", batched_tokens=512, fault=True)
+    cases = {row["case"]: row for row in result["cases"]}
+    assert not cases["concurrent_short"]["ok"]
+    assert not cases["concurrent_long"]["ok"]

@@ -2,8 +2,8 @@
 
 These checks show that a build of this repo runs correctly and fast enough
 on Volta GPUs (V100, `sm_70`).
-- **Unit and integration tests** (pytest) check code paths and single
-  kernels; see [Test tiers](#test-tiers).
+- **Unit and GPU tests** (pytest) check code paths and single kernels;
+  see [Test tiers](#test-tiers).
 - **Numeric gates** check that the model's numbers stay within a known
   tolerance of a reference.
 - **Server checks** start a real vLLM server and test its speed and answers.
@@ -20,22 +20,23 @@ the tests into tiers. Pick a tier with `-m`.
 | tier | marker | what it is | where it runs |
 |---|---|---|---|
 | unit | none of the below | one function or code path on the CPU, in seconds | CI, every PR |
-| integration | `integration` | kernels or several parts together, e.g. a Triton kernel run in Triton's CPU interpreter; minutes per test | CI in its own job when it needs no GPU |
-| GPU | `gpu` | needs a Volta GPU | never in CI; on a Volta host, see [GPU pytest](#gpu-pytest) |
+| GPU | `gpu` | runs a kernel or the model on a Volta GPU | never in CI; on a Volta host, see [GPU pytest](#gpu-pytest) |
 | benchmark | `slow` | timing runs | by hand |
 
 Rules:
-- A test that takes more than a few seconds on the CPU, or that starts a
-  child pytest, is marked `integration`.
-- A test that needs a GPU is marked `gpu`, whatever its tier. CI never runs
-  it, because CI has no Volta GPU.
+- A test that runs a GPU kernel is marked `gpu` and lives in a `*_gpu.py`
+  file. This holds for Triton kernels too: never run them in Triton's CPU
+  interpreter (`TRITON_INTERPRET=1`). CI never runs `gpu` tests, because CI
+  has no Volta GPU.
+- CPU-only checks of the same code (sources, switches, torch routes,
+  compiling a kernel to PTX) stay unit tests in the matching `*_cpu.py`
+  file.
 
-Run a tier on the CPU from the repo root (CI does the same, with
+Run the unit tier on the CPU from the repo root (CI does the same, with
 `-n auto --dist loadfile` from pytest-xdist):
 
 ```sh
-python -m pytest -q sm70/tests tests -m "not integration and not gpu"   # unit
-python -m pytest -q sm70/tests -m "integration and not gpu"             # CPU integration
+python -m pytest -q sm70/tests tests -m "not gpu"
 ```
 
 ## Build
@@ -138,11 +139,10 @@ All of these must pass:
    | 2 EOS | short reply, streamed and not | finish `stop`, one end-of-sequence token, last |
    | 3 images | one image, two images, one image streamed | each image described correctly |
 
-4. **GPU pytest** for the Inkling 2 files, one process per file; every file
-   passes:
+4. **GPU pytest** for the Inkling 2 files ([GPU pytest](#gpu-pytest));
+   every file passes:
    ```sh
-   git ls-files 'sm70/tests/*inkling2*_gpu.py' > gpu-files
-   while read -r f; do $GT/bin/pytest -q -p no:cacheprovider -m gpu "$f" || echo "FAIL $f"; done < gpu-files 2>&1 | tee pytest-inkling2.log
+   $GT/bin/gpu-pytest --log-dir pytest-inkling2 $(git ls-files 'sm70/tests/*inkling2*_gpu.py') 2>&1 | tee pytest-inkling2.log
    ```
 
 Not in the gate (run them separately; they don't block `latest`): the
@@ -151,12 +151,36 @@ benchmarks and speed floors, long generations, and the kill-switch sweep.
 
 ## GPU pytest
 
-Run one pytest process per test file, never one process for the whole tree.
+`$GT/bin/gpu-pytest` (`scripts/gpu-pytest.py`) runs the `gpu` tier from
+the repo root:
 
 ```sh
-$GT/bin/pytest --collect-only -q -m gpu sm70/tests | grep '::' | cut -d: -f1 | sort -u > gpu-files
-while read -r f; do $GT/bin/pytest -q -p no:cacheprovider -m gpu "$f" || echo "FAIL $f"; done < gpu-files 2>&1 | tee pytest-gpu.log
+$GT/bin/gpu-pytest --log-dir pytest-gpu 2>&1 | tee pytest-gpu.log
 ```
+
+- It runs one pytest process per test file, never one process for the
+  whole tree, and several files at once: each file sees one GPU
+  (`CUDA_VISIBLE_DEVICES`). `--per-gpu N` runs N files at once on each GPU
+  (default 2).
+- A file marked `exclusive` runs alone, with every GPU visible. Mark a file
+  `exclusive` when it needs two GPUs or asserts that one kernel is faster
+  than another.
+- A file that runs longer than `--timeout` seconds (default 900) is killed
+  with all its child processes and counts as failed.
+- Each file's output goes to its own log in `--log-dir`. The run ends with
+  `N/M files passed` and one `FAIL <file>` line per failed file, and exits
+  non-zero if any file failed.
+- `timings.json` in the log dir keeps each passed file's time. The next run
+  with the same log dir starts the slowest files first.
+- The runner imports `torch`, `vllm` and `vllm_sm70` once in a helper
+  process, then forks a fresh process per file from it, so files skip the
+  import time. The helper refuses to start if an import touches the GPU.
+  `--preload ''` turns this off; `--preload MODULES` picks other modules.
+- Pass test paths to run fewer files, and `--pytest-arg ARG` (repeatable) to
+  hand an argument to every pytest process.
+- Triton keeps compiled kernels in `~/.triton/cache` (or
+  `TRITON_CACHE_DIR`). The runner sets `TRITON_CACHE_AUTOTUNING=1` unless
+  it is set, so autotune results are kept there too.
 
 The model tests need the environment of the [M5 gates](#m5-gates); export
 it first, or they skip. Without GPUs, `--collect-only` still works.

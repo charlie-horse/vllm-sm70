@@ -5,4 +5,8 @@
 # vLLM-only)
 # `checks.<system>.lmcache-patches-apply` checks they apply to the pinned sdist.
 [
+  # Round each sliding window up to whole KV blocks, so a window smaller
+  # than one block (Qwen4's DFlash2 draft) passes the server's check
+  # (details in the patch header).
+  ./0001-sliding-window-whole-blocks.patch
 ]
