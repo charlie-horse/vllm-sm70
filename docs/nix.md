@@ -75,6 +75,12 @@ checks in one step. It replaces MTP; only one draft runs at a time.
   model uses `--kv-cache-dtype nvfp4`.
 - The draft reads the attention input of the layer after each one its
   config lists (`sm70/vllm_sm70/models/qwen4_sm70/dflash.py`).
+- The draft changes the KV block size. With LMCache, set
+  `lmcacheChunkSize` to a multiple of the new block size, read from the
+  vLLM startup log (`kv lcm block sizes`).
+- Fewer draft tokens when several requests run at once:
+  `"num_speculative_tokens_per_batch_size":[[1,1,7],[2,8,3]]` (from-to
+  batch size, tokens).
 - Refuse it without changing `args`: set `VLLM_SM70_QWEN4_DFLASH=0`.
 
 ## Qwen4 NVFP4 KV cache
