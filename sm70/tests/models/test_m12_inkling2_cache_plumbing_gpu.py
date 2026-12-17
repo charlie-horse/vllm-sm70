@@ -25,7 +25,7 @@ import sys
 
 import pytest
 
-pytestmark = pytest.mark.gpu
+pytestmark = [pytest.mark.gpu, pytest.mark.exclusive]
 
 HERE = pathlib.Path(__file__).resolve().parent
 STUB = HERE / "inkling2_stub.py"

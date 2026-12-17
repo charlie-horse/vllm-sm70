@@ -25,7 +25,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = pytest.mark.gpu
+pytestmark = [pytest.mark.gpu, pytest.mark.exclusive]
 
 ROWS = (1, 2, 3, 7, 16, 64, 127, 128)
 SHARD = 75072  # Flint TP2 vocab shard

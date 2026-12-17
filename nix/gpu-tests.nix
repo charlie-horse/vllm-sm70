@@ -1,4 +1,5 @@
-# `.#gpu-tests`: the `vllm` wrapper's python plus pytest, for `-m gpu` runs.
+# `.#gpu-tests`: the `vllm` wrapper's python plus pytest, for `-m gpu` runs,
+# and `gpu-pytest` (scripts/gpu-pytest.py) on that python.
 # Only pytest, pluggy and iniconfig come from the pinned nixpkgs python313
 # (the same python as the vllm env, `vllm.python`) and go on PYTHONPATH behind
 # the vllm wrapper's own entries. Everything else pytest needs (packaging,
@@ -31,4 +32,6 @@ pkgs.runCommand "vllm-sm70-gpu-tests"
     makeWrapper ${vllm}/bin/python $out/bin/python --prefix PYTHONPATH : ${pypath}
     makeWrapper ${vllm}/bin/python $out/bin/pytest \
       --add-flags "-m pytest -p no:cacheprovider" --prefix PYTHONPATH : ${pypath}
+    makeWrapper ${vllm}/bin/python $out/bin/gpu-pytest \
+      --add-flags "${../scripts/gpu-pytest.py} --python $out/bin/python"
   ''

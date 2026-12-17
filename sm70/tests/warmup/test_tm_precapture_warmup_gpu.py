@@ -19,7 +19,7 @@ import sys
 
 import pytest
 
-pytestmark = pytest.mark.gpu
+pytestmark = [pytest.mark.gpu, pytest.mark.exclusive]
 
 PROBE = pathlib.Path(__file__).with_name("_warmup_gpu_probe.py")
 TRACE = re.compile(r"\[TM_GEMM_TRACE\] desc=(\S+) policy=(\S+)")
