@@ -29,7 +29,7 @@ torch = pytest.importorskip("torch")
 
 import _qwen4_qsa as cases
 
-pytestmark = pytest.mark.gpu
+pytestmark = [pytest.mark.gpu, pytest.mark.exclusive]
 
 TOPK, R = 2048, 4
 # 16384-token rows over 1088-token pages: 16 pages of 272 blocks.

@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 import pytest
 
-pytestmark = pytest.mark.gpu
+pytestmark = [pytest.mark.gpu, pytest.mark.exclusive]
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
