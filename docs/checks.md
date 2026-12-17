@@ -161,7 +161,7 @@ $GT/bin/gpu-pytest --log-dir pytest-gpu 2>&1 | tee pytest-gpu.log
 - It runs one pytest process per test file, never one process for the
   whole tree, and several files at once: each file sees one GPU
   (`CUDA_VISIBLE_DEVICES`). `--per-gpu N` runs N files at once on each GPU
-  (default 1).
+  (default 2).
 - A file marked `exclusive` runs alone, with every GPU visible. Mark a file
   `exclusive` when it needs two GPUs or asserts that one kernel is faster
   than another.
@@ -172,9 +172,10 @@ $GT/bin/gpu-pytest --log-dir pytest-gpu 2>&1 | tee pytest-gpu.log
   non-zero if any file failed.
 - `timings.json` in the log dir keeps each passed file's time. The next run
   with the same log dir starts the slowest files first.
-- `--preload torch,vllm,vllm_sm70` imports those modules once in a helper
+- The runner imports `torch`, `vllm` and `vllm_sm70` once in a helper
   process, then forks a fresh process per file from it, so files skip the
   import time. The helper refuses to start if an import touches the GPU.
+  `--preload ''` turns this off; `--preload MODULES` picks other modules.
 - Pass test paths to run fewer files, and `--pytest-arg ARG` (repeatable) to
   hand an argument to every pytest process.
 - Triton keeps compiled kernels in `~/.triton/cache` (or

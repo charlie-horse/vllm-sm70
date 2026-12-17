@@ -252,12 +252,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--python", default=sys.executable, help="python that runs pytest")
     p.add_argument("--log-dir", default="gpu-pytest-logs")
     p.add_argument("--gpus", help="comma list (default: CUDA_VISIBLE_DEVICES or all)")
-    p.add_argument("--per-gpu", type=int, default=1, help="files at once per GPU")
+    p.add_argument("--per-gpu", type=int, default=2, help="files at once per GPU")
     p.add_argument("--timeout", type=float, default=900, help="seconds per file")
     p.add_argument("--pytest-arg", action="append", default=[], help="extra pytest arg")
     p.add_argument(
-        "--preload", metavar="MODULES",
-        help="comma list (e.g. torch,vllm): import once, fork a process per file",
+        "--preload", metavar="MODULES", default="torch,vllm,vllm_sm70",
+        help="comma list to import once, then fork a process per file ('' = off)",
     )  # fmt: skip
     p.add_argument("--zygote", help=argparse.SUPPRESS)
     a = p.parse_args(argv)
