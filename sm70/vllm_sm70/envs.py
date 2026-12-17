@@ -245,6 +245,13 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         "VLLM_SM70_FLASH_V100_SMALLQ_METADATA": kill_switch(
             "VLLM_SM70_FLASH_V100_SMALLQ_METADATA"
         ),
+        # "0": every Flash-V100 metadata builder builds its own metadata each
+        # step, instead of later groups of a step reusing the first group's
+        # and swapping in their block table (attention/flash_v100/metadata.py).
+        # Read on each build.
+        "VLLM_SM70_FLASH_V100_GROUP_REUSE": kill_switch(
+            "VLLM_SM70_FLASH_V100_GROUP_REUSE"
+        ),
     },
     # FlashQLA GDN kernels and the FLA launch schedule.
     "gdn": {
@@ -257,6 +264,10 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # "0": the FLA recurrent kernels keep upstream's BV block size on
         # sm_70 (read by the patched fused_recurrent.py).
         "VLLM_SM70_FLA_RECURRENT_SCHED": kill_switch("VLLM_SM70_FLA_RECURRENT_SCHED"),
+        # "0": GDN metadata of later cache groups is made by upstream's
+        # update_block_table instead of the lean SM70 one (gdn/backend.py).
+        # Read on each update.
+        "VLLM_SM70_GDN_LEAN_BLOCK_TABLE": kill_switch("VLLM_SM70_GDN_LEAN_BLOCK_TABLE"),
     },
     "fused_moe": {
         # "0": the Flint decode router takes upstream's gate GEMM and
