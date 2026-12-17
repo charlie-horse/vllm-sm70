@@ -6,7 +6,11 @@ references of reference.py and kv_nvfp4.py:
   indexer keys of 128, blocks of 4, pages of 16), fp16 and NVFP4 raw keys:
   same queries, same K/V codes (but for rare division ties), same pooled
   keys; and captured in a CUDA graph;
-- sparse attention and the SDPA page gather on the packed cache.
+- sparse attention and the SDPA page gather on the packed cache;
+- small cases (2 KV heads of 32, indexer keys of 16, pages of 8):
+  qsa_prepare_nvfp4 with fp16 and NVFP4 raw keys gives the same K/V bytes,
+  and leaves page 0 alone; sparse attention, the page gather, and scores
+  on a pooled cache split in 4 equal the flat one.
 
     pytest -m gpu sm70/tests/ops/test_qwen4_kv_nvfp4_gpu.py
 """
@@ -166,3 +170,117 @@ def test_gather_matches_reference(mods):
     k_r, v_r = ref.qsa_kv_gather_nvfp4_ref(cache, pages, L)
     k_t, v_t = kvt.qsa_kv_gather_nvfp4(cache, pages, L)
     assert torch.equal(k_t, k_r) and torch.equal(v_t, v_r)
+
+
+# --- small cases ---------------------------------------------------------------
+
+S_PAGE, S_RATIO, S_HKV, S_D, S_HI, S_DI = 8, 4, 2, 32, 2, 16
+
+
+def _small_prepare_case(seed):
+    """Request 0: prefill of positions 0-9; request 1: decode at position 7
+    (completes its second block); then one padding row."""
+    g = torch.Generator().manual_seed(seed)
+    table = torch.tensor([[3, 5, 0, 0], [6, 2, 0, 0]], dtype=torch.int32)
+    pos = torch.tensor(list(range(10)) + [7, 0])
+    req = torch.tensor([0] * 10 + [1, 1])
+
+    def slot(r, p):
+        return int(table[r, p // S_PAGE]) * S_PAGE + p % S_PAGE
+
+    slots = torch.tensor([slot(0, p) for p in range(10)] + [slot(1, 7), -1])
+    n = len(pos)
+    c = {
+        "projected_qk": torch.randn(n, (S_HI + 1) * S_DI, generator=g).half(),
+        "k": torch.randn(n, S_HKV, S_D, generator=g).half(),
+        "v": torch.randn(n, S_HKV, S_D, generator=g).half(),
+        "slots": slots, "positions": pos, "token_to_req": req, "block_table": table,
+        "q_norm_w": torch.randn(S_DI, generator=g) * 0.1,
+        "k_norm_w": torch.randn(S_DI, generator=g) * 0.1,
+        "cos_sin_cache": torch.randn(64, S_DI, generator=g),
+        # Raw indexer keys of earlier steps, in every row.
+        "old_raw": torch.randn(10, S_PAGE, S_DI, generator=g).half(),
+    }  # fmt: skip
+    return {k: v.cuda() for k, v in c.items()}
+
+
+def _small_initial_cache(c, layout):
+    cache = torch.full((10, S_PAGE, layout.row_bytes), 0xFF, dtype=torch.uint8, device="cuda")
+    pg, row = torch.meshgrid(
+        torch.arange(10, device="cuda"), torch.arange(S_PAGE, device="cuda"), indexing="ij"
+    )
+    layout.write_raw(cache, pg.flatten(), row.flatten(), c["old_raw"].flatten(0, 1))
+    return cache
+
+
+def _small_run(fn, c, layout):
+    cache = _small_initial_cache(c, layout)
+    q = fn(
+        c["projected_qk"], c["k"], c["v"], c["slots"], c["positions"], c["token_to_req"],
+        c["block_table"], cache, c["q_norm_w"], c["k_norm_w"], c["cos_sin_cache"],
+        1e-6, S_DI, True, S_RATIO, layout,
+    )  # fmt: skip
+    return q, cache
+
+
+def _small_packed_case(mods, batch):
+    """A _qwen4_qsa case plus its packed cache (pages no request owns stay
+    0xFF bytes) and a selection."""
+    ref, fp4 = mods("reference"), mods("kv_nvfp4")
+    c = cases.make_case(cases.SMALL_BATCHES[batch], dtype=torch.float16, device="cuda")
+    d = c.dims
+    L = fp4.PackedKV(d.Hkv, d.D, d.Di, d.R)
+    pages, page = c.k_cache.shape[:2]
+    cache = torch.full((pages, page, L.row_bytes), 0xFF, dtype=torch.uint8, device="cuda")
+    owned = ~c.k_cache.isnan().flatten(2).any(-1)
+    pg, row = owned.nonzero(as_tuple=True)
+    L.write_kv(cache, pg, row, c.k_cache[pg, row], c.v_cache[pg, row])
+    scores = ref.qsa_index_scores_ref(c.iq, c.pooled, c.table, c.token_to_req, c.visible, c.width)
+    packed = ref.qsa_select_ref(scores, c.visible, c.positions, d.token_topk, d.R)
+    return c, L, cache, packed
+
+
+@pytest.mark.parametrize("index_fp4", [False, True])
+def test_small_prepare_matches_reference(mods, index_fp4):
+    ref, tri, fp4 = mods("reference"), mods("qsa_prepare_triton"), mods("kv_nvfp4")
+    c = _small_prepare_case(seed=3)
+    L = fp4.PackedKV(S_HKV, S_D, S_DI, S_RATIO, index_fp4=index_fp4)
+    q_ref, cache_ref = _small_run(ref.qsa_prepare_nvfp4_ref, c, L)
+    q_tri, cache_tri = _small_run(tri.qsa_prepare_nvfp4, c, L)
+    torch.testing.assert_close(q_tri.float(), q_ref.float(), rtol=0, atol=2e-3)
+    # The reference parks padding and non-completing writes in page 0.
+    assert torch.equal(cache_tri[0], _small_initial_cache(c, L)[0])
+    k_t, v_t = L.read_kv(cache_tri[1:])
+    k_r, v_r = L.read_kv(cache_ref[1:])
+    assert torch.equal(k_t, k_r) and torch.equal(v_t, v_r)
+    assert torch.equal(cache_tri[1:, :, : L.pool_off], cache_ref[1:, :, : L.pool_off])
+    p_t, p_r = L.pooled_view(cache_tri)[1:].float(), L.pooled_view(cache_ref)[1:].float()
+    torch.testing.assert_close(p_t, p_r, rtol=0, atol=2e-3, equal_nan=True)
+
+
+@pytest.mark.parametrize("batch", ["prefill-over-budget", "mixed", "decode"])
+def test_small_attention_matches_reference(mods, batch):
+    ref, tri = mods("reference"), mods("qsa_triton")
+    c, L, cache, packed = _small_packed_case(mods, batch)
+    args = (c.q, cache, packed, c.table, c.token_to_req, c.gate, c.scale, L)
+    want = ref.qsa_sparse_attention_nvfp4_ref(*args)
+    got = tri.qsa_sparse_attention_nvfp4(*args)
+    torch.testing.assert_close(got.float(), want.float(), rtol=0, atol=2e-3)
+
+
+def test_small_gather_matches_reference(mods):
+    ref, kvt = mods("reference"), mods("kv_nvfp4_triton")
+    c, L, cache, _ = _small_packed_case(mods, "mixed")
+    pages = c.table[0, :3]
+    k_r, v_r = ref.qsa_kv_gather_nvfp4_ref(cache, pages, L)
+    k_t, v_t = kvt.qsa_kv_gather_nvfp4(cache, pages, L)
+    assert torch.equal(k_t, k_r) and torch.equal(v_t, v_r)
+
+
+def test_scores_on_split_pooled_cache(mods):
+    tri = mods("qsa_triton")
+    c = cases.make_case(cases.SMALL_BATCHES["mixed"], dtype=torch.float16, device="cuda")
+    args = (c.table, c.token_to_req, c.visible, c.width)
+    flat = tri.qsa_index_scores(c.iq, c.pooled, *args)
+    split = tri.qsa_index_scores(c.iq, c.pooled.unflatten(-1, (4, -1)), *args)
+    torch.testing.assert_close(split, flat, rtol=0, atol=1e-5)

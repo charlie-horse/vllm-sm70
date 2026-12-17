@@ -72,8 +72,9 @@ ALLOW = {
     "lmdeploy/src/turbomind/kernels/gemm/kernel_impl.h":
         "verbatim: QuantType::kBitPlane in the generic quant-type deduction",
     "ops/tm_config.h": "knob table keeps the two MXFP4 knobs gemm.cu reads",
-    "ops/gguf_dmv13_core.cuh": "GGUF Q4_K/Q6_K MoE decode core",
+    "ops/gguf_dmv13_core.cuh": "GGUF Q4_K/Q6_K small-batch decode core",
     "ops/gguf_tmq_moe_sm70.cu": "GGUF Q4_K/Q6_K MoE decode ops",
+    "ops/gguf_tmq_dense_sm70.cu": "GGUF Q4_K/Q6_K dense decode op",
 }
 MUST_BE_CLEAN = {
     "lmdeploy/src/turbomind/kernels/gemm/kernel/sm70_884_4.cu",

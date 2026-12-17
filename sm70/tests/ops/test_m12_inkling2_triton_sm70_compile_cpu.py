@@ -8,8 +8,7 @@ expert intermediate 576 per rank, 128 experts, top-8, decode batches of 1
 to 8 tokens, message-gate rank 64, d_rel 16, rel extent 1024; draft: 8-query
 blocks, 4 feature taps, Markov rank 256), with the constexprs and launch
 options of its launcher. The PTX holds no tanh.approx, mma or bf16. This
-catches what the interpreter tests cannot: Triton's constexpr and static
-control-flow rules. Skipped without Triton's CUDA backend or ptxas.
+checks Triton's constexpr and static control-flow rules without a GPU. Skipped without Triton's CUDA backend or ptxas.
 """
 
 from __future__ import annotations

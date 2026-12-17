@@ -6,8 +6,13 @@ What: the subclass is installed over upstream QwenGatedDeltaNetAttention via
   builds; non-spec decode runs upstream's conv1d update then the FlashQLA
   flashqla_decode, falling back to upstream's packed Triton decode with the
   exact arguments upstream passes; VLLM_SM70_GDN_DECODE_FLASHQLA=0 (or a
-  build without the op) runs the upstream method untouched; the warmup runs
-  upstream's warmup once and then the FlashQLA decode at 1 and 2 tokens.
+  build without the op) runs the upstream method untouched; a batch of only
+  spec decodes runs upstream's conv1d update with upstream's arguments, then
+  gdn_decode_spec on the same views upstream's Triton kernel gets, writing
+  core_attn_out in place; other batches, a refusal or
+  VLLM_SM70_GDN_SPEC_DECODE_FLASHQLA=0 run upstream's _forward_core; the
+  warmup runs upstream's warmup once, then the FlashQLA decode at 1 and 2
+  tokens and one spec decode.
 Needs vLLM's Python source; no GPU, no built _sm70_C.
 """
 
@@ -23,6 +28,7 @@ up = pytest.importorskip("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_a
 T, H, HV, D, W = 3, 8, 16, 128, 4  # Qwen3.6-35B-A3B at TP2, conv width 4
 QKV = 2 * H * D + HV * D
 SWITCH = "VLLM_SM70_GDN_DECODE_FLASHQLA"
+SPEC_SWITCH = "VLLM_SM70_GDN_SPEC_DECODE_FLASHQLA"
 
 
 @pytest.fixture
@@ -32,6 +38,7 @@ def m11(monkeypatch, gdn_stub):
     from vllm_sm70.gdn import layer
 
     monkeypatch.delenv(SWITCH, raising=False)
+    monkeypatch.delenv(SPEC_SWITCH, raising=False)
     monkeypatch.setattr(layer, "_layer_class", None)
     monkeypatch.setattr(layer, "kernels", gdn_stub)
     monkeypatch.delitem(op_registry_oot, "QwenGatedDeltaNetAttention", raising=False)
@@ -53,6 +60,9 @@ def _bare(cls, slots=5):
     obj.dt_bias = torch.randn(HV, dtype=torch.float16)
     obj.head_k_dim = obj.head_v_dim = D
     obj.num_v_heads, obj.tp_size = HV * 2, 2
+    obj.key_dim, obj.value_dim = 2 * H * D, 2 * HV * D
+    obj.beta_scale = 1.0
+    obj.enable_packed_recurrent_decode = False
     obj.prefix = "model.layers.0.linear_attn"
     obj.kv_cache = (
         torch.zeros(slots, W - 1, QKV, dtype=torch.float16),  # SD layout
@@ -110,13 +120,13 @@ def test_installed_over_upstream_and_idempotent(m11):
     assert type(obj) is cls
 
 
-def test_overrides_only_the_two_methods(m11):
+def test_overrides_only_the_three_methods(m11):
     _, cls = m11
     own = {k for k, v in vars(cls).items() if callable(v) and not k.startswith("__")}
-    assert own == {
+    assert {k for k in own if not k.startswith("_sm70_")} == {
+        "_forward_core",
         "_forward_core_decode_non_spec",
         "_warmup_prefill_kernels",
-        "_sm70_warmup_flashqla_decode",
     }
 
 
@@ -250,6 +260,143 @@ def test_decode_off_is_upstream_method(monkeypatch, m11, gdn_stub, why):
     assert calls["conv"] == calls["qla"] == []
 
 
+# ------------------------------------------------------------ spec decode
+
+SEQS, WIDTH = 2, 2  # 2 MTP sequences of 2 tokens (num_speculative_tokens=1)
+NS = SEQS * WIDTH
+
+
+def _spec_batch(monkeypatch, obj, **md_overrides):
+    """Upstream's pure-spec decode metadata behind a mocked forward context,
+    with the inputs forward_cuda passes (padded to NS + 2 rows)."""
+    qkvz = torch.randn(NS + 2, QKV + HV * D, dtype=torch.float16)
+    ba = torch.randn(NS + 2, 2 * HV, dtype=torch.float16)
+    b, a = ba.chunk(2, dim=-1)
+    core = torch.zeros(NS + 2, HV, D, dtype=torch.float16)
+    i32 = dict(dtype=torch.int32)
+    md = types.SimpleNamespace(
+        spec_sequence_masks=torch.ones(SEQS, dtype=torch.bool),
+        num_prefills=0,
+        num_decodes=0,
+        num_spec_decodes=SEQS,
+        num_actual_tokens=NS,
+        num_decode_tokens=0,
+        has_initial_state=None,
+        spec_query_start_loc=torch.tensor([0, 2, 4], **i32),
+        non_spec_query_start_loc=None,
+        spec_token_indx=torch.arange(NS, **i32),
+        non_spec_token_indx=torch.empty(0, **i32),
+        spec_state_indices_tensor=torch.tensor([[1, 2], [3, 4], [0, 0]], **i32)[:SEQS],
+        non_spec_state_indices_tensor=None,
+        num_accepted_tokens=torch.tensor([1, 2], **i32),
+    )
+    for key, value in md_overrides.items():
+        setattr(md, key, value)
+    ctx = types.SimpleNamespace(attn_metadata={obj.prefix: md})
+    monkeypatch.setattr(up, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(up, "GDNAttentionMetadata", types.SimpleNamespace)
+    return qkvz[:, :QKV], b, a, core, md
+
+
+def _record_spec(monkeypatch, gdn_stub, *, reason=None):
+    calls: dict[str, list] = {"conv": [], "spec": [], "triton": []}
+
+    def conv(x, *args, **kw):
+        calls["conv"].append((x, args, kw))
+        return x
+
+    def triton(**kw):
+        calls["triton"].append(kw)
+        o = torch.zeros(1, kw["v"].shape[1], HV, D, dtype=kw["v"].dtype)
+        return o, kw["initial_state"]
+
+    monkeypatch.setattr(up, "causal_conv1d_update", conv)
+    monkeypatch.setattr(up, "fused_sigmoid_gating_delta_rule_update", triton)
+    monkeypatch.setattr(gdn_stub, "has_op", lambda name: True)
+    monkeypatch.setattr(gdn_stub, "spec_decode_rejection", lambda *a: reason)
+    monkeypatch.setattr(gdn_stub, "gdn_decode_spec", lambda *a: calls["spec"].append(a))
+    return calls
+
+
+def _same(p, q):
+    if torch.is_tensor(p):
+        return torch.is_tensor(q) and p.shape == q.shape and torch.equal(p, q)
+    return p == q
+
+
+def test_spec_batch_takes_flashqla_with_upstreams_arguments(monkeypatch, m11, gdn_stub):
+    _, cls = m11
+    obj = _bare(cls)
+    mixed, b, a, core, _ = _spec_batch(monkeypatch, obj)
+    ours = _record_spec(monkeypatch, gdn_stub)
+    obj._forward_core(mixed, b, a, core)
+    ref = _record_spec(monkeypatch, gdn_stub)
+    up.QwenGatedDeltaNetAttention._forward_core(obj, mixed, b, a, core)
+
+    # The conv1d update: same call as upstream's spec branch.
+    ((x1, a1, k1),), ((x2, a2, k2),) = ours["conv"], ref["conv"]
+    assert x1.data_ptr() == x2.data_ptr() == mixed.data_ptr()
+    assert x1.shape == x2.shape == (NS, QKV)
+    assert all(_same(p, q) for p, q in zip(a1, a2)) and len(a1) == len(a2)
+    assert k1.keys() == k2.keys()
+    assert all(_same(k1[k], k2[k]) for k in k1), k1
+
+    # One FlashQLA launch, on what upstream's Triton kernel gets, in place.
+    assert ours["triton"] == [] and len(ref["triton"]) == 1
+    ((x, qa, qb, A_log, dt_bias, ssm, idx, acc, cu, out, scale, beta, l2),) = ours[
+        "spec"
+    ]
+    tr = ref["triton"][0]
+    assert x is x1
+    assert qa.data_ptr() == a.data_ptr() and torch.equal(qa, tr["a"])
+    assert qb.data_ptr() == b.data_ptr() and torch.equal(qb, tr["b"])
+    assert A_log is tr["A_log"] and dt_bias is tr["dt_bias"]
+    assert ssm is tr["initial_state"] is obj.kv_cache[1]
+    assert torch.equal(idx, tr["ssm_state_indices"])
+    assert torch.equal(acc, tr["num_accepted_tokens"])
+    assert torch.equal(cu, tr["cu_seqlens"])
+    assert out.shape == (NS, HV, D) and out.data_ptr() == core.data_ptr()
+    assert scale == D**-0.5 and beta == tr["beta_scale"] and l2 is True
+    assert tr["use_qk_l2norm_in_kernel"] is True
+
+
+@pytest.mark.parametrize(
+    "why",
+    ["switch", "no_op", "replayssm", "refused", "non_spec", "mixed", "no_md"],
+)
+def test_spec_route_off_runs_upstream(monkeypatch, m11, gdn_stub, why):
+    _, cls = m11
+    obj = _bare(cls)
+    over = {}
+    if why == "non_spec":
+        over = dict(spec_sequence_masks=None)
+    elif why == "mixed":
+        over = dict(num_prefills=1)
+    mixed, b, a, core, _ = _spec_batch(monkeypatch, obj, **over)
+    calls = _record_spec(
+        monkeypatch, gdn_stub, reason="dtype" if why == "refused" else None
+    )
+    if why == "switch":
+        monkeypatch.setenv(SPEC_SWITCH, "0")
+    elif why == "no_op":
+        monkeypatch.setattr(gdn_stub, "has_op", lambda name: name != "gdn_decode_spec")
+    elif why == "replayssm":
+        obj.use_replayssm = True
+    elif why == "no_md":
+        monkeypatch.setattr(
+            up, "get_forward_context", lambda: types.SimpleNamespace(attn_metadata={})
+        )
+    seen = []
+    monkeypatch.setattr(
+        up.QwenGatedDeltaNetAttention,
+        "_forward_core",
+        lambda self, *args: seen.append(args),
+    )
+    obj._forward_core(mixed, b, a, core)
+    assert len(seen) == 1 and seen[0][3] is core
+    assert calls["conv"] == calls["spec"] == []
+
+
 # ----------------------------------------------------------------- warmup
 
 
@@ -268,6 +415,11 @@ def _warmup_setup(monkeypatch, gdn_stub, cls):
     qla = []
     monkeypatch.setattr(
         gdn_stub, "flashqla_decode", lambda *a, **k: qla.append((a, k)) or True
+    )
+    monkeypatch.setattr(gdn_stub, "spec_decode_rejection", lambda *a: None)
+    obj.spec_warmups = []
+    monkeypatch.setattr(
+        gdn_stub, "gdn_decode_spec", lambda *a: obj.spec_warmups.append(a)
     )
     return obj, ups, qla
 
@@ -291,6 +443,11 @@ def test_warmup_runs_upstream_then_flashqla_decode_once(monkeypatch, m11, gdn_st
         assert state.shape == (3, HV, D, D) and state.dtype == torch.float32
         assert out.shape == (a[0].shape[0], HV, D)
         assert k == {"scale": D**-0.5}
+    ((x, sa, sb, _, _, state, idx, acc, cu, out, scale, beta, l2),) = obj.spec_warmups
+    assert x.shape == (2, QKV) and sa.shape == sb.shape == (2, HV)
+    assert state.shape == (3, HV, D, D) and state.dtype == torch.float32
+    assert idx.tolist() == [[1, 2]] and acc.tolist() == [1] and cu.tolist() == [0, 2]
+    assert out.shape == (2, HV, D) and (scale, beta, l2) == (D**-0.5, 1.0, True)
 
 
 def test_warmup_dense_input_warms_one_layout(monkeypatch, m11, gdn_stub):
@@ -300,12 +457,15 @@ def test_warmup_dense_input_warms_one_layout(monkeypatch, m11, gdn_stub):
     assert [(a[0].shape[0], a[0].stride(0)) for a, _ in qla] == [(1, QKV), (2, QKV)]
 
 
-def test_warmup_kill_switch_skips_decode(monkeypatch, m11, gdn_stub):
+@pytest.mark.parametrize("switch", [SWITCH, SPEC_SWITCH])
+def test_warmup_kill_switch_skips_its_decode(monkeypatch, m11, gdn_stub, switch):
     _, cls = m11
     obj, ups, qla = _warmup_setup(monkeypatch, gdn_stub, cls)
-    monkeypatch.setenv(SWITCH, "0")
+    monkeypatch.setenv(switch, "0")
     obj._warmup_prefill_kernels(torch.zeros(4, QKV, dtype=torch.float16), 0)
-    assert ups == [0] and qla == []
+    assert ups == [0]
+    assert (qla == []) == (switch == SWITCH)
+    assert (obj.spec_warmups == []) == (switch == SPEC_SWITCH)
 
 
 def test_warmup_failure_is_logged_not_raised(monkeypatch, m11, gdn_stub, caplog):
@@ -316,15 +476,20 @@ def test_warmup_failure_is_logged_not_raised(monkeypatch, m11, gdn_stub, caplog)
         raise RuntimeError("no kernel image")
 
     monkeypatch.setattr(gdn_stub, "flashqla_decode", boom)
+    monkeypatch.setattr(gdn_stub, "gdn_decode_spec", boom)
     with caplog.at_level("WARNING", logger="vllm.sm70"):
         obj._warmup_prefill_kernels(torch.zeros(4, QKV, dtype=torch.float16), 0)
     assert "FlashQLA GDN decode warmup failed" in caplog.text
+    assert "FlashQLA GDN spec decode warmup failed" in caplog.text
 
 
 def test_warmup_refusal_is_warned(monkeypatch, m11, gdn_stub, caplog):
     _, cls = m11
     obj, _, _ = _warmup_setup(monkeypatch, gdn_stub, cls)
     monkeypatch.setattr(gdn_stub, "flashqla_decode", lambda *a, **k: False)
+    monkeypatch.setattr(gdn_stub, "spec_decode_rejection", lambda *a: "dtype")
     with caplog.at_level("WARNING", logger="vllm.sm70"):
         obj._warmup_prefill_kernels(torch.zeros(4, QKV, dtype=torch.float16), 0)
     assert caplog.text.count("FlashQLA GDN decode warmup refused") == 2  # t=1, 2
+    assert "FlashQLA GDN spec decode warmup refused (dtype)" in caplog.text
+    assert obj.spec_warmups == []

@@ -50,6 +50,8 @@ def _layer(cls, h, hv, state_dtype, slots=6):
     obj.dt_bias = rnd(hv, s=1.0)
     obj.head_k_dim = obj.head_v_dim = D
     obj.num_v_heads, obj.tp_size = hv * 2, 2
+    obj.beta_scale = 1.0
+    obj.use_replayssm = False
     obj.prefix = "model.layers.0.linear_attn"
     obj._prefill_kernels_warmed_up = False
     obj.get_state_dtype = lambda: (torch.float16, state_dtype)
@@ -136,8 +138,15 @@ def test_warmup_runs_flashqla_decode(monkeypatch, gdn_gpu, caplog):
         "flashqla_decode",
         lambda *x, **k: taken.append(real(*x, **k)) or taken[-1],
     )
+    spec = []
+    real_spec = gdn_gpu.gdn_decode_spec
+    monkeypatch.setattr(
+        gdn_gpu, "gdn_decode_spec", lambda *x: spec.append(real_spec(*x))
+    )
     with caplog.at_level("WARNING", logger="vllm.sm70"):
         obj._warmup_prefill_kernels(qkvz[:, :qkv], 0)
     torch.cuda.synchronize()
     assert taken == [True] * 4, taken
+    assert len(spec) == 1, caplog.text
     assert "warmup failed" not in caplog.text
+    assert "warmup refused" not in caplog.text

@@ -44,14 +44,14 @@ mxfp8_enabled = envs.environment_variables()[MXFP8_SWITCH]
 def on_grouped(x: torch.Tensor) -> bool:
     """Whether the experts held in the model dtype run on `x` through
     ops/grouped_gemm.py with its Triton kernels."""
-    if not (_compat.INTERPRET or (x.is_cuda and _compat.AVAILABLE)):
+    if not (x.is_cuda and _compat.AVAILABLE):
         return False
     return _enabled()
 
 
 def on_fused_routing(x: torch.Tensor, top_k: int) -> bool:
     """Whether x [M, H] is routed by ops/routing.py's kernels."""
-    if not (_compat.INTERPRET or (x.is_cuda and _compat.AVAILABLE)):
+    if not (x.is_cuda and _compat.AVAILABLE):
         return False
     if not 0 < x.shape[0] * top_k <= routing.MAX_SLOTS:
         return False
