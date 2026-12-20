@@ -262,3 +262,24 @@ only substitutes it. If its path is in no store:
    The directory must be named `flint-nvfp4-modelopt`, and `nix-store` must
    print `expectedOutPath`. Any other path is a different output; the module
    does not use it.
+
+## Glimmer NVFP4 checkpoint
+
+`sm70/tools/glimmer/quantize_nvfp4.py` turns a BF16 Muse Glimmer checkpoint
+into a ModelOpt NVFP4 (W4A16) checkpoint. **NVFP4** stores each weight as a
+4-bit float with an 8-bit scale per 16 values; **W4A16** means only weights
+are 4-bit and the math runs in fp16. Which tensors stay BF16 is in the
+script. It needs no GPU and about 15 GB of free memory; the output takes
+about a third of the input's disk space.
+
+Run it with the `.#vllm` Python (`$OUT`, see [checks.md](checks.md#build))
+from the repo root:
+
+```sh
+PYTHONPATH=sm70/tools $OUT/bin/python -m glimmer.quantize_nvfp4 \
+  <BF16 checkpoint dir> <output dir>
+```
+
+The output directory must not hold a checkpoint, unless `--overwrite` is
+given. `conversion_report.json` in it lists the error of each quantized
+weight and the largest value of each copied tensor.
