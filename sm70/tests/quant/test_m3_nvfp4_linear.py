@@ -310,6 +310,65 @@ def test_global_scale_folded_once(nvl, mock_tm):
     torch.testing.assert_close(outs[0], ref, rtol=2e-3, atol=2e-3)
 
 
+def test_fused_parts_keep_their_own_global_scale(nvl, mock_tm):
+    """q/k/v parts with different weight_scale_2: every output row is
+    scaled by its own part's global, not by the largest one."""
+    mock_tm()
+    parts, k = [64, 32, 32], 64
+    method = nvl.ModelOptNvFp4Sm70LinearMethod(_quant_config(), "qkv")
+    layer = _make_layer(method, k, parts)
+    packed, block, _ = _random_nvfp4(sum(parts), k, seed=5)
+    globals_ = torch.tensor([2.0**-10, 2.0**-8, 3e-4])
+    layer.weight.data.copy_(packed)
+    layer.weight_scale.data.copy_(block)
+    layer.weight_scale_2.data.copy_(globals_)
+    method.process_weights_after_loading(layer)
+    x = torch.randn(3, k).half()
+    rows = torch.tensor(parts).cumsum(0).tolist()
+    ref = torch.cat(
+        [
+            _reference(x, packed[a:b], block[a:b], g, fp16_scale=True)
+            for a, b, g in zip([0, *rows[:-1]], rows, globals_)
+        ],
+        dim=1,
+    )
+    torch.testing.assert_close(method.apply(layer, x).float(), ref, rtol=2e-3, atol=2e-3)
+
+
+def test_equal_part_globals_take_the_scalar_path(nvl):
+    layer = torch.nn.Module()
+    layer.logical_widths = [64, 32, 32]
+    layer.weight_scale_2 = torch.nn.Parameter(torch.full((3,), 2.0**-9))
+    assert nvl.row_global_scales(layer) is None
+
+
+# Muse Glimmer 1.5 per-rank (K, parts) at TP2: qkv with one KV head per rank,
+# output gate, o, gate/up and down.
+GLIMMER_TP2_SHAPES = [
+    (6656, [2048, 128, 128]),
+    (6656, [2048]),
+    (2048, [6656]),
+    (6656, [9984, 9984]),
+    (9984, [6656]),
+]
+
+
+@pytest.mark.parametrize(("k", "parts"), GLIMMER_TP2_SHAPES)
+def test_glimmer_tp2_shapes_prepare_without_padding(nvl, mock_tm, k, parts):
+    tm = mock_tm()
+    method = nvl.ModelOptNvFp4Sm70LinearMethod(_quant_config(), "glimmer")
+    layer = _make_layer(method, k, parts)
+    _fill(layer, *_random_nvfp4(sum(parts), k, seed=7))
+    method.process_weights_after_loading(layer)
+    st = getattr(layer, nvl.STATE_ATTR)
+    assert st.output_size == sum(parts) and st.padded_output_size == sum(parts)
+    assert tuple(st.weight.shape) == (k, sum(parts) // 8)
+    assert st.provider == nvl.GEMM_OP
+    tm.calls.clear()
+    out = method.apply(layer, torch.zeros(1, k).half())
+    assert out.shape == (1, sum(parts)) and tm.calls == [("gemm", 1)]
+
+
 def test_unloaded_scale_is_detected(nvl, mock_tm):
     mock_tm()
     method = nvl.ModelOptNvFp4Sm70LinearMethod(_quant_config(), "o")
