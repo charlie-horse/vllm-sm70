@@ -167,13 +167,33 @@ def format_nvfp4_scales(
     """[N, K/16] E4M3 block scales x FP32 global -> [K/16, N] FP16.
 
     ModelOpt stores the global scale as amax / (6 * 448), and TurboMind
-    combines block * global, so there is no reciprocal.
+    combines block * global, so there is no reciprocal. The global is a
+    scalar, or one value per output row ([N], see ``row_global_scales``).
     """
     return (
         (weight_scale.t().to(torch.float32) * weight_global_scale.to(torch.float32))
         .to(torch.float16)
         .contiguous()
     )
+
+
+def row_global_scales(layer: torch.nn.Module) -> torch.Tensor | None:
+    """[N] FP32 global scale of each output row, or None when every part of
+    a fused linear (q/k/v, gate/up) has the same ``weight_scale_2``.
+
+    Upstream keeps only the largest global of the parts. Each output column
+    of the folded FP16 scales can carry its own global, so the parts keep
+    theirs exactly. Read before upstream's process retires the parameter.
+    """
+    globals_ = layer.weight_scale_2.data.to(torch.float32).reshape(-1)
+    if globals_.numel() <= 1 or bool((globals_ == globals_[0]).all()):
+        return None
+    widths = torch.tensor(list(layer.logical_widths), device=globals_.device)
+    if widths.numel() != globals_.numel():
+        raise ValueError(
+            f"{globals_.numel()} global scales for {widths.numel()} output parts"
+        )
+    return globals_.repeat_interleave(widths)
 
 
 def _pad_output(
@@ -192,12 +212,15 @@ def _pad_output(
     return padded_qweight, padded_scales, padded
 
 
-def prepare_nvfp4_linear(layer: torch.nn.Module) -> SM70TurboMindLinearState:
+def prepare_nvfp4_linear(
+    layer: torch.nn.Module, row_globals: torch.Tensor | None = None
+) -> SM70TurboMindLinearState:
     """Repack a loaded ModelOpt NVFP4 linear into TurboMind operands.
 
     No gated-SiLU interleave and no prescale. Expects ``layer.weight`` [N, K/2] u8,
     ``layer.weight_scale`` [N, K/16] E4M3 and ``layer.weight_global_scale``
     (scalar FP32), all produced by upstream's ``KNvfp4Static.process``.
+    ``row_globals`` ([N], from ``row_global_scales``) replaces the scalar.
     """
     if not has_tm_op(PREPARE_OP) or not has_tm_op(GEMM_OP):
         raise RuntimeError(
@@ -206,7 +229,8 @@ def prepare_nvfp4_linear(layer: torch.nn.Module) -> SM70TurboMindLinearState:
         )
     tm = _tm()
     qweight = unpack_fp4_weight(layer.weight.data)
-    scales = format_nvfp4_scales(layer.weight_scale.data, layer.weight_global_scale)
+    global_scale = layer.weight_global_scale if row_globals is None else row_globals
+    scales = format_nvfp4_scales(layer.weight_scale.data, global_scale)
     output_size = qweight.size(1)
     qweight, scales, padded = _pad_output(qweight, scales, output_size)
     tm_weight, tm_scales, meta = tm.nvfp4_sm70_prepare(
@@ -400,9 +424,18 @@ class ModelOptNvFp4Sm70LinearMethod(LinearMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # Upstream lifecycle: NaN sentinel check, global
         # scale -> weight_global_scale, input_scale and weight_scale_2 retired.
+        row_globals = row_global_scales(layer)
+        if row_globals is not None:
+            # Upstream's process would warn about the differing parts; the
+            # folded scales below keep each part's own global.
+            layer.weight_scale_2.data.fill_(float(row_globals.max()))
+            logger.info_once(
+                "SM70 ModelOpt NVFP4: fused parts with different global "
+                "scales keep each part's own global."
+            )
         self.wkey.process(layer, up_modelopt.WEIGHT)
         self.fmt.post_process(layer)
-        state = prepare_nvfp4_linear(layer)
+        state = prepare_nvfp4_linear(layer, row_globals)
         if admit_modelopt_nvfp4_gemv(state, enabled=self.gemv_enabled):
             logger.info_once(
                 "SM70 ModelOpt NVFP4 W4A16 single-token GEMV enabled for the "

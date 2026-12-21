@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Let SM70 through upstream's quantization capability gates.
 
-Subclasses of upstream's ``Fp8Config`` and ``ModelOptNvFp4Config`` are
-registered under the existing names "fp8" and "modelopt_fp4". They override
-only ``get_min_capability``: 70 when ``is_sm70_ready()``, otherwise
-upstream's own value, so every other device sees upstream's behaviour.
+Subclasses of upstream's ``Fp8Config``, ``ModelOptNvFp4Config`` and
+``ModelOptMixedPrecisionConfig`` are registered under the existing names
+"fp8", "modelopt_fp4" and "modelopt_mixed". Their ``get_min_capability`` is
+70 when ``is_sm70_ready()``, otherwise upstream's own value; every other
+device sees upstream's behaviour.
 Overwriting the built-in names keeps each name's place in the override
 order; Flint's nested ModelOpt config resolves to "modelopt_fp4" and so to
 the class below. VLLM_SM70_QUANT=0 skips registration;
@@ -23,7 +24,10 @@ from vllm.model_executor.layers.quantization import (
     register_quantization_config,
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
-from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMixedPrecisionConfig,
+    ModelOptNvFp4Config,
+)
 
 from vllm_sm70 import envs
 from vllm_sm70 import platform as sm70_platform
@@ -129,10 +133,84 @@ class Sm70ModelOptNvFp4Config(ModelOptNvFp4Config):
         return super().get_quant_method(layer, prefix)
 
 
+class Sm70ModelOptMixedConfig(ModelOptMixedPrecisionConfig):
+    """Upstream ``ModelOptMixedPrecisionConfig`` with the SM70 gate (Muse Glimmer).
+
+    On SM70: NVFP4 (W4A4) and W4A16_NVFP4 linears and LM heads run weight-only
+    on the TurboMind NVFP4 method (vllm_sm70/quant/nvfp4_linear.py) with FP16
+    activations; a W4A4 layer's ``input_scale`` is loaded and dropped. Layers
+    under ``DENSE_PREFIXES`` (checkpoint names; modules built without a quant
+    config) are decoded to dense weights in the load stream
+    (vllm_sm70/quant/modelopt_dense.py). Embeddings, excluded layers and the
+    KV cache (``kv_cache_quant_algo``) go to upstream.
+    """
+
+    DENSE_PREFIXES: tuple[str, ...] = ("model.vision_tower.",)
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # Checkpoint names, kept before apply_vllm_mapper renames the map.
+        self.dense_layers: dict[str, str] = {
+            prefix: str(info.get("quant_algo", "")).upper()
+            for prefix, info in self.quantized_layers.items()
+            if prefix.startswith(self.DENSE_PREFIXES)
+        }
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return _min_capability(super().get_min_capability())
+
+    def get_checkpoint_weight_mapper(self):  # type: ignore[override]
+        mapper = super().get_checkpoint_weight_mapper()
+        if not (self.dense_layers and sm70_platform.is_sm70_ready()):
+            return mapper
+        from vllm.model_executor.models.utils import WeightsMapper
+
+        from vllm_sm70.quant.modelopt_dense import dense_weights_transform
+
+        transform = dense_weights_transform(self.dense_layers)
+        return mapper | WeightsMapper(weights_transforms=[transform])
+
+    def get_quant_method(self, layer, prefix: str):
+        """NVFP4-family linears and LM heads -> the SM70 TurboMind method.
+
+        Only when is_sm70_ready() and the layer is not excluded. Raises for
+        any other quantized linear on SM70 (no SM70 kernel).
+        """
+        from vllm.model_executor.layers.linear import LinearBase
+        from vllm.model_executor.layers.vocab_parallel_embedding import (
+            ParallelLMHead,
+        )
+
+        if (
+            isinstance(layer, (LinearBase, ParallelLMHead))
+            and sm70_platform.is_sm70_ready()
+            and not self.is_layer_excluded(prefix)
+        ):
+            from vllm_sm70.quant.modelopt_dense import NVFP4_ALGOS
+            from vllm_sm70.quant.nvfp4_linear import ModelOptNvFp4Sm70LinearMethod
+
+            algo = self._resolve_quant_algo(prefix)
+            if algo in NVFP4_ALGOS:
+                if algo == "NVFP4":
+                    logger.info_once(
+                        "SM70 ModelOpt MIXED_PRECISION: NVFP4 W4A4 linears run "
+                        "weight-only with FP16 activations; input_scale is unused."
+                    )
+                return ModelOptNvFp4Sm70LinearMethod(self.w4a16_nvfp4_config, prefix)
+            if algo is not None:
+                raise NotImplementedError(
+                    f"SM70 has no ModelOpt {algo} linear ({prefix}); list the "
+                    "layer in DENSE_PREFIXES or exclude it."
+                )
+        return super().get_quant_method(layer, prefix)
+
+
 # Registered name -> our class.
 SM70_QUANT_CONFIGS: dict[str, type] = {
     "fp8": Sm70Fp8Config,
     "modelopt_fp4": Sm70ModelOptNvFp4Config,
+    "modelopt_mixed": Sm70ModelOptMixedConfig,
 }
 
 # Flint's checkpoint quantization config, used to check that
@@ -146,6 +224,14 @@ _FLINT_QUANT_CFG: dict[str, Any] = {
         "kv_cache_quant_algo": None,
         "exclude_modules": ["model.embed_tokens", "*.mlp.gate", "lm_head"],
     },
+}
+
+# Muse Glimmer's checkpoint quantization config (shape only), for the same check.
+_MIXED_QUANT_CFG: dict[str, Any] = {
+    "quant_method": "modelopt",
+    "quant_algo": "MIXED_PRECISION",
+    "kv_cache_quant_algo": None,
+    "quantized_layers": {"lm_head": {"quant_algo": "W4A16_NVFP4", "group_size": 16}},
 }
 
 
@@ -208,6 +294,9 @@ def register() -> None:
     for cls in (Sm70Fp8Config, Sm70ModelOptNvFp4Config):
         if "get_quant_method" not in cls.__dict__:
             raise RuntimeError(f"vllm_sm70: {cls.__qualname__} lost its MoE hook.")
+    for name in ("get_quant_method", "get_checkpoint_weight_mapper"):
+        if name not in Sm70ModelOptMixedConfig.__dict__:
+            raise RuntimeError(f"vllm_sm70: Sm70ModelOptMixedConfig lost {name}.")
     if "get_quant_method" not in Sm70ModelOptNvFp4Config.__dict__:
         raise RuntimeError("vllm_sm70: Sm70ModelOptNvFp4Config lost its M4 MoE hook.")
     detected = Sm70ModelOptNvFp4Config.override_quantization_method(
@@ -217,4 +306,12 @@ def register() -> None:
         raise RuntimeError(
             "vllm_sm70: upstream now maps W4A16_NVFP4 ModelOpt checkpoints to "
             f"{detected!r}, not 'modelopt_fp4'; update SM70_QUANT_CONFIGS."
+        )
+    detected = Sm70ModelOptMixedConfig.override_quantization_method(
+        _MIXED_QUANT_CFG, None
+    )
+    if detected != "modelopt_mixed":
+        raise RuntimeError(
+            "vllm_sm70: upstream now maps MIXED_PRECISION ModelOpt checkpoints "
+            f"to {detected!r}, not 'modelopt_mixed'; update SM70_QUANT_CONFIGS."
         )
