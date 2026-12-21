@@ -3,9 +3,6 @@
 The files here are original to vllm-sm70. License: Apache-2.0 (SPDX headers
 in the files).
 
-`fp16_range_audit.py` and `sm70_validate.sh` use the paths of a full vLLM
-source tree and do not run from here unedited.
-
 ## Converter inputs
 
 Dependencies: stdlib, `torch`, `numpy`, `regex`, `huggingface_hub`,
