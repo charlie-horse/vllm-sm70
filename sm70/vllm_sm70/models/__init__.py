@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SM70 model registrations: flint_sm70/, inkling2_sm70/, qwen/, qwen4_sm70/,
-qwen4_gguf/."""
+"""SM70 model registrations: flint_sm70/, inkling2_sm70/, muse_glimmer_sm70/,
+qwen/, qwen4_sm70/, qwen4_gguf/."""
 
 _registered = False
 
@@ -19,6 +19,7 @@ def register() -> None:
     from vllm_sm70.models import (
         flint_sm70,
         inkling2_sm70,
+        muse_glimmer_sm70,
         qwen,
         qwen4_gguf,
         qwen4_sm70,
@@ -26,6 +27,7 @@ def register() -> None:
 
     flint_sm70.register()
     inkling2_sm70.register()
+    muse_glimmer_sm70.register()
     qwen.register()
     qwen4_sm70.register()
     qwen4_gguf.register()
