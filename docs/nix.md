@@ -83,21 +83,29 @@ checks in one step. It replaces MTP; only one draft runs at a time.
   batch size, tokens).
 - Refuse it without changing `args`: set `VLLM_SM70_QWEN4_DFLASH=0`.
 
-## Qwen4 NVFP4 KV cache
+## NVFP4 KV cache
 
-The **KV cache** holds each past token's attention keys and values. For
-Qwen4 it can be stored in NVFP4: 4-bit floats with an 8-bit scale per 16
-values, about a third of the fp16 size, so more tokens fit. Only the QSA
-attention layers (and the MTP draft layer) have a KV cache; the linear
-attention state stays fp16. The format and row layout are in
-`sm70/vllm_sm70/models/qwen4_sm70/kv_nvfp4.py`.
+The **KV cache** holds each past token's attention keys and values. It can
+be stored in NVFP4: 4-bit floats with an 8-bit scale per 16 values, a bit
+over a quarter of the fp16 size, so more tokens fit. The format is in
+`sm70/vllm_sm70/attention/kv_nvfp4/format.py`.
 
 - Turn it on: add `"--kv-cache-dtype" "nvfp4"` to the model's `args`.
-- Also store the indexer's raw keys in NVFP4 (smaller still, coarser block
-  selection): add `"--attention-config" ''{"indexer_kv_dtype":"nvfp4"}''`.
 - The KV block size changes with the format. With LMCache, set
   `lmcacheChunkSize` to a multiple of the new block size, read from the
   vLLM startup log (`kv lcm block sizes`).
+
+**Standard attention layers** (Flash-V100, e.g. Muse Glimmer) write and read
+the cache with `sm70/vllm_sm70/attention/kv_nvfp4/kernels.py`. Layers with
+attention sinks refuse it. To serve with an fp16 cache instead, remove the
+flag; `VLLM_SM70_FLASH_V100_KV_NVFP4=0` makes start-up refuse the flag.
+
+**Qwen4** packs only the QSA attention layers (and the MTP draft layer); the
+linear attention state stays fp16. The row layout is in
+`sm70/vllm_sm70/models/qwen4_sm70/kv_nvfp4.py`.
+
+- Also store the indexer's raw keys in NVFP4 (smaller still, coarser block
+  selection): add `"--attention-config" ''{"indexer_kv_dtype":"nvfp4"}''`.
 - Back to the fp16 cache without changing `args`: set
   `VLLM_SM70_QWEN4_KV_NVFP4=0` in the model's `env`.
 

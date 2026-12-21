@@ -245,6 +245,11 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         "VLLM_SM70_FLASH_V100_SMALLQ_METADATA": kill_switch(
             "VLLM_SM70_FLASH_V100_SMALLQ_METADATA"
         ),
+        # "0": Flash-V100 refuses --kv-cache-dtype nvfp4, so layers take
+        # upstream's selection, which has no NVFP4 KV backend on SM70 (serve
+        # with an fp16 cache instead). Read at backend selection
+        # (attention/__init__.py).
+        "VLLM_SM70_FLASH_V100_KV_NVFP4": kill_switch("VLLM_SM70_FLASH_V100_KV_NVFP4"),
     },
     # FlashQLA GDN kernels and the FLA launch schedule.
     "gdn": {

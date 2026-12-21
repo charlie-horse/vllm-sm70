@@ -91,7 +91,7 @@ def test_backend_flags(backend_cls):
 
     assert backend_cls.get_name() == "CUSTOM"
     assert backend_cls.supported_dtypes == [torch.float16]
-    assert backend_cls.supported_kv_cache_dtypes == ["auto", "float16"]
+    assert backend_cls.supported_kv_cache_dtypes == ["auto", "float16", "nvfp4"]
     assert backend_cls.get_supported_head_sizes() == [128, 256]
     assert [backend_cls.supports_head_size(h) for h in (64, 128, 256)] == [
         False,
@@ -107,8 +107,10 @@ def test_backend_flags(backend_cls):
     assert backend_cls.forward_includes_kv_cache_update is False
     assert backend_cls.supports_attn_type(AttentionType.DECODER)
     assert not backend_cls.supports_attn_type(AttentionType.ENCODER_ONLY)
-    spec = object()
-    assert backend_cls.customize_spec(spec) is spec
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    spec = AttentionSpec(block_size=16, num_kv_heads=2, head_size=128, dtype=torch.float16)
+    assert backend_cls.customize_spec(spec) is spec  # fp16: upstream's layout
 
 
 def test_kernel_block_sizes_take_a_spec(backend_cls):
@@ -574,3 +576,130 @@ def test_get_name_resolves_in_backend_enum(backend_cls):
     member = AttentionBackendEnum[backend_cls.get_name()]
     assert member is AttentionBackendEnum.CUSTOM
     assert member.get_path() == attention.custom_backend_path()
+
+
+# ------------------------------------------------------- NVFP4 KV cache
+
+
+def test_nvfp4_kv_is_selected_unless_its_switch_is_off(platform, monkeypatch, backend_cls):
+    cfg = _selector(kv_cache_dtype="nvfp4", has_sink=False)
+    assert backend_cls.validate_configuration(
+        device_capability=_cap(7, 0), **cfg._asdict()
+    ) == []
+    assert platform.cls.get_attn_backend_cls(None, cfg, 16) != (
+        "upstream.TritonAttentionBackend"
+    )
+    monkeypatch.setenv("VLLM_SM70_FLASH_V100_KV_NVFP4", "0")
+    assert platform.cls.get_attn_backend_cls(None, cfg, 16) == (
+        "upstream.TritonAttentionBackend"
+    )
+    # The switch leaves fp16 caches alone.
+    assert platform.cls.get_attn_backend_cls(None, _selector(), 16) != (
+        "upstream.TritonAttentionBackend"
+    )
+
+
+def test_nvfp4_kv_switch_is_registered():
+    from vllm_sm70 import envs
+
+    assert "VLLM_SM70_FLASH_V100_KV_NVFP4" in envs.environment_variables()
+
+
+def _nvfp4_impl(window=None, sinks=None):
+    from vllm_sm70.attention.flash_v100.impl import FlashAttnV100Impl
+
+    return FlashAttnV100Impl(16, 128, 128**-0.5, 2, None, window, "nvfp4", sinks=sinks)
+
+
+@pytest.fixture
+def nvfp4_ref_kernels(monkeypatch):
+    """The NVFP4 kernels replaced by their torch references; records calls."""
+    from vllm_sm70.attention.kv_nvfp4 import kernels, reference
+
+    calls = []
+
+    def attn(q, cache, table, lens, heads, *, scale, causal=True, window=(-1, -1),
+             splits=1, out=None):  # fmt: skip
+        calls.append(("attn", q.shape, splits, causal, window))
+        r = reference.paged_attention_ref(
+            q, cache, table, lens, heads, scale=scale, causal=causal, window=window
+        )
+        if out is None:
+            return r
+        out.copy_(r)
+        return out
+
+    def write(key, value, cache, slots, heads):
+        calls.append(("write", key.shape[0]))
+        reference.reshape_and_cache_ref(key, value, cache, slots, heads)
+
+    monkeypatch.setattr(kernels, "paged_attention_nvfp4", attn)
+    monkeypatch.setattr(kernels, "reshape_and_cache_nvfp4", write)
+    return calls
+
+
+def test_nvfp4_impl_flags():
+    impl = _nvfp4_impl(window=2048)
+    assert impl._fv100_reason is None and impl.supports_quant_query_input is False
+    assert impl._nvfp4.head_bytes == 144 and impl.sliding_window == (2047, 0)
+    with pytest.raises(NotImplementedError, match="sinks"):
+        _nvfp4_impl(sinks=torch.zeros(16))
+
+
+@pytest.mark.parametrize("window", [None, 24])
+def test_nvfp4_forward_mixed_batch(builder, nvfp4_ref_kernels, window):
+    """Write every token through do_kv_cache_update, then forward a batch of
+    2 decodes and prefills of lengths 7, 3, 7: each row equals SDPA over its
+    dequantized keys."""
+    from test_kv_nvfp4_cpu import _sdpa
+
+    impl = _nvfp4_impl(window)
+    heads = impl._nvfp4
+    query_lens, seq_lens = [1, 1, 7, 3, 7], [90, 33, 40, 60, 7]
+    bs, width = 16, 8
+    cm = _common_metadata(query_lens, seq_lens, bs, width)
+    md = builder.build(0, cm)
+    cache = torch.zeros(len(seq_lens) * width, bs, 2, 144, dtype=torch.uint8).transpose(1, 2)
+    gen = torch.Generator().manual_seed(7)
+    keys = []
+    for r, n in enumerate(seq_lens):
+        k = torch.randn(n, 2, 128, generator=gen).half()
+        v = torch.randn(n, 2, 128, generator=gen).half()
+        t = torch.arange(n)
+        slots = cm.block_table_tensor[r, t // bs].long() * bs + t % bs
+        impl.do_kv_cache_update(None, k, v, cache, slots)
+        keys.append(heads.unpack(heads.pack(k, v), torch.float32))
+    n = cm.num_actual_tokens
+    query = torch.randn(n, 16, 128, generator=gen).half()
+    output = torch.full_like(query, float("nan"))
+    impl.forward(None, query, None, None, cache, md, output)
+    win = tuple(impl.sliding_window)
+    starts = cm.query_start_loc_cpu.tolist()
+    for r in range(len(seq_lens)):
+        a, b = starts[r], starts[r + 1]
+        want = _sdpa(query[a:b], *keys[r], impl.scale, True, win)
+        torch.testing.assert_close(output[a:b].float(), want, atol=2e-3, rtol=2e-3)
+    attn = [c for c in nvfp4_ref_kernels if c[0] == "attn"]
+    assert attn[0][1] == (2, 1, 16, 128)  # decode rows, one launch
+    assert sorted(c[1][:2] for c in attn[1:]) == [(1, 3), (2, 7)]
+    assert all(c[3] is True and c[4] == win for c in attn)
+
+
+def test_nvfp4_decode_splits_follow_the_window(builder, nvfp4_ref_kernels):
+    from vllm_sm70.attention.flash_v100 import dispatch
+
+    md = builder.build(0, _common_metadata([1], [4000]))
+    assert dispatch.nvfp4_decode_keys(md, (-1, -1)) == 4000
+    assert dispatch.nvfp4_decode_keys(md, (23, 0)) == 24
+    md.cudagraph_capture = True
+    assert dispatch.nvfp4_decode_keys(md, (-1, -1)) == 4096  # max_model_len
+
+
+def test_nvfp4_forward_refuses_what_it_cannot_serve(builder, nvfp4_ref_kernels):
+    impl = _nvfp4_impl()
+    md = builder.build(0, _common_metadata([1, 1], [9, 30]))
+    md.causal = torch.tensor([True, True])
+    q = torch.zeros(2, 16, 128).half()
+    cache = torch.zeros(16, 2, 16, 144, dtype=torch.uint8)
+    with pytest.raises(NotImplementedError, match="causal"):
+        impl.forward(None, q, None, None, cache, md, torch.empty_like(q))
