@@ -31,7 +31,10 @@ import vllm.platforms
 from vllm.config.model import ModelConfig
 from vllm.config.vllm import VllmConfig
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
-from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMixedPrecisionConfig,
+    ModelOptNvFp4Config,
+)
 from vllm.platforms.interface import DeviceCapability, Platform, PlatformEnum
 
 import vllm_sm70.quant as sm70_quant
@@ -55,9 +58,24 @@ QWEN_FP8_QUANT_CFG = {
     "activation_scheme": "dynamic",
     "weight_block_size": [128, 128],
 }
+# Muse Glimmer config.json quantization_config, two of its layers.
+GLIMMER_MIXED_QUANT_CFG = {
+    "quant_method": "modelopt",
+    "quant_algo": "MIXED_PRECISION",
+    "kv_cache_quant_algo": None,
+    "exclude_modules": ["model.vision_projection"],
+    "quantized_layers": {
+        "model.language_model.layers.0.mlp.gate_proj": {
+            "quant_algo": "NVFP4",
+            "group_size": 16,
+        },
+        "model.vision_tower.layers.0.mlp.fc2": {"quant_algo": "MXFP8", "group_size": 32},
+    },
+}
 CASES = {
     "fp8": (Fp8Config, QWEN_FP8_QUANT_CFG),
     "modelopt_fp4": (ModelOptNvFp4Config, FLINT_QUANT_CFG),
+    "modelopt_mixed": (ModelOptMixedPrecisionConfig, GLIMMER_MIXED_QUANT_CFG),
 }
 
 
@@ -115,7 +133,7 @@ def load_configs(monkeypatch):
             monkeypatch.delenv("VLLM_SM70_QUANT", raising=False)
         else:
             monkeypatch.setenv("VLLM_SM70_QUANT", quant_env)
-        for name in ("fp8", "modelopt_fp4"):
+        for name in CASES:
             me_quant._CUSTOMIZED_METHOD_TO_QUANT_CONFIG.pop(name, None)
         return importlib.reload(configs)
 
@@ -247,7 +265,12 @@ def test_upstream_capability_check_refuses_without_ops(device, load_configs, nam
 
 
 @pytest.mark.parametrize(
-    "raw, expected", [(FLINT_QUANT_CFG, "modelopt_fp4"), (QWEN_FP8_QUANT_CFG, "fp8")]
+    "raw, expected",
+    [
+        (FLINT_QUANT_CFG, "modelopt_fp4"),
+        (QWEN_FP8_QUANT_CFG, "fp8"),
+        (GLIMMER_MIXED_QUANT_CFG, "modelopt_mixed"),
+    ],
 )
 def test_detection_lands_on_our_subclass(load_configs, raw, expected):
     """Upstream's quant-method detection (config/model.py:1382-1450) maps
@@ -267,6 +290,9 @@ def test_detection_lands_on_our_subclass(load_configs, raw, expected):
     if expected == "modelopt_fp4":
         assert built.quant_method == "W4A16_NVFP4"
         assert built.group_size == 16
+    elif expected == "modelopt_mixed":
+        assert built.w4a16_nvfp4_config.group_size == 16
+        assert built.dense_layers == {"model.vision_tower.layers.0.mlp.fc2": "MXFP8"}
     else:
         assert built.weight_block_size == [128, 128]
 
