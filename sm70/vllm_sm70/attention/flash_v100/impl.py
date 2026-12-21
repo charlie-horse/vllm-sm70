@@ -14,7 +14,11 @@ Subclasses TritonAttentionImpl:
   into strided K/V views (no copy), checks them once, runs decode rows then
   prefill groups (dispatch.py), and falls back to the Triton forward for
   per-step features the kernels lack (tensor `causal`, R-SWA, multimodal
-  prefix ranges, fused output quantization)."""
+  prefix ranges, fused output quantization).
+* With --kv-cache-dtype nvfp4, do_kv_cache_update and forward use the
+  Triton kernels of attention/kv_nvfp4 instead; upstream's Triton forward
+  cannot read that cache, so what they lack raises instead of falling
+  back."""
 
 from __future__ import annotations
 
@@ -57,7 +61,18 @@ def symmetric_window(window: tuple[int, int], causal: bool) -> tuple[int, int]:
 class FlashAttnV100Impl(TritonAttentionImpl):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._nvfp4 = None
+        if self.kv_cache_dtype == "nvfp4":
+            from vllm_sm70.attention.kv_nvfp4.format import KVHeads
+
+            self._nvfp4 = KVHeads(self.num_kv_heads, self.head_size)
+            # The query stays fp16 (no FP8 query quantization on SM70).
+            self.supports_quant_query_input = False
         self._fv100_reason = self._unsupported_reason()
+        if self._nvfp4 is not None and self._fv100_reason is not None:
+            raise NotImplementedError(
+                f"NVFP4 KV on Flash-V100 does not support {self._fv100_reason}"
+            )
         if self._fv100_reason is not None:
             _log_fallback_once(self._fv100_reason)
         self._kv_views_checked = False
@@ -68,8 +83,10 @@ class FlashAttnV100Impl(TritonAttentionImpl):
             return f"attention type {self.attn_type}"
         if self.head_size not in SUPPORTED_HEAD_SIZES:
             return f"head size {self.head_size}"
-        if self.kv_cache_dtype not in ("auto", "float16"):
+        if self.kv_cache_dtype not in ("auto", "float16", "nvfp4"):
             return f"kv_cache_dtype {self.kv_cache_dtype}"
+        if self.kv_cache_dtype == "nvfp4" and self.sinks is not None:
+            return "attention sinks"
         if self.alibi_slopes is not None or self.use_alibi_sqrt:
             return "ALiBi"
         if self.logits_soft_cap:
@@ -109,6 +126,30 @@ class FlashAttnV100Impl(TritonAttentionImpl):
             sinks = sinks.contiguous()
         return sinks
 
+    def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
+        if self._nvfp4 is None:
+            return super().do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)
+        from vllm_sm70.attention.kv_nvfp4.kernels import reshape_and_cache_nvfp4
+
+        reshape_and_cache_nvfp4(key, value, kv_cache, slot_mapping, self._nvfp4)
+
+    def _forward_nvfp4(self, query, kv_cache, attn_metadata, output) -> torch.Tensor:
+        num_tokens = attn_metadata.num_actual_tokens
+        query = query[:num_tokens]
+        out = output[:num_tokens]
+        window = tuple(self.sliding_window)
+        dispatch.run_decode_nvfp4(
+            query, kv_cache, out, attn_metadata, self._nvfp4,
+            scale=self.scale, window=window,
+        )  # fmt: skip
+        if attn_metadata.prefill_groups:
+            causal = bool(attn_metadata.causal)
+            dispatch.run_prefill_nvfp4(
+                query, kv_cache, out, attn_metadata, self._nvfp4,
+                scale=self.scale, causal=causal, window=symmetric_window(window, causal),
+            )  # fmt: skip
+        return output
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -127,6 +168,10 @@ class FlashAttnV100Impl(TritonAttentionImpl):
         reason = self._step_fallback_reason(
             attn_metadata, query, output_scale, output_block_scale
         )
+        if reason is not None and self._nvfp4 is not None:
+            raise NotImplementedError(f"NVFP4 KV on Flash-V100 does not support {reason}")
+        if self._nvfp4 is not None:
+            return self._forward_nvfp4(query, kv_cache, attn_metadata, output)
         if reason is not None:
             _log_fallback_once(reason)
             return super().forward(

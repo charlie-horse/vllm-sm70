@@ -17,6 +17,7 @@ from vllm_sm70.attention.flash_v100 import BACKEND_PATH
 logger = logging.getLogger("vllm.sm70")
 
 KILL_SWITCH = "VLLM_SM70_FLASH_V100"
+KV_NVFP4_SWITCH = "VLLM_SM70_FLASH_V100_KV_NVFP4"
 SUPPORTED_HEAD_SIZES = (128, 256)
 
 _registered = False
@@ -57,8 +58,10 @@ def flash_v100_rejection(
     """Why Flash-V100 is not chosen for this layer, or None to choose it.
 
     (a) no backend selected explicitly, (b) kill switch not "0", (c) head
-    size 128/256, (d) fp16, (e) the Flash-V100 ops are in the loaded _sm70_C; then
-    the backend's own validate_configuration (KV dtype, MLA, sparse, ...).
+    size 128/256, (d) fp16, (e) an NVFP4 KV cache only while
+    VLLM_SM70_FLASH_V100_KV_NVFP4 is not "0", (f) the Flash-V100 ops are in
+    the loaded _sm70_C; then the backend's own validate_configuration (KV
+    dtype, MLA, sparse, ...).
     """
     if selected_backend is not None:
         return f"backend {getattr(selected_backend, 'name', selected_backend)} selected"
@@ -72,6 +75,9 @@ def flash_v100_rejection(
     dtype = getattr(attn_selector_config, "dtype", None)
     if dtype != torch.float16:
         return f"dtype {dtype}"
+    kv_dtype = getattr(attn_selector_config, "kv_cache_dtype", None)
+    if kv_dtype == "nvfp4" and os.environ.get(KV_NVFP4_SWITCH) == "0":
+        return f"{KV_NVFP4_SWITCH}=0"
     if not _ops_available():
         return "Flash-V100 ops missing from _sm70_C"
     return None

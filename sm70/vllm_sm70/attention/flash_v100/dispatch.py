@@ -321,3 +321,91 @@ def fused_decode_hook(impl, metadata: FlashAttnV100Metadata) -> None:
     device = metadata.seq_lens.device
     if device.type == "cuda":
         fv100.flash_attn_decode_paged_sinks_prepare(device)
+
+
+# ---------------------------------------------------------------------------
+# NVFP4 KV cache (attention/kv_nvfp4): Triton kernels read the packed pages.
+# ---------------------------------------------------------------------------
+
+
+def _sm_count(device: torch.device) -> int:
+    if device.type != "cuda":
+        return 80
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def nvfp4_decode_keys(metadata: FlashAttnV100Metadata, window: tuple[int, int]) -> int:
+    """Most keys one decode row can see: the window, or the launch envelope
+    (max_model_len under capture, the batch's max_seq_len eagerly)."""
+    if metadata.cudagraph_capture or _capturing():
+        keys = max(metadata.max_model_len, metadata.max_seq_len, 1)
+    else:
+        keys = max(metadata.max_seq_len, 1)
+    if window[0] >= 0:
+        keys = min(keys, window[0] + 1)
+    return keys
+
+
+def run_decode_nvfp4(
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    output: torch.Tensor,
+    metadata: FlashAttnV100Metadata,
+    heads,
+    *,
+    scale: float,
+    window: tuple[int, int],
+) -> None:
+    """run_decode on the NVFP4 cache: one split-KV launch for all rows."""
+    from vllm_sm70.attention.kv_nvfp4 import kernels
+
+    num = metadata.decode_rows
+    if num == 0:
+        return
+    splits = kernels.split_count(
+        num, heads.hkv, nvfp4_decode_keys(metadata, window), _sm_count(query.device)
+    )
+    kernels.paged_attention_nvfp4(
+        query[:num].unsqueeze(1),
+        kv_cache,
+        metadata.decode_block_table,
+        metadata.decode_seq_lens,
+        heads,
+        scale=scale,
+        causal=True,
+        window=window,
+        splits=splits,
+        out=output[:num].unsqueeze(1),
+    )
+
+
+def run_prefill_nvfp4(
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    output: torch.Tensor,
+    metadata: FlashAttnV100Metadata,
+    heads,
+    *,
+    scale: float,
+    causal: bool,
+    window: tuple[int, int],
+) -> None:
+    """run_prefill on the NVFP4 cache: one launch per query-length group."""
+    from vllm_sm70.attention.kv_nvfp4 import kernels
+
+    num_heads, head_size = query.shape[1], query.shape[2]
+    for group in metadata.prefill_groups:
+        q = query.index_select(0, group.token_index).view(
+            group.num_rows, group.query_len, num_heads, head_size
+        )
+        out = kernels.paged_attention_nvfp4(
+            q,
+            kv_cache,
+            metadata.block_table.index_select(0, group.rows),
+            metadata.fv_seq_lens.index_select(0, group.rows),
+            heads,
+            scale=scale,
+            causal=causal,
+            window=window,
+        )
+        output.index_copy_(0, group.token_index, out.view(-1, num_heads, head_size))

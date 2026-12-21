@@ -9,10 +9,14 @@ and the encoder/unsupported-feature fallback are upstream's.
 Registered as AttentionBackendEnum.CUSTOM (vllm_sm70.attention.register) and
 picked by Sm70CudaPlatform.get_attn_backend_cls on SM70 for fp16 decoder
 layers with head size 128 or 256. Kill switch: VLLM_SM70_FLASH_V100=0.
+With --kv-cache-dtype nvfp4 each token of a KV head takes
+attention/kv_nvfp4 KVHeads.head_bytes instead of 4 * head_size bytes, and
+the impl writes and reads it with attention/kv_nvfp4/kernels.py.
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
@@ -37,11 +41,11 @@ SUPPORTED_HEAD_SIZES = (128, 256)
 class FlashAttnV100Backend(TritonAttentionBackend):
     """Flash-V100 paged attention on Volta (sm_70), fp16 only."""
 
-    # fp16 activations and KV only: the kernels instantiate fp16.
+    # fp16 activations; fp16 or NVFP4 KV.
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16]
-    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "float16"]
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "float16", "nvfp4"]
 
-    # The KV cache is written by upstream's reshape_and_cache (Triton impl).
+    # The KV cache is written by the impl's do_kv_cache_update.
     forward_includes_kv_cache_update: bool = False
 
     @staticmethod
@@ -84,9 +88,16 @@ class FlashAttnV100Backend(TritonAttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        # Replaces the removed get_kv_cache_shape/stride_order hooks: fp16 KV
-        # needs no packing beyond upstream's default (K | V per head).
-        return spec
+        # fp16 KV keeps upstream's default (K | V per head); NVFP4 packs K
+        # and V of a head into KVHeads.head_bytes per token.
+        if spec.state_content_bytes is not None or not spec.kv_quant_mode.is_nvfp4:
+            return spec
+        from vllm_sm70.attention.kv_nvfp4.format import KVHeads
+
+        if spec.head_size_v != spec.head_size:
+            raise ValueError("NVFP4 KV on Flash-V100 needs equal K and V head sizes")
+        heads = KVHeads(1, spec.head_size)
+        return replace(spec, state_content_bytes=heads.head_bytes)
 
     # -- capability flags --------------------------------------------------
 
