@@ -16,6 +16,7 @@
 { inputs }:
 {
   config,
+  pkgs,
   lib,
   vllmSm70Packages,
   ...
@@ -255,7 +256,22 @@ let
   modelPath = model.path or (lib.head downloads).dir;
   # One package serves every model; `package` stays as a per-model override.
   # `gguf = true` picks the package with GGUF support.
-  package = model.package or (if model.gguf or false then vllmGguf else vllm);
+  basePackage = model.package or (if model.gguf or false then vllmGguf else vllm);
+  # The request manager plugin (input `vllm-requests`) goes on the wrapper's
+  # PYTHONPATH; vLLM loads it only when VLLM_PLUGINS names `requests`.
+  rm = cfg.requestManager;
+  requestsPlugin = inputs.vllm-requests.packages.${pkgs.stdenv.hostPlatform.system}.default;
+  package =
+    if !rm.enable then
+      basePackage
+    else
+      pkgs.runCommand "${basePackage.name}-requests" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
+        mkdir -p $out/bin
+        for exe in python vllm; do
+          makeWrapper ${basePackage}/bin/$exe $out/bin/$exe --prefix PYTHONPATH : ${requestsPlugin}
+        done
+      '';
+  credName = "vllm-requests-token";
   lmcache = model.lmcache or true;
 
   serveArgs = [
@@ -336,6 +352,21 @@ in
 
   options.services.vllm-sm70 = {
     enable = lib.mkEnableOption "the vLLM server on two V100s (TP=2)";
+
+    requestManager = {
+      enable = lib.mkEnableOption ''
+        the request manager plugin (vllm-requests): a page at /admin/requests
+        that lists running requests and cancels them. The model's
+        VLLM_PLUGINS must name `requests`'';
+      tokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          File holding the admin token (for example a sops secret). The unit
+          reads it as a systemd credential. Required when enabled.
+        '';
+      };
+    };
 
     activeModel = lib.mkOption {
       type = lib.types.enum (lib.attrNames cfg.models);
@@ -454,6 +485,16 @@ in
         assertion = tm.gemmLutStrict -> tm.gemmLutPath != null;
         message = "services.vllm-sm70.turbomind.gemmLutStrict needs gemmLutPath.";
       }
+      {
+        assertion = rm.enable -> rm.tokenFile != null;
+        message = "services.vllm-sm70.requestManager needs tokenFile.";
+      }
+      {
+        assertion =
+          rm.enable
+          -> lib.elem "requests" (lib.splitString "," ((model.env or { }).VLLM_PLUGINS or ""));
+        message = "services.vllm-sm70.requestManager: the model's env.VLLM_PLUGINS must name `requests`.";
+      }
     ];
     # With tuning off every TurboMind call takes the default kernel, and the
     # warmup neither reads nor writes a LUT.
@@ -519,6 +560,7 @@ in
         env
         // { HF_HUB_OFFLINE = "1"; }
         // tmEnv
+        // lib.optionalAttrs rm.enable { VLLM_REQUESTS_TOKEN_FILE = "%d/${credName}"; }
         // (model.env or { });
       path = lib.mkIf (model ? preStart) [ package ];
       preStart = lib.mkIf (model ? preStart) model.preStart;
@@ -532,6 +574,7 @@ in
         RestartSec = 30;
         TimeoutStopSec = 60;
         LimitMEMLOCK = "infinity";
+        LoadCredential = lib.mkIf rm.enable [ "${credName}:${rm.tokenFile}" ];
       };
     };
 

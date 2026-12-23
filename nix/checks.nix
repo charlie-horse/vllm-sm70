@@ -157,6 +157,33 @@ let
     assert lib.assertMsg (!lib.hasInfix "-gguf-" plain) "the default serves from vllmGguf";
     unitsOf "flint" { services.vllm-sm70.models.flint.gguf = true; };
 
+  # requestManager wraps the package with the plugin and hands the token to
+  # the unit as a credential; off, the unit has neither.
+  requestsUnit =
+    let
+      svcOf = extra: (evalHost "flint" extra).config.systemd.services.vllm;
+      on = svcOf {
+        services.vllm-sm70.requestManager = {
+          enable = true;
+          tokenFile = "/run/secrets/vllm-requests-token";
+        };
+        services.vllm-sm70.models.flint.env.VLLM_PLUGINS = "sm70,requests";
+      };
+      off = svcOf { };
+      exec = s: builtins.unsafeDiscardStringContext s.serviceConfig.ExecStart;
+    in
+    assert lib.assertMsg (lib.hasInfix "-requests/bin/vllm" (exec on))
+      "requestManager does not serve from the wrapped package";
+    assert lib.assertMsg (
+      on.serviceConfig.LoadCredential == [ "vllm-requests-token:/run/secrets/vllm-requests-token" ]
+    ) "requestManager does not load the token credential";
+    assert lib.assertMsg (on.environment.VLLM_REQUESTS_TOKEN_FILE == "%d/vllm-requests-token")
+      "requestManager does not point the plugin at the credential";
+    assert lib.assertMsg (!lib.hasInfix "-requests/" (exec off)) "requestManager is on by default";
+    assert lib.assertMsg (!(off.environment ? VLLM_REQUESTS_TOKEN_FILE))
+      "the default unit sets VLLM_REQUESTS_TOKEN_FILE";
+    unitsOf "flint" { };
+
   # The LMCache sdist the build itself uses (nix/lmcache-build.nix), so the
   # check tests exactly what ships. Building this check fetches the sdist
   # (~MBs); no compiling.
@@ -178,6 +205,7 @@ in
 
   module-eval-flint-turbomind-lut = tmUnit;
   module-eval-flint-gguf = ggufUnit;
+  module-eval-flint-requests = requestsUnit;
   module-eval-inkling-2-mini = inklingUnit "inkling-2-mini" "Inkling-2-Mini";
   module-eval-inkling-2-mini-uncensored =
     inklingUnit "inkling-2-mini-uncensored" "Inkling-2-Mini-Uncensored";

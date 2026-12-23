@@ -238,6 +238,19 @@ logs `tuned (measured) 0 calls on this rank` and `N/N calls covered`.
   `127.0.0.1:<services.lmcache-sm70.httpPort>`. `lmcache server` starts no
   standalone Prometheus exporter.
 
+## Request manager
+
+`services.vllm-sm70.requestManager` adds the
+[vllm-requests](https://github.com/charlie-horse/vllm-requests) plugin: a
+page at `/admin/requests` on the vLLM port that lists running requests and
+cancels them. Its use: that repo's `docs/usage.md`.
+
+1. Set `requestManager.enable = true` and `requestManager.tokenFile` to a
+   file that holds the admin token (a sops secret). The unit reads it as a
+   systemd credential.
+2. Add `requests` to the active model's `env.VLLM_PLUGINS`, keeping the
+   names already there. The build fails if it is missing.
+
 ## Flint checkpoint store path
 
 The checkpoint is a fixed-output `requireFile` (`nix/checkpoint.nix`); Nix

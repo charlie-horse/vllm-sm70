@@ -15,6 +15,9 @@
     pyproject-build-systems.inputs.nixpkgs.follows = "nixpkgs";
     pyproject-build-systems.inputs.pyproject-nix.follows = "pyproject-nix";
     pyproject-build-systems.inputs.uv2nix.follows = "uv2nix";
+    # The request manager plugin (services.vllm-sm70.requestManager).
+    vllm-requests.url = "github:charlie-horse/vllm-requests";
+    vllm-requests.inputs.nixpkgs.follows = "nixpkgs";
   };
 
   outputs =
