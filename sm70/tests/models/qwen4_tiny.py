@@ -243,23 +243,8 @@ def _fake_capture() -> list:
     return segments
 
 
-def check_layer_forward(
-    dtype_name: str,
-    budget: str,
-    kind: str = "text",
-    cache: str = "auto",
-    capture: str = "none",
-) -> None:
-    """kind "image": MRoPE positions of text, a 2x4 image grid, then text,
-    so the RoPE positions fall behind the sequence index after the image.
-    cache "nvfp4": packed K and V; "nvfp4-index": the raw indexer key too.
-    capture "break": each step runs under a (fake) breakable graph capture,
-    where the attention must be one eager segment that fills the output."""
-    from vllm_sm70.models.qwen4_sm70 import qsa_layer
-
-    segments = _fake_capture() if capture == "break" else None
-
-    dtype = getattr(torch, dtype_name)
+def _tiny_layer(dtype: torch.dtype, budget: str, cache: str):
+    """(QSA layer of the tiny model with random weights, generator)."""
     kv = "auto" if cache == "auto" else "nvfp4"
     index = "nvfp4" if cache == "nvfp4-index" else "auto"
     _, model = build(dtype, int(budget), kv_cache_dtype=kv, indexer_kv_dtype=index)
@@ -277,9 +262,12 @@ def check_layer_forward(
         method = getattr(module, "quant_method", None)
         if method is not None:
             method.process_weights_after_loading(module)
-    pages, total = 6, 19  # prefill 15 tokens, then 4 one-token decode steps
+    return layer, gen
+
+
+def _zero_cache(layer, dtype: torch.dtype, cache: str) -> None:
+    """A zeroed 10-page KV cache for ``layer``."""
     layout = layer.kv_layout
-    assert (layout is None) == (cache == "auto")
     if layout is None:
         hkv = layer.num_kv_heads + 1
         shape = (10, hkv, BLOCK, 2 * layer.head_dim)
@@ -288,6 +276,29 @@ def check_layer_forward(
         assert layout.index_fp4 == (cache == "nvfp4-index")
         shape = (10, 1, BLOCK, layout.row_bytes)
         layer.kv_cache = torch.zeros(shape, dtype=torch.uint8)
+
+
+def check_layer_forward(
+    dtype_name: str,
+    budget: str,
+    kind: str = "text",
+    cache: str = "auto",
+    capture: str = "none",
+) -> None:
+    """kind "image": MRoPE positions of text, a 2x4 image grid, then text,
+    so the RoPE positions fall behind the sequence index after the image.
+    cache "nvfp4": packed K and V; "nvfp4-index": the raw indexer key too.
+    capture "break": each step runs under a (fake) breakable graph capture,
+    where the attention must be one eager segment that fills the output."""
+    from vllm_sm70.models.qwen4_sm70 import qsa_layer
+
+    segments = _fake_capture() if capture == "break" else None
+    dtype = getattr(torch, dtype_name)
+    layer, gen = _tiny_layer(dtype, budget, cache)
+    pages, total = 6, 19  # prefill 15 tokens, then 4 one-token decode steps
+    layout = layer.kv_layout
+    assert (layout is None) == (cache == "auto")
+    _zero_cache(layer, dtype, cache)
     table = torch.tensor([[7, 2, 9, 0, 4, 5, 1, 3][:pages]], dtype=torch.int32)
     hidden = (torch.randn(total, 64, generator=gen) * 0.5).to(dtype)
     positions = torch.arange(total)
@@ -356,6 +367,177 @@ def check_layer_forward(
     assert torch.isfinite(got).all() and err <= tol * max(
         1.0, want.abs().max().item()
     ), err
+
+
+# Mixed steps of three requests (A, B, C): (request, first position, rows)
+# in batch order. With MIN_ROWS = 6, A's and B's chunks of 6+ rows take
+# SDPA when routed; the decode-sized requests take the sparse op.
+MIXED_STEPS = [
+    [("C", 0, 2), ("B", 0, 7)],
+    [("B", 7, 1), ("A", 0, 10), ("C", 2, 3)],
+    [("A", 10, 8), ("B", 8, 2), ("C", 5, 1)],
+    [("C", 6, 1), ("B", 10, 3), ("A", 18, 1)],
+]
+MIXED_PAGES = {"A": [7, 2, 9], "B": [4, 5], "C": [1, 3]}
+
+
+def check_layer_mixed(dtype_name: str, cache: str, route: str) -> None:
+    """Mixed prefill and decode steps (MIXED_STEPS, one padding row each)
+    match the dense oracle per request. route "on": metadata from
+    qsa_backend, SDPA only for the long requests and no host read inside
+    it. route "off": VLLM_SM70_QWEN4_QSA_ROUTE_ROWS=0, the plain Triton
+    backend and SDPA for every whole step."""
+    import os
+
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.attention.backends.triton_attn import (
+        TritonAttentionBackend,
+        TritonAttentionMetadata,
+    )
+
+    from vllm_sm70.models.qwen4_sm70 import qsa_backend, qsa_layer, qsa_sdpa
+    from vllm_sm70.models.qwen4_sm70 import reference as ops
+
+    if route == "off":
+        os.environ[qsa_sdpa.ROUTE_SWITCH] = "0"
+    dtype = getattr(torch, dtype_name)
+    layer, gen = _tiny_layer(dtype, "8", cache)
+    backend = layer.get_attn_backend()
+    want_backend = qsa_backend.Qwen4QSABackend
+    assert backend is (TritonAttentionBackend if route == "off" else want_backend)
+    _zero_cache(layer, dtype, cache)
+    qsa_sdpa.MIN_ROWS = 6
+    names = sorted(MIXED_PAGES)
+    width = max(map(len, MIXED_PAGES.values()))
+    table = torch.zeros((len(names), width), dtype=torch.int32)
+    for r, name in enumerate(names):
+        table[r, : len(MIXED_PAGES[name])] = torch.tensor(MIXED_PAGES[name])
+    total = {name: 0 for name in names}
+    for step in MIXED_STEPS:
+        for name, first, rows in step:
+            assert first == total[name]
+            total[name] += rows
+    hidden = {
+        n: (torch.randn(total[n], 64, generator=gen) * 0.5).to(dtype) for n in names
+    }
+
+    picked: dict[str, list] = {n: [] for n in names}
+    step_rows: list = []
+    select = ops.qsa_select_ref
+
+    def recording_select(scores, visible, pos, token_topk, ratio):
+        packed = select(scores, visible, pos, token_topk, ratio)
+        for row, vis in zip(packed.tolist(), visible.tolist()):
+            n = min(vis, token_topk // ratio) * ratio
+            step_rows.append(sorted({x // ratio for x in row[:n]}))
+        return packed
+
+    ops.qsa_select_ref = recording_select
+    calls: list = []
+    sdpa = qsa_sdpa.qsa_sparse_attention_sdpa
+
+    def no_host(*a, **k):
+        raise AssertionError("SDPA read the device on the host")
+
+    def recording_sdpa(q, *args, **kw):
+        calls.append(("sdpa", q.shape[0]))
+        if route == "off":
+            return sdpa(q, *args, **kw)
+        saved = {m: getattr(torch.Tensor, m) for m in ("tolist", "item", "__int__")}
+        for m in saved:
+            setattr(torch.Tensor, m, no_host)
+        try:
+            return sdpa(q, *args, **kw)
+        finally:
+            for m, f in saved.items():
+                setattr(torch.Tensor, m, f)
+
+    qsa_sdpa.qsa_sparse_attention_sdpa = recording_sdpa
+
+    def recording(fn):
+        def run(q, *args):
+            calls.append(("sparse", q.shape[0]))
+            return fn(q, *args)
+
+        return run
+
+    for op in ("qsa_sparse_attention", "qsa_sparse_attention_nvfp4"):
+        setattr(ops, op, recording(getattr(ops, op)))
+
+    got = {n: [] for n in names}
+    for step in MIXED_STEPS:
+        order = [names.index(name) for name, _, _ in step]
+        lens = [rows for _, _, rows in step]
+        qsl = torch.tensor(
+            [0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32
+        )
+        seq = torch.tensor([first + rows for _, first, rows in step], dtype=torch.int32)
+        n = int(qsl[-1]) + 1  # one padding row (slot -1), joined to the last request
+
+        def slot(name, p):
+            return MIXED_PAGES[name][p // BLOCK] * BLOCK + p % BLOCK
+
+        slots = [slot(nm, p) for nm, f, r in step for p in range(f, f + r)] + [-1]
+        hid = torch.cat(
+            [hidden[nm][f : f + r] for nm, f, r in step] + [hidden["A"][:1]]
+        )
+        pos = torch.cat(
+            [torch.arange(f, f + r) for _, f, r in step] + [torch.zeros(1).long()]
+        )
+        cm = CommonAttentionMetadata(
+            query_start_loc=qsl,
+            query_start_loc_cpu=qsl.clone(),
+            seq_lens=seq,
+            num_reqs=len(step),
+            num_actual_tokens=n,
+            max_query_len=max(lens),
+            max_seq_len=int(seq.max()),
+            block_table_tensor=table[order],
+            slot_mapping=torch.tensor(slots),
+            seq_lens_cpu_upper_bound=seq.clone(),
+        )
+        base = TritonAttentionMetadata(
+            num_actual_tokens=n, max_query_len=max(lens), query_start_loc=qsl,
+            max_seq_len=int(seq.max()), seq_lens=seq, block_table=table[order],
+            slot_mapping=torch.tensor(slots), seq_threshold_3D=0,
+            num_par_softmax_segments=0, softmax_segm_output=None,
+            softmax_segm_max=None, softmax_segm_expsum=None, causal=True,
+        )  # fmt: skip
+        md = base if route == "off" else qsa_backend.with_spans(base, cm)
+        ctx = SimpleNamespace(attn_metadata={layer.layer_name: md})
+        qsa_layer.get_forward_context = lambda c=ctx: c
+        calls.clear()
+        step_rows.clear()
+        with torch.no_grad():
+            out = layer(pos, hid)
+        if route == "off":
+            assert calls == [("sdpa", n)], calls
+        else:
+            want = []
+            for (_, _, rows), last in zip(step, [False] * (len(step) - 1) + [True]):
+                kind = "sdpa" if rows >= qsa_sdpa.MIN_ROWS else "sparse"
+                rows += int(last)  # the padding row
+                if want and want[-1][0] == kind == "sparse":
+                    want[-1] = (kind, want[-1][1] + rows)
+                elif kind == "sdpa" and last:
+                    want += [(kind, rows - 1), ("sparse", 1)]
+                else:
+                    want.append((kind, rows))
+            assert calls == want, (calls, want)
+        at = 0
+        for name, _, rows in step:
+            got[name].append(out[at : at + rows])
+            picked[name] += step_rows[at : at + rows]
+            at += rows
+    layout = layer.kv_layout
+    tol = 1e-4 if dtype == torch.float32 else 2e-2
+    for name in names:
+        with torch.no_grad():
+            want = _oracle(
+                layer, torch.arange(total[name]), hidden[name], 8, picked[name], layout
+            ).float()
+        err = (torch.cat(got[name]).float() - want).abs().max().item()
+        assert err <= tol * max(1.0, want.abs().max().item()), (name, err)
 
 
 def check_kv_spec() -> None:
@@ -695,6 +877,7 @@ if __name__ == "__main__":
         "params": check_params,
         "gguf_table": check_gguf_table,
         "layer_forward": check_layer_forward,
+        "layer_mixed": check_layer_mixed,
         "kv_spec": check_kv_spec,
         "mtp_config": check_mtp_config,
         "mtp_switch_off": check_mtp_switch_off,

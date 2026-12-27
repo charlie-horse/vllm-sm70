@@ -534,6 +534,16 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         "VLLM_SM70_QWEN4_QSA_PREFILL_SDPA": kill_switch(
             "VLLM_SM70_QWEN4_QSA_PREFILL_SDPA"
         ),
+        # "0": a QSA layer picks one attention path for the whole batch (SDPA
+        # for batches of qsa_sdpa.MIN_ROWS rows or more) and uses the plain
+        # Triton backend. Otherwise each request with that many rows takes
+        # SDPA and the other requests the sparse-attention op, sized from
+        # host data that qsa_backend.py adds to the metadata
+        # (models/qwen4_sm70/qsa_sdpa.py). Read when the layer picks its
+        # backend and per call.
+        "VLLM_SM70_QWEN4_QSA_ROUTE_ROWS": kill_switch(
+            "VLLM_SM70_QWEN4_QSA_ROUTE_ROWS"
+        ),
         # "0": the QSA block select runs as batched torch top-k
         # (qsa_triton.qsa_select) instead of the Triton kernels of
         # models/qwen4_sm70/qsa_select_triton.py. Read once, on the first
