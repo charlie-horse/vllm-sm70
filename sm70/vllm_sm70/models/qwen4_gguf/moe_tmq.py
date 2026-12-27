@@ -3,11 +3,16 @@
 
 After a MoE layer's weights load, `convert` repacks its expert bytes into
 "planes" (quant/gguf_planes.py): the same bytes in the order the
-tensor-core kernels of ops/gguf_tmq.py read. A batch of at most MAX_ROWS
-rows runs those kernels, MAX_TOKENS rows per call. A longer batch rebuilds
-the raw GGUF bytes in a scratch tensor and runs the plugin's own MoE path
-on them. Only layers whose w13 and w2 types are in PLANE_TYPES, with SiLU,
-and only when the ops are built. Kill switch VLLM_SM70_QWEN4_GGUF_TMQ=0.
+tensor-core kernels of ops/gguf_tmq.py read. An fp16 batch of at most
+MID_ROWS rows runs those kernels, MAX_TOKENS rows per call (only up to
+MAX_ROWS with VLLM_SM70_QWEN4_GGUF_MID_ROWS=0). A longer fp16 batch on CUDA
+runs plugin_compat.grouped_moe with weights dequantized straight from the
+planes (quant/gguf_planes_triton.py; off with
+VLLM_SM70_QWEN4_GGUF_PLANE_DEQUANT=0 or VLLM_SM70_QWEN4_GGUF_DEQUANT=0).
+Any other batch rebuilds the raw GGUF bytes in a scratch tensor and runs
+the plugin's own MoE path on them. Only layers whose w13 and w2 types are
+in PLANE_TYPES, with SiLU, and only when the ops are built. Kill switch
+VLLM_SM70_QWEN4_GGUF_TMQ=0.
 """
 
 from __future__ import annotations
@@ -16,13 +21,16 @@ import dataclasses
 import functools
 
 import torch
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.logger import init_logger
 
 logger = init_logger("vllm.sm70.qwen4_gguf")
 
-__all__ = ["MAX_ROWS", "TmqLayer", "convert", "patch", "tmq_moe"]
+__all__ = ["MAX_ROWS", "MID_ROWS", "TmqLayer", "convert", "patch", "tmq_moe"]
 
 MAX_ROWS = 32
+# Largest batch the TMQ kernels take with VLLM_SM70_QWEN4_GGUF_MID_ROWS on.
+MID_ROWS = 256
 # Experts repacked at once by convert (bounds its temporary).
 CONVERT_EXPERTS = 16
 
@@ -164,14 +172,68 @@ class _RawLayer:
         return getattr(self._layer, name)
 
 
+@eager_break_during_capture
+def _plane_dequant_into(out, x, w13, w2, topk_weights, topk_ids, t1, t2, n, h):
+    """plugin_compat.grouped_moe of x on the planes, written into `out`.
+    Only the expert groups that get tokens are dequantized."""
+    from vllm_sm70.models.qwen4_gguf import plugin_compat
+    from vllm_sm70.quant import gguf_planes_triton
+
+    e, k = w13.shape[0], x.shape[1]
+    halves = w13.view(2 * e, -1)
+
+    def gate_up(g0, g1):
+        w = gguf_planes_triton.dequantize(halves[2 * g0 : 2 * g1], t1, n, k)
+        return w.view(g1 - g0, 2 * n, k)
+
+    def down(g0, g1):
+        return gguf_planes_triton.dequantize(w2[g0:g1], t2, h, n)
+
+    out.copy_(
+        plugin_compat.grouped_moe(x, gate_up, down, e, h, topk_weights, topk_ids)
+    )
+
+
+def plane_dequant_moe(meta: TmqLayer, layer, x, topk_weights, topk_ids):
+    """SiLU-gated MoE of x [M, k] through ``_plane_dequant_into``. Padding
+    ids (< 0) become expert 0 with weight 0."""
+    pad = topk_ids < 0
+    topk_ids = topk_ids.masked_fill(pad, 0)
+    topk_weights = topk_weights.masked_fill(pad, 0)
+    out = torch.empty(x.shape[0], meta.h, dtype=x.dtype, device=x.device)
+    _plane_dequant_into(
+        out, x, layer.w13_qweight, layer.w2_qweight, topk_weights, topk_ids,
+        meta.type13, meta.type2, meta.n, meta.h,
+    )  # fmt: skip
+    return out
+
+
+def _plane_dequant_ok(x) -> bool:
+    from vllm_sm70 import envs
+    from vllm_sm70.quant import gguf_planes_triton
+
+    return (
+        envs.VLLM_SM70_QWEN4_GGUF_PLANE_DEQUANT
+        and envs.VLLM_SM70_QWEN4_GGUF_DEQUANT
+        and gguf_planes_triton.can_run(x)
+    )
+
+
 def _tmq_apply(apply):
     @functools.wraps(apply)
     def apply_tmq(self, layer, x, topk_weights, topk_ids, *args, **kw):
+        from vllm_sm70 import envs
+
         meta = getattr(layer, "_sm70_tmq", None)
         if meta is None:
             return apply(self, layer, x, topk_weights, topk_ids, *args, **kw)
-        if x.shape[0] <= MAX_ROWS and x.dtype == torch.float16:
-            return tmq_moe(meta, layer, x, topk_weights, topk_ids)
+        m = x.shape[0]
+        if x.dtype == torch.float16:
+            mid = m <= MID_ROWS and envs.VLLM_SM70_QWEN4_GGUF_MID_ROWS
+            if m <= MAX_ROWS or mid:
+                return tmq_moe(meta, layer, x, topk_weights, topk_ids)
+            if m > MID_ROWS and _plane_dequant_ok(x):
+                return plane_dequant_moe(meta, layer, x, topk_weights, topk_ids)
         raw = _RawLayer(layer, meta)
         return apply(self, raw, x, topk_weights, topk_ids, *args, **kw)
 

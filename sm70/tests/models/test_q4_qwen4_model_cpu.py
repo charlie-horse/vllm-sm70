@@ -6,7 +6,8 @@ Each check runs qwen4_tiny.py in its own process: the registered class
 builds at fp16 with no bf16 weights, the QSA layer's paged prefill and
 decode steps match a dense oracle (torch reference ops), and the MTP draft
 builds, loads and runs a step, and the DFlash taps return the
-attention input of the chosen layers.
+attention input of the chosen layers. Mixed steps (prompt chunks next to
+decoding requests) route each request's rows and match the oracle too.
 """
 
 import os
@@ -67,6 +68,19 @@ def test_qsa_layer_with_nvfp4_cache_matches_oracle_on_rounded_kv(dtype, cache):
     """The packed cache gives the dense oracle's output on K and V (and,
     with nvfp4-index, raw indexer keys) rounded through NVFP4."""
     _run("layer_forward", dtype, "8", "text", cache)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16"])
+@pytest.mark.parametrize("cache", ["auto", "nvfp4"])
+def test_qsa_layer_mixed_steps_route_rows_and_match_oracle(dtype, cache):
+    """Prompt chunks take SDPA without host reads, decode-sized requests
+    the sparse op, and every request matches the dense oracle."""
+    _run("layer_mixed", dtype, cache, "on")
+
+
+@pytest.mark.parametrize("cache", ["auto", "nvfp4"])
+def test_qsa_layer_mixed_steps_whole_batch_when_route_switched_off(cache):
+    _run("layer_mixed", "float32", cache, "off")
 
 
 @pytest.mark.parametrize("switch", ["1", "0"])

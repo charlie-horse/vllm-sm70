@@ -9,6 +9,10 @@ reference.qsa_sparse_attention_ref; it reads the request layout and context
 lengths on the host, so it must not run under CUDA-graph capture. Each
 query head attends to its KV head's keys through a broadcast view, never a
 copy. Kill switch: VLLM_SM70_QWEN4_QSA_PREFILL_SDPA=0.
+
+``route`` splits a batch by request: a request with at least MIN_ROWS rows
+(a prompt chunk) takes SDPA, the rest take the sparse-attention op. Kill
+switch: VLLM_SM70_QWEN4_QSA_ROUTE_ROWS=0 picks one path for the whole batch.
 """
 
 from __future__ import annotations
@@ -18,14 +22,19 @@ import torch.nn.functional as F
 
 __all__ = [
     "MIN_ROWS",
+    "ROUTE_SWITCH",
     "SWITCH",
     "qsa_sparse_attention_sdpa",
+    "route",
+    "route_enabled",
     "row_chunk",
     "use_sdpa",
 ]
 
 SWITCH = "VLLM_SM70_QWEN4_QSA_PREFILL_SDPA"
-# Batches of at least this many rows take this path.
+ROUTE_SWITCH = "VLLM_SM70_QWEN4_QSA_ROUTE_ROWS"
+# Batches of at least this many rows take this path; with routing, requests
+# of at least this many rows.
 MIN_ROWS = 256
 # Query rows per SDPA call, at most.
 ROW_CHUNK = 1024
@@ -48,13 +57,65 @@ def use_sdpa(num_rows: int, q: torch.Tensor) -> bool:
     return not (q.is_cuda and torch.cuda.is_current_stream_capturing())
 
 
+def route_enabled() -> bool:
+    """False when VLLM_SM70_QWEN4_QSA_ROUTE_ROWS=0. Read per call."""
+    from vllm_sm70 import envs
+
+    return envs.environment_variables()[ROUTE_SWITCH]()
+
+
+def route(spans, num_rows: int, q: torch.Tensor):
+    """Runs (start, stop, sdpa_spans) covering rows [0, num_rows) in order.
+    ``spans`` are the batch's qsa_backend.Span; sdpa_spans holds the spans
+    of a run for SDPA, None for a run for the sparse-attention op (short
+    requests and padding rows). None when SDPA is off or the spans do not
+    tile the rows in order."""
+    if not use_sdpa(MIN_ROWS, q):
+        return None
+    runs: list[list] = []
+    at = 0
+    for s in spans:
+        if s.start < at or s.start + s.rows > num_rows:
+            return None
+        long = s.rows >= MIN_ROWS
+        if s.start > at:
+            _extend(runs, at, s.start, False, None)
+        _extend(runs, s.start, s.start + s.rows, long, s)
+        at = s.start + s.rows
+    if at < num_rows:
+        _extend(runs, at, num_rows, False, None)
+    return [(a, b, tuple(sp) if long else None) for a, b, long, sp in runs]
+
+
+def _extend(runs: list, start: int, stop: int, long: bool, span) -> None:
+    if runs and runs[-1][2] == long:
+        runs[-1][1] = stop
+    else:
+        runs.append([start, stop, long, []])
+    if long:
+        runs[-1][3].append(span)
+
+
+def _lengths(sel, token_to_req) -> list[tuple[int, int, int]]:
+    """(req, rows, keys) per request, keys from the selections (host sync)."""
+    reqs, counts = torch.unique_consecutive(token_to_req, return_counts=True)
+    lengths = (
+        torch.stack([sel[token_to_req == r].max() for r in reqs]).clamp(min=-1) + 1
+    )
+    return list(zip(reqs.tolist(), counts.tolist(), lengths.tolist()))
+
+
 def qsa_sparse_attention_sdpa(
-    q, k_cache, v_cache, packed, block_table, token_to_req, gate, scale, layout=None
-):
+    q, k_cache, v_cache, packed, block_table, token_to_req, gate, scale,
+    layout=None, spans=None,
+):  # fmt: skip
     """q, gate [T, Hq, D]; k_cache, v_cache [pages, page_size, Hkv, D];
     packed from qsa_select; rows of one request are contiguous. With a
     kv_nvfp4.PackedKV ``layout``, k_cache is the packed cache and v_cache
-    is unused: each request's pages are dequantized to fp16 first."""
+    is unused: each request's pages are dequantized to fp16 first.
+    ``spans`` (qsa_backend.Span, row 0 = row 0 of q) give each request's
+    rows and keys on the host; a span with keys -1, or no spans, reads the
+    keys from the selections instead."""
     from . import reference as ops
 
     T, num_heads, _ = q.shape
@@ -65,12 +126,17 @@ def qsa_sparse_attention_sdpa(
     if T == 0:
         return out
     sel = packed[:, :-1].long()
-    reqs, counts = torch.unique_consecutive(token_to_req, return_counts=True)
-    lengths = (
-        torch.stack([sel[token_to_req == r].max() for r in reqs]).clamp(min=-1) + 1
-    )
+    if spans is None:
+        plan = _lengths(sel, token_to_req)
+    else:
+        plan = []
+        for s in spans:
+            keys = s.keys
+            if keys < 0:
+                keys = int(sel[s.start : s.start + s.rows].max().clamp(min=-1)) + 1
+            plan.append((s.req, s.rows, min(keys, block_table.shape[1] * page)))
     start = 0
-    for req, count, length in zip(reqs.tolist(), counts.tolist(), lengths.tolist()):
+    for req, count, length in plan:
         rows = slice(start, start + count)
         start += count
         if length == 0:
