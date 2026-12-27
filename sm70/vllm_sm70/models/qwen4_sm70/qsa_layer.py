@@ -250,7 +250,14 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
         static_context[self.layer_name] = self
 
     def get_attn_backend(self) -> type[AttentionBackend]:
-        return TritonAttentionBackend
+        """Triton attention whose metadata adds each request's rows and
+        context length (qsa_backend.py), or the plain Triton backend when
+        VLLM_SM70_QWEN4_QSA_ROUTE_ROWS=0."""
+        if not qsa_sdpa.route_enabled():
+            return TritonAttentionBackend
+        from .qsa_backend import Qwen4QSABackend
+
+        return Qwen4QSABackend
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         if self.kv_layout is not None:
@@ -348,19 +355,30 @@ class Qwen4Sm70QSAAttention(Qwen4ExpQSAAttention):
             ix.token_topk, ratio,
         )  # fmt: skip
         out[n:].zero_()
-        sdpa = qsa_sdpa.use_sdpa(n, q)
-        rows = (packed, block_table, t2r, gate[:n].contiguous(), self.scaling)
         if layout is None:
-            attend = ops.qsa_sparse_attention
-            if sdpa:
-                attend = qsa_sdpa.qsa_sparse_attention_sdpa
             kv = (key_cache[:, :, :hkv], value_cache[:, :, :hkv])
-            out[:n] = attend(q[:n].contiguous(), *kv, *rows)
-        elif sdpa:
-            out[:n] = qsa_sdpa.qsa_sparse_attention_sdpa(
-                q[:n].contiguous(), cache, None, *rows, layout=layout
-            )
         else:
-            out[:n] = ops.qsa_sparse_attention_nvfp4(
-                q[:n].contiguous(), cache, *rows, layout
-            )
+            kv = (cache, None)
+        q, gate = q[:n].contiguous(), gate[:n].contiguous()
+        # Runs of rows (qsa_sdpa.route): spans for SDPA, or None for the
+        # sparse-attention op. Without spans the whole batch is one run, and
+        # () sends it to SDPA, which then reads the keys from the selections.
+        spans = getattr(md, "spans", None)
+        runs = None
+        if spans is not None and qsa_sdpa.route_enabled():
+            runs = qsa_sdpa.route(spans, n, q)
+        if runs is None:
+            runs = [(0, n, () if qsa_sdpa.use_sdpa(n, q) else None)]
+        for a, b, sdpa_spans in runs:
+            rows = (packed[a:b], block_table, t2r[a:b], gate[a:b], self.scaling)
+            if sdpa_spans is not None:
+                local = [s._replace(start=s.start - a) for s in sdpa_spans] or None
+                out[a:b] = qsa_sdpa.qsa_sparse_attention_sdpa(
+                    q[a:b], *kv, *rows, layout=layout, spans=local
+                )
+            elif layout is None:
+                out[a:b] = ops.qsa_sparse_attention(q[a:b], *kv, *rows)
+            else:
+                out[a:b] = ops.qsa_sparse_attention_nvfp4(
+                    q[a:b], cache, *rows, layout
+                )
