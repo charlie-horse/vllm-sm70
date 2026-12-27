@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen4 GGUF MoE TMQ route on CPU (models/qwen4_gguf/moe_tmq.py).
 
-gguf_planes and gguf_tmq are replaced by fakes: planes are the raw bytes
-reversed (same sizes as the real layout), and the ops dequantize the raw
-bytes with gguf-py and round like the kernels do.
+gguf_planes, gguf_planes_triton and gguf_tmq are replaced by fakes: planes
+are the raw bytes reversed (same sizes as the real layout), the ops
+dequantize the raw bytes with gguf-py and round like the kernels do, and
+the plane dequantize is gguf-py on the unreversed bytes, rounded to fp16.
 """
 
 from __future__ import annotations
@@ -48,6 +49,23 @@ def _dequant(raw, gtype):
     flat = raw.reshape(e * n, nb).contiguous().numpy()
     w = gguf.quants.dequantize(flat, gguf.GGMLQuantizationType(gtype))
     return torch.from_numpy(w.reshape(e, n, -1).copy()).float()
+
+
+class FakeDequant:
+    def __init__(self):
+        self.ok = True
+        self.calls = []
+
+    def can_run(self, x):
+        return self.ok
+
+    def dequantize(self, planes, gtype, n, k):
+        self.calls.append((planes.shape[0], gtype, n, k))
+        return _dequant(_unpack(planes, gtype, n, k), gtype).half()
+
+
+def _plugin_dequantize(qweight, qweight_type, dtype):
+    return _dequant(qweight, qweight_type).to(dtype)
 
 
 class FakeOps:
@@ -99,12 +117,20 @@ def fakes(monkeypatch):
     planes.pack_planes = _pack
     planes.unpack_planes = _unpack
     ops = FakeOps()
+    ops.dequant = FakeDequant()
     monkeypatch.setitem(sys.modules, planes.__name__, planes)
+    monkeypatch.setitem(
+        sys.modules, "vllm_sm70.quant.gguf_planes_triton", ops.dequant
+    )
+    monkeypatch.setattr(
+        vllm_sm70.quant, "gguf_planes_triton", ops.dequant, raising=False
+    )
     monkeypatch.setitem(sys.modules, "vllm_sm70.ops.gguf_tmq", ops)
     monkeypatch.setattr(vllm_sm70.quant, "gguf_planes", planes, raising=False)
     monkeypatch.setattr(vllm_sm70.ops, "gguf_tmq", ops, raising=False)
     monkeypatch.delenv("VLLM_SM70_QWEN4_GGUF_TMQ", raising=False)
-    monkeypatch.delenv("VLLM_SM70_QWEN4_GGUF_DEQUANT", raising=False)
+    for name in ("DEQUANT", "MID_ROWS", "PLANE_DEQUANT"):
+        monkeypatch.delenv(f"VLLM_SM70_QWEN4_GGUF_{name}", raising=False)
     return ops
 
 
@@ -263,13 +289,24 @@ def test_rows_at_the_limit_stay_on_tmq(plugin):
     assert not plugin.seen and len(plugin.ops.calls) == 8
 
 
-def test_long_batches_run_the_plugin_on_raw_bytes(plugin):
+@pytest.mark.parametrize("case", ["mid_off", "no_triton", "plane_off", "dequant_off"])
+def test_long_batches_run_the_plugin_on_raw_bytes(plugin, monkeypatch, case):
+    rows = moe_tmq.MAX_ROWS + 1 if case == "mid_off" else moe_tmq.MID_ROWS + 1
+    if case == "mid_off":
+        monkeypatch.setenv("VLLM_SM70_QWEN4_GGUF_MID_ROWS", "0")
+    if case == "no_triton":
+        plugin.ops.dequant.ok = False
+    if case == "plane_off":
+        monkeypatch.setenv("VLLM_SM70_QWEN4_GGUF_PLANE_DEQUANT", "0")
+    if case == "dequant_off":
+        monkeypatch.setenv("VLLM_SM70_QWEN4_GGUF_DEQUANT", "0")
     layer, w13, w2 = _layer()
     _load(plugin, layer)
     planes13, planes2 = layer.w13_qweight.clone(), layer.w2_qweight.clone()
-    x, weights, ids = _route(moe_tmq.MAX_ROWS + 1, pad_rows=(0,))
+    x, weights, ids = _route(rows, pad_rows=(0,))
     plugin.method.apply(None, layer, x, weights, ids, None, None)
-    assert not plugin.ops.calls and len(plugin.seen) == 1
+    assert not plugin.ops.calls and not plugin.ops.dequant.calls
+    assert len(plugin.seen) == 1
     seen = plugin.seen[0]
     assert torch.equal(seen["w13"], w13) and torch.equal(seen["w2"], w2)
     assert seen["ids"][0].eq(0).all() and seen["weights"][0].eq(0).all()
@@ -279,6 +316,8 @@ def test_long_batches_run_the_plugin_on_raw_bytes(plugin):
 
 
 def test_very_long_batches_reach_the_dequant_gemm(plugin, monkeypatch):
+    monkeypatch.setenv("VLLM_SM70_QWEN4_GGUF_MID_ROWS", "0")
+    monkeypatch.setenv("VLLM_SM70_QWEN4_GGUF_PLANE_DEQUANT", "0")
     layer, w13, w2 = _layer()
     _load(plugin, layer)
     got = {}
@@ -293,6 +332,75 @@ def test_very_long_batches_reach_the_dequant_gemm(plugin, monkeypatch):
     plugin.method.apply(None, layer, x, weights, ids, None, None)
     assert torch.equal(got["w1"], w13) and torch.equal(got["w2"], w2)
     assert got["types"] == (Q4K, Q6K) and not plugin.seen
+
+
+@pytest.mark.parametrize("rows", [moe_tmq.MAX_ROWS + 1, moe_tmq.MID_ROWS])
+def test_mid_batches_run_tmq_in_slices(plugin, rows):
+    layer, *_ = _layer()
+    _load(plugin, layer)
+    x, weights, ids = _route(rows, pad_rows=(1,))
+    out = plugin.method.apply(None, layer, x, weights, ids, None, None)
+    assert out.shape == (rows, H) and not plugin.seen
+    calls = plugin.ops.calls
+    assert len(calls) == 2 * -(-rows // FakeOps.MAX_TOKENS)
+    got_ids = torch.cat([c[2] for c in calls if c[0] == "down"])
+    assert got_ids[1].eq(0).all()
+    assert torch.equal(got_ids[2:], ids[2:])
+
+
+def test_mid_batch_rows_do_not_depend_on_the_batch(plugin):
+    layer, *_ = _layer(seed=5)
+    _load(plugin, layer)
+    x, weights, ids = _route(40, seed=6)
+    whole = plugin.method.apply(None, layer, x, weights, ids, None, None)
+    parts = [
+        plugin.method.apply(None, layer, x[r : r + 8], weights[r : r + 8],
+                            ids[r : r + 8], None, None)
+        for r in range(0, 40, 8)
+    ]  # fmt: skip
+    assert torch.equal(whole, torch.cat(parts))
+
+
+def _today(plugin, monkeypatch, layer, x, weights, ids):
+    """Output of the raw-bytes path: plugin_compat's dequant GEMM."""
+    monkeypatch.setenv("VLLM_SM70_QWEN4_GGUF_PLANE_DEQUANT", "0")
+    monkeypatch.setattr(plugin_compat, "MOE_DEQUANT_ROWS", 1)
+    try:
+        return plugin.method.apply(None, layer, x, weights, ids, None, None)
+    finally:
+        monkeypatch.delenv("VLLM_SM70_QWEN4_GGUF_PLANE_DEQUANT")
+
+
+@pytest.mark.parametrize("t2", [Q4K, Q6K])
+def test_long_batches_dequantize_the_planes(plugin, monkeypatch, t2):
+    monkeypatch.setattr(plugin_compat, "_dequantize", _plugin_dequantize)
+    monkeypatch.setattr(plugin_compat, "MOE_EXPERT_GROUP", 2)
+    layer, *_ = _layer(t2=t2, seed=7)
+    _load(plugin, layer)
+    rows = moe_tmq.MID_ROWS + 3
+    x, weights, ids = _route(rows, seed=8, pad_rows=(0, 5))
+    got = plugin.method.apply(None, layer, x, weights, ids, None, None)
+    assert not plugin.seen and not plugin.ops.calls
+    assert plugin.ops.dequant.calls == [
+        (4, Q4K, I, H), (2, t2, H, I), (4, Q4K, I, H), (2, t2, H, I),
+    ]  # fmt: skip
+    want = _today(plugin, monkeypatch, layer, x, weights, ids)
+    assert got.dtype == torch.float16 and torch.equal(got, want)
+
+
+def test_long_batches_dequantize_only_used_groups(plugin, monkeypatch):
+    monkeypatch.setattr(plugin_compat, "MOE_EXPERT_GROUP", 2)
+    layer, *_ = _layer()
+    _load(plugin, layer)
+    rows = moe_tmq.MID_ROWS + 1
+    x, weights, _ = _route(rows)
+    ids = torch.tensor([[3, 2, 3]] * rows, dtype=torch.int32)
+    plugin.method.apply(None, layer, x, weights, ids, None, None)
+    assert plugin.ops.dequant.calls == [(4, Q4K, I, H), (2, Q6K, H, I)]
+    plugin.ops.dequant.calls.clear()
+    ids[0] = -1  # padding goes to expert 0, in the first group
+    plugin.method.apply(None, layer, x, weights, ids, None, None)
+    assert len(plugin.ops.dequant.calls) == 4
 
 
 @pytest.mark.parametrize("t2", [Q4K, Q6K])

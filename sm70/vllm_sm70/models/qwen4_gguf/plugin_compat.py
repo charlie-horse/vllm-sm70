@@ -34,6 +34,7 @@ __all__ = [
     "DEQUANT_ROWS",
     "MOE_DEQUANT_ROWS",
     "expert_groups",
+    "grouped_moe",
     "moe_dequant_gemm",
     "patch",
 ]
@@ -114,13 +115,31 @@ def moe_dequant_gemm(x, w1, w2, topk_weights, topk_ids, type1, type2):
     """SiLU-gated MoE: sum over k of topk_weights * w2[e] @ act(w1[e] @ x).
 
     x [T, K]; w1 [E, 2I, bytes] (gate rows, then up rows), w2 [E, H, bytes];
-    topk_ids, topk_weights [T, top_k]. Each run of ``expert_groups`` is
-    dequantized once; its tokens, padded to the run's busiest expert, run as
-    two batched GEMMs, in slices of at most MOE_GROUP_ROWS padded rows (one
-    expert can get more). Reads the per-expert counts on the host.
+    topk_ids, topk_weights [T, top_k]. Runs ``grouped_moe`` with the
+    plugin's dequantize of the raw GGUF bytes.
+    """
+    return grouped_moe(
+        x,
+        lambda g0, g1: _dequantize(w1[g0:g1], type1, x.dtype),
+        lambda g0, g1: _dequantize(w2[g0:g1], type2, x.dtype),
+        w1.shape[0],
+        w2.shape[1],
+        topk_weights,
+        topk_ids,
+    )
+
+
+def grouped_moe(x, dequant1, dequant2, experts, hidden, topk_weights, topk_ids):
+    """SiLU-gated MoE of x [T, K] over `experts` experts with output width
+    `hidden`. dequant1(g0, g1) and dequant2(g0, g1) give the fp16 weights
+    [g1 - g0, 2I, K] (gate rows, then up rows) and [g1 - g0, hidden, I] of
+    experts g0..g1-1. Each run of ``expert_groups`` is dequantized once; its
+    tokens, padded to the run's busiest expert, run as two batched GEMMs, in
+    slices of at most MOE_GROUP_ROWS padded rows (one expert can get more).
+    Reads the per-expert counts on the host.
     """
     T, top_k = topk_ids.shape
-    E = w1.shape[0]
+    E = experts
     flat = topk_ids.reshape(-1).long()
     order = torch.argsort(flat, stable=True)
     counts = torch.bincount(flat, minlength=E)
@@ -128,11 +147,11 @@ def moe_dequant_gemm(x, w1, w2, topk_weights, topk_ids, type1, type2):
     rank = torch.arange(flat.numel(), device=x.device) - starts[flat[order]]
     host_counts = counts.tolist()
     weights = topk_weights.reshape(-1)
-    out = torch.zeros(T, w2.shape[1], dtype=torch.float32, device=x.device)
+    out = torch.zeros(T, hidden, dtype=torch.float32, device=x.device)
     sorted_ids = flat[order]
     for g0, g1, m in expert_groups(host_counts):
-        d1 = _dequantize(w1[g0:g1], type1, x.dtype).transpose(1, 2)
-        d2 = _dequantize(w2[g0:g1], type2, x.dtype).transpose(1, 2)
+        d1 = dequant1(g0, g1).transpose(1, 2)
+        d2 = dequant2(g0, g1).transpose(1, 2)
         step = max(1, MOE_GROUP_ROWS // (g1 - g0))
         for r0 in range(0, m, step):
             r1 = min(m, r0 + step)

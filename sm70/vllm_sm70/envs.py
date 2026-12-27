@@ -582,6 +582,17 @@ _SECTIONS: dict[str, dict[str, Callable[[], Any]]] = {
         # tensor-core kernels of ops/gguf_tmq.py in batches of up to 32 rows
         # (models/qwen4_gguf/moe_tmq.py). Read at load.
         "VLLM_SM70_QWEN4_GGUF_TMQ": kill_switch("VLLM_SM70_QWEN4_GGUF_TMQ"),
+        # "0": fp16 batches of 33 to 256 rows on GGUF MoE planes rebuild the
+        # raw bytes and run the plugin's MoE path, instead of the TMQ kernels
+        # in slices of 8 rows (models/qwen4_gguf/moe_tmq.py). Read per call.
+        "VLLM_SM70_QWEN4_GGUF_MID_ROWS": kill_switch("VLLM_SM70_QWEN4_GGUF_MID_ROWS"),
+        # "0": fp16 batches over 256 rows on GGUF MoE planes rebuild the raw
+        # bytes and run the plugin's MoE path, instead of dequantizing the
+        # used expert groups straight from the planes for batched GEMMs
+        # (models/qwen4_gguf/moe_tmq.py). Read per call.
+        "VLLM_SM70_QWEN4_GGUF_PLANE_DEQUANT": kill_switch(
+            "VLLM_SM70_QWEN4_GGUF_PLANE_DEQUANT"
+        ),
         # "0": the TMQ MoE path prepares its expert ids and weights with torch
         # (a compare, two masked fills, their copies) instead of one Triton
         # kernel (models/qwen4_sm70/moe_glue.py). Read per call.
